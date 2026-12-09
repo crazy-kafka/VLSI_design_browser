@@ -113,9 +113,9 @@ METRICS = [
     MetricSpec("pul_count", "PUL Cnt", "count", False, _m_pul),
     MetricSpec("bi_count", "B/I Cnt", "count", False, _m_bi_count),
     MetricSpec("bi_area", "B/I Area", "area", False, _m_bi_area),
-    MetricSpec("leakage_power", "Leakage Power", "power", False, _m_leakage),
-    MetricSpec("dynamic_power", "Dynamic Power", "power", False, _m_dynamic),
-    MetricSpec("bi_dynamic_power", "B/I Dyn Pwr", "power", False, _m_bi_dynamic),
+    MetricSpec("leakage_power", "Leakage", "power", False, _m_leakage),
+    MetricSpec("dynamic_power", "Dynamic", "power", False, _m_dynamic),
+    MetricSpec("bi_dynamic_power", "B/I Dyn", "power", False, _m_bi_dynamic),
     MetricSpec("macro_count", "Macro Cnt", "count", True, _m_macro_count),
     MetricSpec("macro_area", "Macro Area", "area", True, _m_macro_area),
 ]

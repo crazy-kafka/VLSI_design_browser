@@ -804,15 +804,15 @@ def test_power_columns_are_hidden_when_no_power_was_read(app, design):
     w = MainWindow(design)
     try:
         assert not design.has_power
-        for key, label in (("leakage_power", "Leakage Power"),
-                           ("dynamic_power", "Dynamic Power"),
-                           ("bi_dynamic_power", "B/I Dyn Pwr")):
+        for key, label in (("leakage_power", "Leakage"),
+                           ("dynamic_power", "Dynamic"),
+                           ("bi_dynamic_power", "B/I Dyn")):
             column = w._tree.column_index(key)
             assert column is not None and w._tree.isColumnHidden(column)
             action = _action(w.metrics_menu, label)
             assert action.isCheckable() and not action.isChecked()
         # The Metrics menu can still bring a hidden one back.
-        _action(w.metrics_menu, "Leakage Power").trigger()
+        _action(w.metrics_menu, "Leakage").trigger()
         assert not w._tree.isColumnHidden(w._tree.column_index("leakage_power"))
     finally:
         w.close()
@@ -823,9 +823,9 @@ def test_power_columns_are_visible_when_power_was_read(app, tmp_path):
     w = MainWindow(powered)
     try:
         assert powered.has_power
-        for key, label in (("leakage_power", "Leakage Power"),
-                           ("dynamic_power", "Dynamic Power"),
-                           ("bi_dynamic_power", "B/I Dyn Pwr")):
+        for key, label in (("leakage_power", "Leakage"),
+                           ("dynamic_power", "Dynamic"),
+                           ("bi_dynamic_power", "B/I Dyn")):
             column = w._tree.column_index(key)
             assert column is not None and not w._tree.isColumnHidden(column)
             assert _action(w.metrics_menu, label).isChecked()
