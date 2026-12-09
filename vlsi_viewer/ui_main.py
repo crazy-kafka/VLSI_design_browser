@@ -30,7 +30,7 @@ class MainWindow(QMainWindow):
         are not built at all. That is not just tidiness - the tree drives the contour and
         the ``Density%`` column, neither of which means anything for a routing map, and a
         search box that filters a tree nobody can see is worse than no search box. It has a
-        toolbar of its own, holding the map's value range and nothing else.
+        toolbar of its own, holding the map's value range and the map's ruler controls.
 
         Its central widget is three panes: the cell readout, the map, and the layer selection.
         The readout is on the opposite side from the selection because in one column the two
@@ -124,14 +124,16 @@ class MainWindow(QMainWindow):
             self.statusBar().addPermanentWidget(self._hover_label)
             self._layout.hover_changed.connect(self._hover_label.setText)
             self._layout.status_message.connect(self._on_physical_status)
-            self._escape = QShortcut(QKeySequence(Qt.Key_Escape), self)
-            self._escape.activated.connect(self._layout.clear_selection)
             from .model import density_column
             self._density = density_column(physical)
             self._density.series.ready.connect(self._on_density_ready)
             self._density.series.status.connect(self._on_density_status)
         else:
             self.setCentralWidget(self._stack)
+
+        if self._layout is not None:
+            self._escape = QShortcut(QKeySequence(Qt.Key_Escape), self)
+            self._escape.activated.connect(self._on_escape)
 
         # Apply the default-hidden power columns to both trees before the first settings
         # pass, so the initial menu check state and the tables agree.
@@ -201,8 +203,13 @@ class MainWindow(QMainWindow):
             self.metrics_button.setMenu(self.metrics_menu)
             tb.addWidget(self.metrics_button)
 
+        if self._layout is not None:
+            tb.addSeparator()
+            tb.addWidget(self._layout.ruler_btn)
+            tb.addWidget(self._layout.ruler_mode_combo)
+
     def _build_metal_toolbar(self):
-        """Metal mode's toolbar: the map's value range, and nothing about hierarchy.
+        """Metal mode's toolbar: the map's value range and ruler controls, no hierarchy.
 
         The widgets belong to `LayoutView` and `MetalPanel` - the view owns the ramp, the panel
         owns what the ramp is over - and neither places them; this is the only mode with a
@@ -223,8 +230,20 @@ class MainWindow(QMainWindow):
         tb.addWidget(self._panel.auto_btn)
         tb.addWidget(self._layout.fit_btn)
         tb.addSeparator()
+        tb.addWidget(self._layout.ruler_btn)
+        tb.addWidget(self._layout.ruler_mode_combo)
+        tb.addSeparator()
         # The peak, so the absolute scale is never in doubt while Auto has the ramp stretched.
         tb.addWidget(self._panel.peak_label)
+
+    def _on_escape(self):
+        """Escape clears the rulers when the tool is on, else the region selection."""
+        if self._layout is None:
+            return
+        if self._layout.ruler_active:
+            self._layout.clear_rulers()
+        else:
+            self._layout.clear_selection()
 
     def _set_initial_options(self, threshold, include_macros):
         self.min_spin.blockSignals(True)

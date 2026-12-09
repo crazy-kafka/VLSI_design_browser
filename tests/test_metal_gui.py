@@ -67,7 +67,7 @@ def test_metal_mode_has_no_hierarchy_toolbar(window):
     """The search box, match mode, Find, min-instances and macros toggle are all absent.
 
     A search box that filters a tree nobody can see is worse than no search box. Metal mode
-    has a toolbar of its own, but it holds the map's value range and nothing else.
+    has a toolbar of its own, holding the map's value range and the map's ruler controls.
     """
     from PyQt5.QtWidgets import QComboBox, QDoubleSpinBox, QLineEdit
 
@@ -79,8 +79,24 @@ def test_metal_mode_has_no_hierarchy_toolbar(window):
     # A spin box is built around its own QLineEdit, so the search box has to be looked for by
     # parent: a toolbar widget is parented to the toolbar, a spin box's editor to the spin box.
     assert [w for w in toolbars[0].findChildren(QLineEdit) if w.parent() is toolbars[0]] == []
-    assert toolbars[0].findChildren(QComboBox) == []      # no match mode
+    # The only combo is the ruler mode selector; the hierarchy's match mode is absent.
+    assert toolbars[0].findChildren(QComboBox) == [window._layout.ruler_mode_combo]
     assert len(toolbars[0].findChildren(QDoubleSpinBox)) == 2   # the ramp's Min and Max
+
+
+def test_ruler_controls_are_in_the_metal_toolbar(window):
+    """The ruler is a map tool, so metal mode gets the button and mode selector too."""
+    from PyQt5.QtWidgets import QComboBox, QToolBar, QToolButton
+
+    toolbar = window.findChildren(QToolBar)[0]
+    assert window._layout.ruler_btn in toolbar.findChildren(QToolButton)
+    assert window._layout.ruler_mode_combo in toolbar.findChildren(QComboBox)
+
+    window._layout.ruler_btn.setChecked(True)
+    try:
+        assert window._layout.ruler_active
+    finally:
+        window._layout.ruler_btn.setChecked(False)
 
 
 def test_metal_mode_shows_no_tree(window):

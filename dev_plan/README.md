@@ -94,6 +94,15 @@ Physical layout, heat-map grids and legends, contours, and placement fixes.
 | [grid_cli_and_hover.md](physical/grid_cli_and_hover.md) | Grid size via CLI and the hover coordinate/grid readout. | current |
 | [oriented_block_placement_fix.md](physical/oriented_block_placement_fix.md) | Correct oriented-placement origin; fixes issue 1119. | current |
 
+## GUI utilities (`gui/`)
+
+Map interaction tools.
+
+| document | summary | status |
+|---|---|---|
+| [ruler_utility.md](gui/ruler_utility.md) | Requirements: ruler modes, K/button toggle, yellow top-layer overlay. | current |
+| [ruler_utility_plan.md](gui/ruler_utility_plan.md) | Approved implementation plan: RulerTool, toolbar controls, K/Escape, tests. | current |
+
 ## User interface (`ui/`)
 
 Cross-mode UI behavior and documentation work.

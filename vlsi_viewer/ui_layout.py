@@ -1,15 +1,17 @@
 """Layout view: 2-D heat map + boundary outlines, driven by GenericGraphicsView."""
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QComboBox, QDoubleSpinBox, QGraphicsPixmapItem, QGraphicsPolygonItem,
-    QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+    QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton, QShortcut, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 from .genericView import GenericGraphicsView
 from .heatmap import grid_to_image, thermal_color
 from .physical import PhysicalData
 from .region import selection_from_points
+from .ruler import MODES, RulerTool
 
 # Density maps come first, then power maps: a PD engineer reads utilisation and then
 # where the switching power is. Pin density is a density map, so it stays above the
@@ -85,11 +87,21 @@ class LayoutView(QWidget):
         self._rubber_item = None
         self._view = GenericGraphicsView(self)
         self._view.enableFitKet(Qt.Key_F)
+        self._ruler = RulerTool(self._view.scene())
+        self._build_ruler_controls()
+
         self._view.sigSceneMouseMoved.connect(self._on_hover)
+        self._view.sigSceneMouseMoved.connect(self._ruler.on_move)
+        self._view.sigSelectPos.connect(self._on_ruler_click)
         if selectable:
             self._view.sigSelectDragged.connect(self._on_select_dragged)
             self._view.sigSelectArea.connect(self._on_select_area)
             self._view.sigSelectPos.connect(self._on_select_pos)
+        # View-scoped so typing "k" in the search box or tree keeps working.
+        self._ruler_key = QShortcut(QKeySequence(Qt.Key_K), self._view)
+        self._ruler_key.setContext(Qt.WidgetWithChildrenShortcut)
+        self._ruler_key.setAutoRepeat(False)
+        self._ruler_key.activated.connect(self.ruler_btn.toggle)
         scene = self._view.scene()
         self._pix_item = QGraphicsPixmapItem()
         scene.addItem(self._pix_item)
@@ -166,6 +178,41 @@ class LayoutView(QWidget):
         the entire row and leaves the boxes 0 px wide and invisible.
         """
         box.setMaximumWidth(96)
+
+    # -- ruler controls ----------------------------------------------------
+    def _build_ruler_controls(self):
+        """Widgets the toolbar adopts; owned here so K and the tool stay in sync."""
+        self.ruler_btn = QToolButton()
+        self.ruler_btn.setText("Ruler")
+        self.ruler_btn.setCheckable(True)
+        self.ruler_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.ruler_btn.setToolTip(
+            "Measure on the map (K): click anchor, move, click to finish")
+        self.ruler_btn.toggled.connect(self._on_ruler_toggled)
+
+        self.ruler_mode_combo = QComboBox()
+        for key, label in MODES:
+            self.ruler_mode_combo.addItem(label, key)
+        self.ruler_mode_combo.setToolTip("Ruler mode")
+        self.ruler_mode_combo.currentIndexChanged.connect(self._on_ruler_mode)
+
+    def _on_ruler_toggled(self, active):
+        self._remove_rubber()
+        self._ruler.set_active(active)
+
+    def _on_ruler_mode(self, _index):
+        self._ruler.set_mode(self.ruler_mode_combo.currentData())
+
+    def _on_ruler_click(self, viewport_pt):
+        if self._ruler.active:
+            self._ruler.on_click(self._view.mapToScene(viewport_pt))
+
+    @property
+    def ruler_active(self):
+        return self._ruler.active
+
+    def clear_rulers(self):
+        self._ruler.clear()
 
     # -- fixed overlay legend ---------------------------------------------
     def _build_legend(self):
@@ -285,7 +332,7 @@ class LayoutView(QWidget):
 
     def _on_select_dragged(self, rect):
         """Update the rubber band during a left drag; no statistics yet."""
-        if not self._selectable:
+        if not self._selectable or self._ruler.active:
             return
         scene_rect = self._view.mapToScene(rect).boundingRect()
         if self._rubber_item is None:
@@ -302,13 +349,13 @@ class LayoutView(QWidget):
             self._rubber_item.setRect(scene_rect)
 
     def _on_select_area(self, rect):
-        if not self._selectable:
+        if not self._selectable or self._ruler.active:
             return
         self._remove_rubber()
         self._set_selection(self._selection_from_viewport_rect(rect))
 
     def _on_select_pos(self, pt):
-        if not self._selectable:
+        if not self._selectable or self._ruler.active:
             return
         self._remove_rubber()
         px, py = self._viewport_point_to_physical(pt)
@@ -409,6 +456,10 @@ class LayoutView(QWidget):
         self._contour_items = []
         self._contour_path = None
 
+    def _map_scene_rect(self):
+        """The die's scene rect; rulers must not widen what Fit frames."""
+        return self._pix_item.sceneBoundingRect()
+
     def refresh(self):
         x0, y0, x1, y1 = self._physical.extent
         arr = self._physical.heat(self._kind)
@@ -417,10 +468,10 @@ class LayoutView(QWidget):
         self._pix_item.setOffset(QPointF(x0, y0))
         self._pix_item.setScale(self._physical.grid_size)
         self._rebuild_boundaries()
-        self._view.updateBoundingRect()
+        self._view.updateBoundingRect(self._map_scene_rect())
 
     def _fit(self):
-        self._view.updateBoundingRect()
+        self._view.updateBoundingRect(self._map_scene_rect())
         self._view.fit()
 
 
