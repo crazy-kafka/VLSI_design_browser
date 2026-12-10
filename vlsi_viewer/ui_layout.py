@@ -1,21 +1,24 @@
 """Layout view: 2-D heat map + boundary outlines, driven by GenericGraphicsView."""
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
-from PyQt5.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QPixmap, QPolygonF
+from PyQt5.QtGui import (
+    QBrush, QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
+    QPolygonF,
+)
 from PyQt5.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QGraphicsPixmapItem, QGraphicsPolygonItem,
-    QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton, QShortcut, QToolButton,
-    QVBoxLayout, QWidget,
+    QComboBox, QDoubleSpinBox, QGraphicsPathItem, QGraphicsPixmapItem,
+    QGraphicsPolygonItem, QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton,
+    QShortcut, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .genericView import GenericGraphicsView
 from .heatmap import grid_to_image, thermal_color
+from .layout_map import shadow_argb
 from .physical import PhysicalData
 from .region import selection_from_points
 from .ruler import MODES, RulerTool
 
-# Density maps come first, then power maps: a PD engineer reads utilisation and then
-# where the switching power is. Pin density is a density map, so it stays above the
-# power group even though it is only offered when the source carries pin geometry.
+# The Layout map is first and default in physical mode; the numeric heat maps follow.
+LAYOUT_TYPE = ("layout", "Layout")
 DENSITY_TYPES = [("density", "Cell density"), ("ulvt", "ULVT density")]
 POWER_TYPES = [("leakage", "Leakage power"), ("dynamic", "Dynamic power"),
                ("bi_dynamic", "B/I dynamic power")]
@@ -30,20 +33,21 @@ _SELECTION_FILL = QColor(0xFF, 0x2D, 0xE0, 35)
 def _kinds_for(physical):
     """The map selector's entries for a physical source.
 
-    Density maps (and pin density, when the source has pin geometry) come first; the
-    power maps follow. A source with no pin geometry (the json path, whose cells come
-    from a ``cell_info.json``) does not offer pin density at all.
+    Layout comes first; the numeric density maps follow, then power maps. Pin density
+    joins the density group when the source has pin geometry. A source with no pin
+    geometry (the json path, whose cells come from a ``cell_info.json``) does not offer
+    pin density at all.
     """
-    kinds = list(DENSITY_TYPES)
+    kinds = [LAYOUT_TYPE] + list(DENSITY_TYPES)
     if getattr(physical, "has_pins", False):
         kinds.append(("pins", "Pin density"))
     return kinds + POWER_TYPES
 
 
 class LayoutView(QWidget):
-    """Right-hand panel: GenericGraphicsView heat map + controls + legend.
+    """Right-hand panel: GenericGraphicsView layout/heat map + controls + legend.
 
-    Scene coordinates are physical (x right, y up): the heat image is flipped
+    Scene coordinates are physical (x right, y up): map images are flipped
     vertically and boundary vertices are mapped ``(x, y) -> (x, y0 + y1 - y)``.
     """
 
@@ -57,10 +61,11 @@ class LayoutView(QWidget):
         """``physical`` is any render source, not just :class:`PhysicalData`.
 
         It must expose ``extent``, ``grid_size``, ``rows``, ``cols``, ``boundary_polys`` and
-        ``heat(kind)``. A source may also expose ``kinds()`` to supply its own map list -
-        which is how metal mode replaces the combo entirely - and ``contour_for`` if it has
-        contours at all. Duck-typing rather than a base class because the two grids have
-        almost nothing else in common.
+        ``heat(kind)``. A physical source also supplies ``_geom``/``_is_macro`` plus the
+        precomputed ``_layout_mask``/``_layout_pixel`` used by the Layout map. A source may
+        also expose ``kinds()`` to supply its own map list - which is how metal mode replaces
+        the combo entirely - and ``contour_for`` if it has contours at all. Duck-typing
+        rather than a base class because the two grids have almost nothing else in common.
 
         ``external_controls`` leaves the controls row unparented so a side panel can adopt
         the min/max and Fit widgets; the attributes stay here either way, so nothing that
@@ -105,6 +110,8 @@ class LayoutView(QWidget):
         scene = self._view.scene()
         self._pix_item = QGraphicsPixmapItem()
         scene.addItem(self._pix_item)
+        self._shadow_pixmap_cache = None
+        self._macro_item = None if self._fixed_ratio else self._build_macro_item()
         self._boundary_items = []
         self._contour_items = []
         self._contour_path = None
@@ -119,6 +126,7 @@ class LayoutView(QWidget):
         root.addWidget(self._view, 1)
 
         self._build_legend()
+        self._update_layout_controls()
         self._autoset_range()
         self.refresh()
         self._fit()
@@ -139,13 +147,15 @@ class LayoutView(QWidget):
         self.type_combo.currentIndexChanged.connect(self._on_type)
         row.addWidget(self.type_combo)
 
-        row.addWidget(QLabel("Min:"))
+        self.min_label = QLabel("Min:", self)
+        row.addWidget(self.min_label)
         self.min_spin = QDoubleSpinBox()
         self.min_spin.setDecimals(3)
         self.min_spin.setRange(0.0, 1e12)
         self.min_spin.valueChanged.connect(self._apply_range)
         row.addWidget(self.min_spin)
-        row.addWidget(QLabel("Max:"))
+        self.max_label = QLabel("Max:", self)
+        row.addWidget(self.max_label)
         self.max_spin = QDoubleSpinBox()
         self.max_spin.setDecimals(3)
         self.max_spin.setRange(1e-6, 1e12)
@@ -241,18 +251,23 @@ class LayoutView(QWidget):
         from the combo, and both routes have to go through the same range bookkeeping or the
         min/max would reset depending on how the map was chosen.
         """
-        self._ranges[self._kind] = (self._lo, self._hi)  # remember where we came from
+        if self._kind != "layout":
+            self._ranges[self._kind] = (self._lo, self._hi)  # remember where we came from
         self._kind = kind
-        saved = self._ranges.get(kind)
-        if saved is None:
-            self._autoset_range()   # first visit to this map: derive from the data
-        else:
-            self._set_range(*saved)  # revisit: restore what the user left behind
+        if kind != "layout":
+            saved = self._ranges.get(kind)
+            if saved is None:
+                self._autoset_range()   # first visit to this map: derive from the data
+            else:
+                self._set_range(*saved)  # revisit: restore what the user left behind
+        self._update_layout_controls()
         self.refresh()
         if self._last_scene_pt is not None:
             self._on_hover(self._last_scene_pt)
 
     def _apply_range(self):
+        if self._kind == "layout":
+            return
         self._lo = self.min_spin.value()
         self._hi = max(self.max_spin.value(), self._lo + 1e-9)
         self._legend.set_range(self._lo, self._hi)
@@ -264,6 +279,8 @@ class LayoutView(QWidget):
         Public counterpart of ``_set_range``: same push into the spin boxes and legend, plus
         the repaint, so a caller outside this class cannot land in a half-updated state.
         """
+        if self._kind == "layout":
+            return
         self._set_range(lo, hi)
         self.refresh()
 
@@ -279,6 +296,8 @@ class LayoutView(QWidget):
         self._legend.set_range(lo, hi)
 
     def _autoset_range(self):
+        if self._kind == "layout":
+            return                  # no numeric heat map to range
         if self._fixed_ratio:
             # A ratio map is read against the top of its ramp, not against its own maximum.
             self._set_range(0.0, 1.0)
@@ -300,13 +319,69 @@ class LayoutView(QWidget):
         ix = int((px - x0) // g)
         iy = int((py - y0) // g)
         if 0 <= ix < self._physical.cols and 0 <= iy < self._physical.rows:
-            val = self._physical.heat(self._kind)[iy, ix]
-            self.hover_changed.emit(
-                f"x={px:.2f}  y={py:.2f}   {self._kind}[{iy},{ix}] = {val:.3f}")
+            if self._kind == "layout":
+                self.hover_changed.emit(f"x={px:.2f}  y={py:.2f}")
+            else:
+                val = self._physical.heat(self._kind)[iy, ix]
+                self.hover_changed.emit(
+                    f"x={px:.2f}  y={py:.2f}   {self._kind}[{iy},{ix}] = {val:.3f}")
             self.cell_hovered.emit(ix, iy)
         else:
             self.hover_changed.emit(f"x={px:.2f}  y={py:.2f}")
             self.cell_hovered.emit(-1, -1)
+
+    # -- layout map --------------------------------------------------------
+    def _build_macro_item(self):
+        """One vector item for every hard macro; None when the source has none."""
+        boxes = self._physical._geom[self._physical._is_macro]
+        if not boxes.size:
+            return None
+        x0, y0, x1, y1 = self._physical.extent
+        path = QPainterPath()
+        path.setFillRule(Qt.WindingFill)
+        for bx0, by0, bx1, by1 in boxes:
+            bx0 = max(float(bx0), x0)
+            bx1 = min(float(bx1), x1)
+            by0 = max(float(by0), y0)
+            by1 = min(float(by1), y1)
+            if bx1 <= bx0 or by1 <= by0:
+                continue
+            path.addRect(QRectF(bx0, y0 + y1 - by1, bx1 - bx0, by1 - by0))
+        if path.isEmpty():
+            return None
+        item = QGraphicsPathItem(path)
+        item.setBrush(QBrush(QColor(0x66, 0xCD, 0xAA, 235)))
+        pen = QPen(QColor(0xC8, 0xF7, 0xE8), 0)
+        pen.setCosmetic(True)
+        item.setPen(pen)
+        item.setZValue(5)
+        item.setAcceptedMouseButtons(Qt.NoButton)
+        self._view.scene().addItem(item)
+        return item
+
+    def _shadow_pixmap(self):
+        if self._shadow_pixmap_cache is None:
+            mask = self._physical._layout_mask
+            argb = shadow_argb(mask)
+            height, width = mask.shape
+            img = QImage(argb.data, width, height, width * 4,
+                         QImage.Format_ARGB32).mirrored(False, True)
+            self._shadow_pixmap_cache = QPixmap.fromImage(img)
+        return self._shadow_pixmap_cache
+
+    def _update_layout_controls(self):
+        numeric = self._kind != "layout"
+        self._legend.setVisible(numeric)
+        # With external controls these widgets belong to the metal toolbar (or are not
+        # placed at all); only the physical controls row toggles them here. The two
+        # labels are never placed in metal mode, so they must stay explicitly hidden.
+        if self._external_controls:
+            self.min_label.hide()
+            self.max_label.hide()
+            return
+        for widget in (self.min_label, self.min_spin,
+                       self.max_label, self.max_spin):
+            widget.setVisible(numeric)
 
     def _viewport_point_to_physical(self, pt):
         x0, y0, _x1, y1 = self._physical.extent
@@ -462,11 +537,24 @@ class LayoutView(QWidget):
 
     def refresh(self):
         x0, y0, x1, y1 = self._physical.extent
-        arr = self._physical.heat(self._kind)
-        img = grid_to_image(arr, self._lo, self._hi).mirrored(False, True)
-        self._pix_item.setPixmap(QPixmap.fromImage(img))
-        self._pix_item.setOffset(QPointF(x0, y0))
-        self._pix_item.setScale(self._physical.grid_size)
+        if self._kind == "layout":
+            self._pix_item.setPixmap(self._shadow_pixmap())
+            self._pix_item.setPos(QPointF(x0, y0))
+            self._pix_item.setOffset(QPointF(0, 0))
+            self._pix_item.setScale(self._physical._layout_pixel)
+            self._pix_item.setTransformationMode(Qt.SmoothTransformation)
+            if self._macro_item is not None:
+                self._macro_item.setVisible(True)
+        else:
+            arr = self._physical.heat(self._kind)
+            img = grid_to_image(arr, self._lo, self._hi).mirrored(False, True)
+            self._pix_item.setPixmap(QPixmap.fromImage(img))
+            self._pix_item.setPos(QPointF(x0, y0))
+            self._pix_item.setOffset(QPointF(0, 0))
+            self._pix_item.setScale(self._physical.grid_size)
+            self._pix_item.setTransformationMode(Qt.FastTransformation)
+            if self._macro_item is not None:
+                self._macro_item.setVisible(False)
         self._rebuild_boundaries()
         self._view.updateBoundingRect(self._map_scene_rect())
 

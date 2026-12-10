@@ -39,15 +39,15 @@ SIZE = (1600, 900)
 # widest values lose their leading digits, so that capture gets a wider window. Its 750x495
 # die is landscape, so the window is shorter too, or the map letterboxes in black bars.
 SIZES = {"physical": (1920, 650)}
-# Which shortcut each image is: compare = the two-version diff, physical = the heat map, metal =
-# the per-layer routing map.
+# Which shortcut each image is: compare = the two-version diff, physical = the default layout
+# map, metal = the per-layer routing map.
 CAPTURES = [("compare", "json"), ("physical", "physical"), ("metal", "metal")]
 # A pane is sized from its *hint* unless someone says otherwise, so the physical window gave the
 # tree only the sum of its columns and they came out 3-22 px wide, every value clipped to "1.60",
 # "68%". Metal mode sets its own pane widths (ui_main.py); this is the one the physical window
 # needs to stay legible next to the map at this size.
 PANE_SIZES = {"physical": [1200, 720]}
-# The density column and the first heat map are computed on a background thread, and the tree's
+# The density column is computed on a background thread, and the tree's
 # columns are laid out on the first resize: the window is shown and the loop spun before it is
 # grabbed, or the capture is a half-drawn window.
 SETTLE = 60

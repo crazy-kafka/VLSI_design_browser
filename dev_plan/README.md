@@ -102,6 +102,8 @@ Map interaction tools.
 |---|---|---|
 | [ruler_utility.md](gui/ruler_utility.md) | Requirements: ruler modes, K/button toggle, yellow top-layer overlay. | current |
 | [ruler_utility_plan.md](gui/ruler_utility_plan.md) | Approved implementation plan: RulerTool, toolbar controls, K/Escape, tests. | current |
+| [layout_map.md](gui/layout_map.md) | Requirements: default layout map with macros, boundary and scalable std-cell rendering. | current |
+| [layout_map_plan.md](gui/layout_map_plan.md) | Approved plan: raster std-cell shadow, vector macros, non-numeric map UI, tests. | current |
 
 ## User interface (`ui/`)
 

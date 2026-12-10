@@ -1,4 +1,4 @@
-"""Physical mode: build the 2-D heat-map grids (density / leakage / dynamic power).
+"""Physical mode: build the 2-D heat-map grids and the Layout map's cell silhouette.
 
 Placement + orientation follow DEF semantics: each instance's ``location_x/y`` is
 the lower-left corner of its (possibly rotated) bounding box, and ``orient`` is one
@@ -16,6 +16,7 @@ from . import config, contour, schema
 from .assembly import (HierarchyAssembler, _ORIENT_MATRIX, boundary_bounds,
                        placement_origin)
 from .coordinateProcess import CoordinateProcess, Orient
+from .layout_map import build_shadow
 from .loader import load_block, load_cell_info
 
 logger = logging.getLogger(__name__)
@@ -87,6 +88,10 @@ class PhysicalData:
         # a source with no pins at all (the json path), which is what keeps the map out of the
         # selector there.
         self._pins = None
+        # Standard-cell silhouette for the Layout map, built by ``build_physical``
+        # (like ``_pins``). Row 0 is physical y0; ``_layout_pixel`` is microns/px.
+        self._layout_mask = None
+        self._layout_pixel = None
         # Per-box cell code + a small per-cell attribute table, filled by
         # ``build_physical`` after construction (like ``_pins``). The region tree
         # needs them to reproduce the hierarchy metrics from the box slices.
@@ -746,10 +751,17 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
 
     logger.info("physical: %d cell box(es), grid %d x %d, extent %s",
                 n, rows, cols, extent)
+    t0 = time.perf_counter()
+    layout_mask, layout_pixel = build_shadow(geom, is_macro, extent, grid_size)
+    logger.info("physical: layout shadow %d x %d px @ %.3g um/px, %d occupied px (%.2fs)",
+                layout_mask.shape[1], layout_mask.shape[0], layout_pixel,
+                int(layout_mask.sum()), time.perf_counter() - t0)
     data = PhysicalData(top, boundary_polys, grid_size,
                         extent, rows, cols, density, leakage, dynamic, bi_dynamic, ulvt,
                         geom, is_ulvt, is_macro, is_phys_only, leak, dyn,
                         leaf_paths, contour_gap)
+    data._layout_mask = layout_mask
+    data._layout_pixel = layout_pixel
     data._cell_codes = cell_codes
     data._cell_attrs = _cell_attr_arrays(cells)
     if pins:

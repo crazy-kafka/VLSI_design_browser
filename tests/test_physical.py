@@ -235,6 +235,29 @@ def test_cell_codes_and_attrs_align_with_sorted_boxes(tmp_path):
         assert bool(pd_._is_macro[i]) is want["macro"]
 
 
+def test_layout_shadow_is_built_with_the_physical_data(tmp_path):
+    cell = tmp_path / "cell.json"
+    cell.write_text(json.dumps({
+        "STD": {"area": 4.0, "size_x": 2, "size_y": 2},
+        "TAP": {"area": 1.0, "size_x": 1, "size_y": 1, "is_physical_only": True},
+        "SRAM": {"area": 25.0, "size_x": 5, "size_y": 5, "is_macro": True},
+    }))
+    b = _block(tmp_path, "TOP", {
+        "s": {"cell_name": "STD", "location_x": 0, "location_y": 0},
+        "t": {"cell_name": "TAP", "location_x": 4, "location_y": 0},
+        "m": {"cell_name": "SRAM", "location_x": 10, "location_y": 10},
+    }, boundary=[(0, 0), (20, 20)])
+    pd_ = build_physical([b], str(cell), grid_size=4.0)
+
+    assert pd_._layout_pixel == pytest.approx(0.5)
+    assert pd_._layout_mask.shape == (40, 40)
+    # STD (2x2) and the physical-only TAP (1x1) are in the shadow; the macro is not.
+    assert pd_._layout_mask.sum() == 20
+    assert pd_._layout_mask[0, 0]
+    assert pd_._layout_mask[0, 8]
+    assert not pd_._layout_mask[20, 20]
+
+
 def test_path_tagging_and_hierarchy_density(tmp_path):
     import json as _json
     cell = tmp_path / "cell.json"

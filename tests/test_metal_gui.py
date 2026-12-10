@@ -99,6 +99,22 @@ def test_ruler_controls_are_in_the_metal_toolbar(window):
         window._layout.ruler_btn.setChecked(False)
 
 
+def test_metal_mode_does_not_show_the_unplaced_range_labels(app, window):
+    """The physical controls row is not installed in metal mode.
+
+    Its Min/Max labels are owned by LayoutView but placed only in physical mode; they
+    must not auto-show over the map when the metal window is shown.
+    """
+    window.resize(1400, 800)
+    window.show()
+    app.processEvents()
+    try:
+        assert not window._layout.min_label.isVisible()
+        assert not window._layout.max_label.isVisible()
+    finally:
+        window.close()
+
+
 def test_metal_mode_shows_no_tree(window):
     from PyQt5.QtWidgets import QSplitter
 

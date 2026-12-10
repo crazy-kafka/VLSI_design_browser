@@ -2,7 +2,7 @@
 
     python quickstart.py            list the shortcuts
     python quickstart.py json       sample_data/*.json           (two-version compare)
-    python quickstart.py physical   sample_data/physical/*.json  (2-D density heat map)
+    python quickstart.py physical   sample_data/physical/*.json  (Layout map + heat maps)
     python quickstart.py def        sample_data/eda/core.def   + cells.lef
     python quickstart.py verilog    sample_data/eda/core.v     + cells.lef
 
@@ -22,8 +22,8 @@ SAMPLE = os.path.join(HERE, "sample_data")
 
 SHORTCUTS = {
     "json": ("sample_data/*.json", "two-version compare"),
-    "physical": ("sample_data/physical/*.json", "2-D density heat map"),
-    "def": ("sample_data/eda/core.def", "DEF + LEF + power JSON, heat map"),
+    "physical": ("sample_data/physical/*.json", "Layout map + heat maps"),
+    "def": ("sample_data/eda/core.def", "DEF + LEF + power JSON, Layout + heat maps"),
     "verilog": ("sample_data/eda/core.v", "Verilog + LEF, tree only"),
     "metal": ("sample_data/metal/*.def", "DEF + tech LEF, metal density"),
 }
@@ -47,7 +47,7 @@ def argv_for(name):
                 "--physical_mode"]
     eda = os.path.join(SAMPLE, "eda")
     if name == "def":
-        # DEF carries placement, so this flow gets the heat map; drop the flag for the
+        # DEF carries placement, so this flow gets the layout view; drop the flag for the
         # tree on its own. The DEF itself carries no power, so --json fills it in and
         # the leakage and dynamic maps have something to draw.
         return ["def", "--def", os.path.join(eda, "core.def"),

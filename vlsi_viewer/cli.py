@@ -72,10 +72,10 @@ def _add_json_fill(parser, netlist: bool = False):
 
 
 def _add_physical(parser):
-    """Heat-map options, only for the subcommands that place instances."""
+    """Physical-mode options, only for the subcommands that place instances."""
     parser.add_argument(
         "--grid_size", type=float, default=config.DEFAULT_GRID_SIZE, metavar="N",
-        help="physical-mode heat-map grid cell size (default: %(default)s)")
+        help="physical-mode grid cell size (default: %(default)s)")
     parser.add_argument(
         "--contour_gap", type=float, default=None, metavar="N",
         help="physical-mode hierarchy contour merge gap; defaults to "
@@ -101,7 +101,7 @@ def parse_args(argv=None):
                       help="instance_info.json block files for the second design "
                            "(reuses --cell_info)")
     mode.add_argument("--physical_mode", action="store_true",
-                      help="render a 2-D heat map (layout view) instead of compare")
+                      help="render the layout view (Layout map + heat maps) instead of compare")
     _add_physical(p)
     _add_pipeline(p)
     _add_shared(p)
@@ -138,7 +138,7 @@ def parse_args(argv=None):
     mode.add_argument("--compare_def", nargs="+", metavar="DEF",
                       help="DEF file(s) for the second design (reuses --lef)")
     mode.add_argument("--physical_mode", action="store_true",
-                      help="render a 2-D heat map (layout view) instead of compare")
+                      help="render the layout view (Layout map + heat maps) instead of compare")
     p.add_argument("--compare_top", metavar="NAME",
                    help="override the second design's DESIGN name")
     p.add_argument("--out", metavar="DIR",
@@ -163,7 +163,7 @@ def parse_args(argv=None):
     p.add_argument("--top", metavar="NAME", help="override the top block name")
     p.add_argument("--grid-size", type=float, default=config.DEFAULT_METAL_GRID_SIZE,
                    metavar="N",
-                   help="heat-map grid cell size in um (default: %(default)s)")
+                   help="grid cell size in um (default: %(default)s)")
     p.add_argument("--macro-block-layers", type=int,
                    default=config.DEFAULT_MACRO_BLOCK_LAYERS, metavar="N",
                    help="fallback only: how many bottom layers of the whole stack a macro "

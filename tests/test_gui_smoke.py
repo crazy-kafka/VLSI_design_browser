@@ -30,6 +30,48 @@ def _tiny_physical(tmp_path, pins=None):
     return build_physical([str(top)], str(cell), grid_size=4.0, pins=pins)
 
 
+def _tiny_physical_macro(tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+    cell = tmp_path / "cell_macro.json"
+    cell.write_text(json.dumps({
+        "C1": {"area": 4, "size_x": 2, "size_y": 2},
+        "M1": {"area": 16, "size_x": 4, "size_y": 4, "is_macro": True},
+    }))
+    top = tmp_path / "top_macro.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP",
+        "boundary": [(0, 0), (20, 20)],
+        "instances": {
+            "c": {"cell_name": "C1", "location_x": 0, "location_y": 0,
+                  "leakage_power": 1.0, "dynamic_power": 2.0},
+            "m": {"cell_name": "M1", "location_x": 10, "location_y": 10},
+        },
+    }))
+    return build_physical([str(top)], str(cell), grid_size=4.0)
+
+
+def _tiny_physical_offset(tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+    cell = tmp_path / "cell_offset.json"
+    cell.write_text(json.dumps({
+        "C1": {"area": 4, "size_x": 2, "size_y": 2},
+        "M1": {"area": 16, "size_x": 4, "size_y": 4, "is_macro": True},
+    }))
+    top = tmp_path / "top_offset.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP",
+        "boundary": [(100, 100), (120, 120)],
+        "instances": {
+            "c": {"cell_name": "C1", "location_x": 100, "location_y": 100,
+                  "leakage_power": 1.0, "dynamic_power": 2.0},
+            "m": {"cell_name": "M1", "location_x": 110, "location_y": 110},
+        },
+    }))
+    return build_physical([str(top)], str(cell), grid_size=2.0)
+
+
 @pytest.fixture(scope="module")
 def app():
     return QApplication.instance() or QApplication([])
@@ -184,26 +226,28 @@ def test_layout_view_builds(app, tmp_path):
     pd_ = _tiny_physical(tmp_path)
     view = LayoutView(pd_)
     assert isinstance(view._view, GenericGraphicsView)
+    assert view._kind == "layout"
     assert len(view._view.scene().items()) >= 2  # pixmap + boundary outline
     assert len(view._boundary_items) == 1
     assert view._pix_item.pixmap() is not None and not view._pix_item.pixmap().isNull()
 
 
 def test_map_selector_puts_density_above_power_and_pins_with_density(app, tmp_path):
-    """Density maps first, then power; pin density sits with the density maps."""
+    """Layout first, then density maps, then power; pin density joins the density maps."""
     from vlsi_viewer.ui_layout import HEAT_TYPES, LayoutView
 
     keys = ["density", "ulvt", "leakage", "dynamic", "bi_dynamic"]
     assert [key for key, _label in HEAT_TYPES] == keys
     plain = LayoutView(_tiny_physical(tmp_path))
-    assert [key for key, _label in plain._kinds] == keys
-    assert plain.type_combo.count() == len(keys)
-    assert plain.type_combo.itemText(4) == "B/I dynamic power"
+    assert [key for key, _label in plain._kinds] == ["layout"] + keys
+    assert plain.type_combo.count() == len(keys) + 1
+    assert plain.type_combo.itemText(0) == "Layout"
+    assert plain.type_combo.itemText(5) == "B/I dynamic power"
 
     pinned = LayoutView(_tiny_physical(tmp_path, pins={"C1": [(1.0, 1.0)]}))
     assert [key for key, _label in pinned._kinds] == [
-        "density", "ulvt", "pins", "leakage", "dynamic", "bi_dynamic"]
-    assert pinned.type_combo.itemText(2) == "Pin density"
+        "layout", "density", "ulvt", "pins", "leakage", "dynamic", "bi_dynamic"]
+    assert pinned.type_combo.itemText(3) == "Pin density"
     # The count map must not put the source on the fixed [0, 1] ramp metal's metric uses:
     # that flag is what `physical.kinds()` would have flipped, for every map at once.
     assert pinned._fixed_ratio is False
@@ -218,6 +262,122 @@ def test_map_selector_puts_density_above_power_and_pins_with_density(app, tmp_pa
     assert pinned._kind == "bi_dynamic"
     assert pinned._fixed_ratio is False
     assert not pinned._pix_item.pixmap().isNull()
+
+
+def test_layout_is_default_and_first_in_the_selector(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    assert view._kind == "layout"
+    assert view.type_combo.currentIndex() == 0
+    assert view.type_combo.itemText(0) == "Layout"
+
+
+def test_layout_hides_the_legend_and_range_controls(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    view.resize(900, 500)
+    view.show()
+    app.processEvents()
+    try:
+        for widget in (view._legend, view.min_label, view.min_spin,
+                       view.max_label, view.max_spin):
+            assert not widget.isVisible()
+
+        view.set_kind("density")
+        app.processEvents()
+        for widget in (view._legend, view.min_label, view.min_spin,
+                       view.max_label, view.max_spin):
+            assert widget.isVisible()
+
+        view.set_kind("layout")
+        app.processEvents()
+        assert not view._legend.isVisible()
+    finally:
+        view.close()
+
+
+def test_layout_shadow_pixels_and_mirroring(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))   # one 2x2 cell at (0,0)
+    image = view._pix_item.pixmap().toImage()
+    assert (image.width(), image.height()) == (40, 40)
+    # The 2x2 cell sits at physical (0,0)-(2,2); the image is mirrored for display.
+    assert image.pixelColor(0, 36).alpha() == 255
+    assert image.pixelColor(3, 39).alpha() == 255
+    assert image.pixelColor(0, 0).alpha() == 0
+
+
+def test_layout_macro_path_is_one_vector_item(app, tmp_path):
+    from PyQt5.QtCore import QPointF
+    from PyQt5.QtWidgets import QGraphicsPathItem
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical_macro(tmp_path))
+    item = view._macro_item
+    assert isinstance(item, QGraphicsPathItem)
+    assert item.zValue() == 5
+    assert item.acceptedMouseButtons() == Qt.NoButton
+    assert item.brush().color().name() == "#66cdaa"
+    assert item.pen().color().name() == "#c8f7e8"
+    assert item.isVisible()
+    # macro (10,10)-(14,14) physical -> scene (10,6)-(14,10)
+    assert item.path().contains(QPointF(12, 8))
+    assert not item.path().contains(QPointF(1, 19))   # the std cell is not a macro
+
+    view.set_kind("density")
+    assert not item.isVisible()
+    view.set_kind("layout")
+    assert item.isVisible()
+
+
+def test_layout_pixmap_and_macros_follow_a_nonzero_origin(app, tmp_path):
+    from PyQt5.QtCore import QPointF, QRectF
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical_offset(tmp_path))
+    # scale is 0.5 um/px here, so an offset-based placement would land at (50, 50)
+    assert view._pix_item.sceneBoundingRect() == QRectF(100, 100, 20, 20)
+    assert view._view.boundingRect == QRectF(100, 100, 20, 20)
+    # macro (110,110)-(114,114) physical -> scene (110,106)-(114,110)
+    assert view._macro_item.path().contains(QPointF(112, 108))
+    image = view._pix_item.pixmap().toImage()
+    assert (image.width(), image.height()) == (80, 80)
+    assert image.pixelColor(0, 72).alpha() == 255
+
+    # The heat maps share the placement rule; they must stay on the die too.
+    view.set_kind("density")
+    assert view._pix_item.sceneBoundingRect() == QRectF(100, 100, 20, 20)
+
+
+def test_layout_scene_has_no_per_cell_items(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    one = LayoutView(_tiny_physical(tmp_path))
+    two = _tiny_layout(tmp_path)                  # two cells, same die
+    assert len(one._view.scene().items()) == len(two._view.scene().items())
+
+
+def test_layout_shadow_pixmap_is_cached(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    assert view._shadow_pixmap() is view._shadow_pixmap()
+    view.refresh()
+    assert view._shadow_pixmap() is view._shadow_pixmap()
+
+
+def test_layout_fit_rect_is_the_die(app, tmp_path):
+    from PyQt5.QtCore import QRectF
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    assert view._view.boundingRect == QRectF(0, 0, 20, 20)
+    view.refresh()
+    view._fit()
+    assert view._view.boundingRect == QRectF(0, 0, 20, 20)
 
 
 def test_tree_click_without_physical_does_not_raise(app, design):
@@ -320,6 +480,10 @@ def test_layout_legend_overlay(app, tmp_path):
     # legend is a fixed child of the graphics view (not a scene item)
     assert view._legend is not None
     assert view._legend.parent() is view._view
+    # the Layout map has no numeric ramp; a heat map brings the legend back
+    assert view._legend.isHidden()
+    view.set_kind("density")
+    assert not view._legend.isHidden()
     # set_range stores the range (drives the 0/25/50/75/100% tick values)
     view._legend.set_range(0.2, 0.8)
     assert view._legend._lo == 0.2
@@ -330,13 +494,15 @@ def test_layout_range_kept_across_map_switch(app, tmp_path):
     """A user-edited Min/Max survives switching map type away and back."""
     from vlsi_viewer.ui_layout import LayoutView
     view = LayoutView(_tiny_physical(tmp_path))
+    view.set_kind("density")
     view.min_spin.setValue(0.25)
     view.max_spin.setValue(0.75)
     assert (view._lo, view._hi) == (0.25, 0.75)
 
-    view.type_combo.setCurrentIndex(2)           # density -> leakage (auto-ranges)
+    view.set_kind("leakage")                     # unrelated auto-ranging map
     assert view._kind == "leakage"
-    view.type_combo.setCurrentIndex(0)           # back to density
+    view.set_kind("layout")                      # non-numeric map in between
+    view.set_kind("density")                     # back to density
 
     assert view._kind == "density"
     assert (view.min_spin.value(), view.max_spin.value()) == (0.25, 0.75)
@@ -354,6 +520,7 @@ def test_the_range_spin_boxes_are_visible(app, tmp_path):
     from vlsi_viewer.ui_layout import LayoutView
 
     view = LayoutView(_tiny_physical(tmp_path))
+    view.set_kind("density")
     view.resize(900, 500)
     view.show()
     app.processEvents()
@@ -367,7 +534,7 @@ def test_layout_first_visit_to_map_autotanges(app, tmp_path):
     from vlsi_viewer.ui_layout import LayoutView
     pd_ = _tiny_physical(tmp_path)
     view = LayoutView(pd_)
-    view.type_combo.setCurrentIndex(2)           # leakage: not visited yet
+    view.set_kind("leakage")                     # not visited yet
 
     assert view._kind == "leakage"
     assert view._lo == 0.0
@@ -424,6 +591,10 @@ def test_layout_hover_reports_coords_and_grid(app, tmp_path):
     view._on_hover(QPointF(2.0, 18.0))
     assert msgs and "x=2.00" in msgs[-1]
     assert "y=2.00" in msgs[-1]
+    assert "density" not in msgs[-1]           # Layout map: coordinates only
+
+    view.set_kind("density")
+    view._on_hover(QPointF(2.0, 18.0))
     assert "density[0,0] = 0.250" in msgs[-1]  # 2x2 cell fills 1/4 of the bin
     # out-of-die hover reports coordinates only
     view._on_hover(QPointF(50.0, 50.0))

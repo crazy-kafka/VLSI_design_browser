@@ -6,7 +6,7 @@ placed design or its routing on the other.
 
 <p>
   <a href="#usage"><img src="docs/compare.png" width="32%" alt="Two-version compare: V1 / V2 / Diff tabs above a hierarchy table of area, count, ULVT%, MB%, D1D2% and cell-type counts, each metric cell carrying a data bar or a red-to-green quality gradient."></a>
-  <a href="#physical-layout-mode"><img src="docs/physical.png" width="32%" alt="Physical mode: the hierarchy tree beside a 2-D cell-density heat map of a CPU cluster, with a thermal legend and a Density% column."></a>
+  <a href="#physical-layout-mode"><img src="docs/physical.png" width="32%" alt="Physical mode: the hierarchy tree beside a raster layout map of a CPU cluster, with the lavender standard-cell silhouette, aquamarine hard macros and block boundaries (ICC2-inspired)."></a>
   <a href="#metal-density-mode"><img src="docs/metal.png" width="32%" alt="Metal mode: a per-routing-layer utilisation map, with the hovered cell's arithmetic on the left and the layer table (width, spacing, pitch, direction, utilisation) on the right."></a>
 </p>
 
@@ -18,7 +18,7 @@ placed design or its routing on the other.
 pip install -r requirements.txt
 
 python quickstart.py json       # two-version compare over sample_data/*.json
-python quickstart.py physical   # a ~150k-instance CPU cluster as a density heat map
+python quickstart.py physical   # a ~150k-instance CPU cluster (Layout map + heat maps)
 python quickstart.py metal      # per-layer routing utilisation of a routed DEF
 ```
 
@@ -83,12 +83,13 @@ It has been run on real designs, and the numbers are on record rather than asser
 
 **Look at the silicon**
 
-- **Physical layout mode** — `--physical_mode` renders the placed design as a
-  2-D heat map (cell density / ULVT density / pin density when the cells came from a
-  DEF + LEF / leakage power / dynamic power / B/I dynamic power)
-  beside the hierarchy tree. Interactive pan/zoom/fit, a color range adjustable
-  in the UI, a fixed vertical thermal legend, and outlined block boundaries.
-  Hovering reports the cursor coordinates + grid value; clicking a hierarchy node
+- **Physical layout mode** — `--physical_mode` opens the **Layout** map by default: a
+  pre-rendered lavender silhouette of every standard cell, aquamarine hard macros and
+  outlined block boundaries (ICC2-inspired). Selectable 2-D heat maps follow in the same view (cell density / ULVT
+  density / pin density when the cells came from a DEF + LEF / leakage power / dynamic
+  power / B/I dynamic power). Interactive pan/zoom/fit; the numeric maps have an
+  adjustable color range and a fixed vertical thermal legend. Hovering reports the
+  cursor coordinates (plus the grid value on heat maps); clicking a hierarchy node
   draws a dashed contour around its instances (multiple loops for
   scatter-distributed blocks), and a "Density%" column reports each hierarchy's
   spacing density. Placement follows DEF semantics (lower-left `location_x/y` +
@@ -129,7 +130,7 @@ Preset shortcuts for the bundled samples, so nothing long has to be typed:
 ```bash
 python quickstart.py            # list the shortcuts
 python quickstart.py json       # sample_data/*.json             (two-version compare)
-python quickstart.py physical   # sample_data/physical/*.json    (2-D density heat map)
+python quickstart.py physical   # sample_data/physical/*.json    (Layout map + heat maps)
 python quickstart.py def        # sample_data/eda/core.def     + cells.lef
 python quickstart.py verilog    # sample_data/eda/core.v       + cells.lef
 python quickstart.py metal      # sample_data/metal/*.def + cells.lef + tech.lef
@@ -176,7 +177,7 @@ python main.py json --cell_info c.json --block_info a.json b.json \
 python main.py json --cell_info cell.json --block_info v1_a.json \
     --compare_block_info v2_a.json
 
-# physical layout mode: 2-D heat map (mutually exclusive with --compare_block_info);
+# physical layout mode: Layout map + heat maps (mutually exclusive with --compare_block_info);
 # uses the bundled ~150k-instance CPU-cluster sample
 python main.py json --cell_info sample_data/physical/cell_info.json \
     --block_info sample_data/physical/instance_info.json \
@@ -530,16 +531,19 @@ Macro columns (shown with `--include-macros`): **Macro Cnt** = count(`is_macro`)
 
 ## Physical layout mode
 
-![Physical mode on the bundled CPU-cluster sample: the hierarchy tree on the left, the cell-density heat map on the right.](docs/physical.png)
+![Physical mode on the bundled CPU-cluster sample: the hierarchy tree on the left, the raster layout map with the lavender standard-cell silhouette, aquamarine hard macros and block boundaries on the right.](docs/physical.png)
 
 `--physical_mode` (available on the `json` and `def` subcommands) replaces the compare
-view with an interactive **layout view** to the right of the hierarchy tree. The design
-is cut into an equal-size square grid (cell size set via `--grid_size`, default
-**3.0 × 3.0** in physical units), and each grid square is colored by one of the heat
-maps (density maps first, power maps below):
+view with an interactive **layout view** to the right of the hierarchy tree. The default
+**Layout** map renders every standard cell as one pre-rendered silhouette (no per-cell
+objects, so it scales to tens of millions of instances), hard macros as aquamarine rectangles,
+and block boundaries as outlines. The design is also cut into an equal-size square grid
+(cell size set via `--grid_size`, default **3.0 × 3.0** in physical units); selecting one
+of the heat maps colors each grid square (density maps first, power maps below):
 
 | Layer | Per-grid value | Default range |
 |---|---|---|
+| Layout | standard-cell silhouette; hard macros and boundaries vector | — |
 | Cell density | Σ(instance area overlapping the grid) / grid_area | 0.0 – 1.0 |
 | ULVT density | Σ(ULVT-instance area overlapping the grid) / grid_area | 0.0 – 1.0 |
 | Pin density | number of signal pins whose centre falls in the grid | 0 – max |
@@ -570,14 +574,15 @@ viewer has no separate net-switching power, capacitance or activity data — so 
 connected net is included to the extent the power file attributes it to the driving
 cell (the usual PD power-report convention).
 
-The heat-color **min/max range** is adjustable from the
+On the numeric heat maps the **min/max range** is adjustable from the
 layout controls and is remembered per map type (each map keeps whatever range you
 last left it on); a fully-packed bin (density 100%) renders the top gradient stop
 (near-white), and a fixed vertical thermal legend (navy → blue → cyan → green →
 yellow → red → near-white, matching the INNOVUS ramp) shows the current range with
-0/25/50/75/100% value ticks. Pan/zoom with the mouse wheel, press **`F`** to fit,
-and hover to read the cursor coordinates and grid value in the bottom-right status
-bar.
+0/25/50/75/100% value ticks. The Layout map has no numeric range, so its Min/Max
+controls and thermal legend are hidden and hover reports coordinates only. Pan/zoom
+with the mouse wheel, press **`F`** to fit, and hover to read the cursor coordinates
+(and grid value on heat maps) in the bottom-right status bar.
 
 #### Selected region tree
 
@@ -721,6 +726,7 @@ which files have to come out before this repository is published — in
 | `vlsi_viewer/parsers/` | vendored LEF / DEF / Verilog parsers (`DEF/`, `LEF/`, `verilog/`) — [their interface, for a project that wants to import them](PARSERS.md) |
 | `vlsi_viewer/parsers/convert.py` | EDA files → the viewer's `cell_info` / `instance_info` JSON |
 | `vlsi_viewer/physical.py` | physical mode: heat-map grids + per-hierarchy contour/density |
+| `vlsi_viewer/layout_map.py` | standard-cell silhouette rasterizer for the Layout map |
 | `vlsi_viewer/metal_db.py` | metal mode's intermediate db: the container, save/load, the shapes a replay reads back, and the mismatch that refuses one |
 | `vlsi_viewer/contour.py` | rectilinear union geometry (shapely) + box pre-merge |
 | `vlsi_viewer/heatmap.py` | thermal colormap, grid array → QImage |
