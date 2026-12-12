@@ -12,6 +12,16 @@ DEFAULT_GRID_SIZE = 3.0
 # Hierarchy contour: merge instances closer than this many grid cells.
 DEFAULT_CONTOUR_GAP_FACTOR = 2.0
 
+# Hierarchy density/contour backend: "pixel" (raster-derived), "exact" (merge+sweep/shapely),
+# or "none" (disable both computations). Pixel resolution is grid_size * the factor, coarsened
+# so the padded die's long side fits DEFAULT_CONTOUR_MAX_SIDE; rasterization is gated by the
+# slot semaphore and loops are capped at DEFAULT_CONTOUR_MAX_TRACE_EDGES boundary edges.
+DEFAULT_CONTOUR_BACKEND = "pixel"
+DEFAULT_CONTOUR_PIXEL_FACTOR = 0.5
+DEFAULT_CONTOUR_MAX_SIDE = 4096
+DEFAULT_CONTOUR_RASTER_SLOTS = 2
+DEFAULT_CONTOUR_MAX_TRACE_EDGES = 2_000_000
+
 # Metal-density-mode grid cell size. Finer than the physical-mode default on purpose: a
 # router's own gcell is 1-5 um, and at 3 um the quantisation noise of counting individual
 # wires per cell swamps the pattern. At 10 um a cell holds ~50-100 tracks on a 0.1-0.2 um

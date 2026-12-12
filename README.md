@@ -6,7 +6,7 @@ placed design or its routing on the other.
 
 <p>
   <a href="#usage"><img src="docs/compare.png" width="32%" alt="Two-version compare: V1 / V2 / Diff tabs above a hierarchy table of area, count, ULVT%, MB%, D1D2% and cell-type counts, each metric cell carrying a data bar or a red-to-green quality gradient."></a>
-  <a href="#physical-layout-mode"><img src="docs/physical.png" width="32%" alt="Physical mode: the hierarchy tree beside a raster layout map of a CPU cluster, with the lavender standard-cell silhouette, aquamarine hard macros and block boundaries (ICC2-inspired)."></a>
+  <a href="#physical-layout-mode"><img src="docs/physical.png" width="32%" alt="Physical mode: the hierarchy tree beside a raster layout map of a CPU cluster, with the grey standard-cell silhouette, aquamarine hard macros and block boundaries (ICC2-inspired)."></a>
   <a href="#metal-density-mode"><img src="docs/metal.png" width="32%" alt="Metal mode: a per-routing-layer utilisation map, with the hovered cell's arithmetic on the left and the layer table (width, spacing, pitch, direction, utilisation) on the right."></a>
 </p>
 
@@ -84,7 +84,7 @@ It has been run on real designs, and the numbers are on record rather than asser
 **Look at the silicon**
 
 - **Physical layout mode** — `--physical_mode` opens the **Layout** map by default: a
-  pre-rendered lavender silhouette of every standard cell, aquamarine hard macros and
+  pre-rendered grey silhouette of every standard cell, aquamarine hard macros and
   outlined block boundaries (ICC2-inspired). Selectable 2-D heat maps follow in the same view (cell density / ULVT
   density / pin density when the cells came from a DEF + LEF / leakage power / dynamic
   power / B/I dynamic power). Interactive pan/zoom/fit; the numeric maps have an
@@ -92,7 +92,8 @@ It has been run on real designs, and the numbers are on record rather than asser
   cursor coordinates (plus the grid value on heat maps); clicking a hierarchy node
   draws a dashed contour around its instances (multiple loops for
   scatter-distributed blocks), and a "Density%" column reports each hierarchy's
-  spacing density. Placement follows DEF semantics (lower-left `location_x/y` +
+  spacing density. A **Highlight** panel (or the tree's right-click menu) colors selected
+  hierarchies and their hard macros in the Layout map. Placement follows DEF semantics (lower-left `location_x/y` +
   `orient`); nested sub-blocks are composed through their placement frame.
 - **Metal density mode** — per-routing-layer utilisation from a routed DEF, with layer
   checkboxes, a signal/power split, and a hover readout showing the arithmetic behind the
@@ -212,8 +213,9 @@ python main.py verilog --verilog v1.v --compare_verilog v2.v --lef cells.lef --t
 | `metal` | `--def`, `--lef`, `--tech-lef`, `--top` | `--grid-size`, `--min-layer`, `--max-layer`, `--macro-block-layers`, `--min-segment-length`, `--jobs`, `--profile`, `--dump-db`, `--db`, `--dump-only` |
 
 Options shared by the first three: `--min-instances`, `--include-macros`, `--cache-dir`,
-`--force`, `--verbose`. `--grid_size` and `--contour_gap` apply to the two flows that can
-render a heat map; `metal` has its own `--grid-size` (default 10 µm) because the useful
+`--force`, `--verbose`. `--grid_size`, `--contour_gap`, `--contour_backend`,
+`--contour_pixel`, and `--contour_max_side` apply to the two flows that can render a heat map;
+`metal` has its own `--grid-size` (default 10 µm) because the useful
 resolution is different. `metal --jobs N` spreads the wiring pass over N processes — the
 per-net work has no dependency between nets, so it scales nearly linearly with cores; `1` (the
 default) keeps it all in one process, and `--profile` prints where a build's time went. `N` is a
@@ -531,7 +533,7 @@ Macro columns (shown with `--include-macros`): **Macro Cnt** = count(`is_macro`)
 
 ## Physical layout mode
 
-![Physical mode on the bundled CPU-cluster sample: the hierarchy tree on the left, the raster layout map with the lavender standard-cell silhouette, aquamarine hard macros and block boundaries on the right.](docs/physical.png)
+![Physical mode on the bundled CPU-cluster sample: the hierarchy tree on the left, the raster layout map with the grey standard-cell silhouette, aquamarine hard macros and block boundaries on the right.](docs/physical.png)
 
 `--physical_mode` (available on the `json` and `def` subcommands) replaces the compare
 view with an interactive **layout view** to the right of the hierarchy tree. The default
@@ -581,8 +583,9 @@ last left it on); a fully-packed bin (density 100%) renders the top gradient sto
 yellow → red → near-white, matching the INNOVUS ramp) shows the current range with
 0/25/50/75/100% value ticks. The Layout map has no numeric range, so its Min/Max
 controls and thermal legend are hidden and hover reports coordinates only. Pan/zoom
-with the mouse wheel, press **`F`** to fit, and hover to read the cursor coordinates
-(and grid value on heat maps) in the bottom-right status bar.
+with the mouse wheel, move the view with the **arrow keys** (when the map has focus),
+right-drag a dashed box to zoom into it, press **`F`** to fit, and hover to read the cursor
+coordinates (and grid value on heat maps) in the bottom-right status bar.
 
 #### Selected region tree
 
@@ -599,13 +602,53 @@ Selections can be made in physical mode only; metal mode is unchanged.
 
 #### Hierarchy contours & density
 
-Clicking a hierarchy node in the tree draws a dashed outline around that node's
-instances; clicking the same node again hides it, and clicking another node swaps
-it. Instances scattered beyond `--contour_gap` (default `2 × grid_size`) become
-**multiple loops**. A **Density%** column reports each hierarchy's spacing density
-`non-macro area / (contour area − macro area)` (higher-better gradient, range
-20%–65%). Contours/densities are computed lazily and cached, and boxes are
-pre-merged (exact) so the geometry scales to large (10M-instance) subsystems.
+Clicking a hierarchy node draws a dashed outline around that node's instances;
+clicking it again hides it, and clicking another swaps it. Instances closer than
+`--contour_gap` (default `2 × grid_size`) merge into one loop, so scatter becomes
+**multiple loops**. A **Density%** column reports `non-macro area / (contour area −
+macro area)` (higher-better gradient, range 20%–65%).
+
+Density% and contours are computed from a **pixel raster** by default: the hierarchy's
+boxes are padded by `--contour_gap/2`, rasterized at `grid_size/2` (coarsened so the
+longer side is at most `--contour_max_side` pixels), the occupied area feeds Density%,
+and contour loops are traced from the mask. This is about 5× faster than the exact
+geometry at scale (measured 2.1 s vs 10.9 s for the whole die at 2600×1800 µm,
+`--grid_size 2.28`, ~10M cells), with ~0.1–1% whole-die area error; **small or sparse
+hierarchies can show larger relative error** because isolated cells are inflated by the
+pixel grid. `--contour_backend exact` restores the exact merge/sweep + shapely path;
+`--contour_backend none` disables both computations (Density% shows em dashes and
+contour clicks are inert) for layout/heat-map-only sessions. `--contour_pixel` overrides
+the analysis pixel (0.57 µm is an accuracy middle ground; the layout map's 0.228 µm is a
+display oversample, not the analysis default). Physical-only cells remain excluded;
+macros stay in the contour and their exact area is subtracted, as before.
+
+#### Hierarchy highlight
+
+A **Highlight** button in the physical toolbar opens the **Hierarchy Highlight** dock: rows of
+exact hierarchy path + colour, with **Add row**, **Load JSON…** and **Dump JSON…**. Type a path
+with or without the top-level name (`core_0/ifu` or `CPU_CLUSTER/core_0/ifu`) and pick a colour;
+that hierarchy's standard cells are recoloured in the Layout map and its hard macros get a
+highlight-coloured overlay above the amber macro layer. Edits apply on Enter/focus-out, a nested
+highlight wins over its ancestor, and a misspelled exact path changes nothing. Highlighting is a
+Layout-map feature: the colours are hidden on numeric heat maps and return when Layout is selected.
+
+The same rows are also reachable from the hierarchy tree: right-click a node and choose
+**Highlight…** (opens the colour chooser and adds/updates the row) or **Dehighlight** (removes it).
+The panel and the map therefore always show the same configuration. Colours can be picked from the
+standard chooser (the preset swatches are registered there) or entered as an RGB hex value or
+colour name.
+
+**Dump JSON…** writes canonical full paths with `#rrggbb` colours, sorted:
+
+```json
+{
+  "CPU_CLUSTER/core_0/ifu": "#e6194b",
+  "CPU_CLUSTER/core_0/lsu": "#4363d8"
+}
+```
+
+**Load JSON…** accepts the same mapping (values may be hex or colour names) and replaces the
+current rows; an invalid file is reported and leaves the current configuration untouched.
 
 ## Metal density mode
 
@@ -727,10 +770,12 @@ which files have to come out before this repository is published — in
 | `vlsi_viewer/parsers/convert.py` | EDA files → the viewer's `cell_info` / `instance_info` JSON |
 | `vlsi_viewer/physical.py` | physical mode: heat-map grids + per-hierarchy contour/density |
 | `vlsi_viewer/layout_map.py` | standard-cell silhouette rasterizer for the Layout map |
+| `vlsi_viewer/raster_contour.py` | pixel density/contour raster helpers + boundary tracer |
 | `vlsi_viewer/metal_db.py` | metal mode's intermediate db: the container, save/load, the shapes a replay reads back, and the mismatch that refuses one |
 | `vlsi_viewer/contour.py` | rectilinear union geometry (shapely) + box pre-merge |
 | `vlsi_viewer/heatmap.py` | thermal colormap, grid array → QImage |
 | `vlsi_viewer/ui_layout.py` | layout view widget (heat map, controls, legend, contour overlay) |
+| `vlsi_viewer/ui_highlight.py` | hierarchy highlight dock panel + JSON load/dump |
 | `vlsi_viewer/genericView.py` | interactive QGraphicsView (pan / zoom / fit) |
 | `vlsi_viewer/coordinateProcess.py` | DEF-style orient & coordinate transforms |
 | `vlsi_viewer/Point.py`, `utils.py` | small shared helpers |

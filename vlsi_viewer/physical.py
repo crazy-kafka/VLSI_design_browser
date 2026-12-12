@@ -12,7 +12,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from . import config, contour, schema
+from . import config, contour, raster_contour, schema
 from .assembly import (HierarchyAssembler, _ORIENT_MATRIX, boundary_bounds,
                        placement_origin)
 from .coordinateProcess import CoordinateProcess, Orient
@@ -45,7 +45,8 @@ class PhysicalData:
     def __init__(self, top_name, boundary_polys, grid_size,
                  extent, rows, cols, density, leakage, dynamic, bi_dynamic, ulvt,
                  geom, is_ulvt, is_macro, is_phys_only, leak, dyn, leaf_paths,
-                 contour_gap):
+                 contour_gap, contour_backend="pixel", contour_pixel=None,
+                 contour_max_side=None, contour_grid=None):
         self.top_name = top_name
         self.boundary_polys = boundary_polys   # list of (name, [(x, y), ...]) in global coords
         self.grid_size = grid_size
@@ -67,6 +68,15 @@ class PhysicalData:
         self._dyn = dyn                        # (N,) float32
         self._leaf_paths = leaf_paths          # (N,) object array, sorted lexicographically
         self.contour_gap = contour_gap
+        self.contour_backend = contour_backend  # "pixel" | "exact" | "none"
+        self.contour_max_side = contour_max_side
+        if contour_backend == "pixel" and contour_grid is None:
+            contour_grid = raster_contour.raster_grid(
+                extent, contour_gap, grid_size, pixel=contour_pixel,
+                max_side=contour_max_side)
+        self._contour_grid = contour_grid       # (pixel, width, height, padded_extent)
+        self.contour_pixel = contour_grid[0] if contour_grid is not None else None
+        self._raster_slots = threading.BoundedSemaphore(config.DEFAULT_CONTOUR_RASTER_SLOTS)
         self._contour_cache = {}               # (path, gap) -> _ContourEntry
         self._contour_lock = threading.Lock()
         self._product_locks = {}               # (path, gap, product) -> Lock
@@ -102,6 +112,11 @@ class PhysicalData:
     def has_pins(self) -> bool:
         """Whether this layout carries a pin-density grid."""
         return self._pins is not None
+
+    @property
+    def contour_enabled(self) -> bool:
+        """False for the ``none`` backend: no density or contour computation."""
+        return self.contour_backend != "none"
 
     @property
     def boxes(self):
@@ -186,6 +201,67 @@ class PhysicalData:
             self._heavy_rects = 0
             self._heavy_points = 0
 
+    # -- pixel backend -----------------------------------------------------
+    def _check_pixel_gap(self, gap):
+        if gap != self.contour_gap:
+            raise ValueError(
+                f"pixel contour/density is fixed at gap {self.contour_gap}, got {gap}")
+
+    def _pixel_mask(self, path: str, sl=None):
+        """Rasterized gap-padded union for one path, on the density lattice."""
+        if sl is None:
+            sl = self._slice_for(path)
+        pixel, width, height, padded_extent = self._contour_grid
+        phys = self._is_phys_only[sl]
+        include = None if not phys.any() else ~phys
+        with self._raster_slots:
+            return raster_contour.raster_union_mask(
+                self._geom[sl], include, self.contour_gap, pixel,
+                padded_extent, width, height)
+
+    def _ensure_pixel_area(self, path: str, gap: float, sl=None) -> float:
+        self._check_pixel_gap(gap)
+        key = (path, gap)
+        with self._lock_for((key, "pixel")):
+            with self._contour_lock:
+                entry = self._contour_cache.get(key)
+                if entry is not None and entry.area is not None:
+                    return entry.area
+            mask, _row0, _col0 = self._pixel_mask(path, sl)
+            pixel = self._contour_grid[0]
+            area = 0.0 if mask is None else float(mask.sum()) * pixel * pixel
+            with self._contour_lock:
+                entry = self._contour_cache.setdefault(key, _ContourEntry())
+                entry.area = area
+            return area
+
+    def _ensure_pixel_loops(self, path: str, gap: float):
+        self._check_pixel_gap(gap)
+        key = (path, gap)
+        with self._lock_for((key, "pixel")):
+            with self._contour_lock:
+                entry = self._contour_cache.get(key)
+                if entry is not None and entry.loops is not None:
+                    if key in self._heavy_order:
+                        self._heavy_order.move_to_end(key)
+                    return entry.loops
+            mask, row0, col0 = self._pixel_mask(path)
+            pixel, _w, _h, padded_extent = self._contour_grid
+            if mask is None:
+                loops, area = [], 0.0
+            else:
+                area = float(mask.sum()) * pixel * pixel
+                loops = raster_contour.mask_loops(
+                    mask, padded_extent[0] + col0 * pixel,
+                    padded_extent[1] + row0 * pixel, pixel)
+            with self._contour_lock:
+                entry = self._contour_cache.setdefault(key, _ContourEntry())
+                entry.loops = loops
+                if entry.area is None:
+                    entry.area = area
+            self._account_heavy(key, points_delta=sum(len(loop) for loop in loops))
+            return loops
+
     def _ensure_rects(self, path: str, gap: float, sl=None):
         """Merged rectangles for one path, computed once across threads."""
         key = (path, gap)
@@ -210,6 +286,10 @@ class PhysicalData:
             return rects
 
     def _ensure_area(self, path: str, gap: float, sl=None) -> float:
+        if self.contour_backend == "none":
+            return float("nan")
+        if self.contour_backend == "pixel":
+            return self._ensure_pixel_area(path, gap, sl)
         key = (path, gap)
         with self._lock_for((key, "area")):
             with self._contour_lock:
@@ -227,6 +307,10 @@ class PhysicalData:
             return area
 
     def _ensure_loops(self, path: str, gap: float):
+        if self.contour_backend == "none":
+            return []
+        if self.contour_backend == "pixel":
+            return self._ensure_pixel_loops(path, gap)
         key = (path, gap)
         with self._lock_for((key, "loops")):
             with self._contour_lock:
@@ -255,7 +339,9 @@ class PhysicalData:
         return self._ensure_area(path, gap)
 
     def contour_for(self, path: str):
-        """Closed contour loops for a hierarchy path (cached)."""
+        """Closed contour loops for a hierarchy path (cached); [] when disabled."""
+        if not self.contour_enabled:
+            return []
         return self._contour(path, self.contour_gap)
 
     def density_for(self, path: str) -> float:
@@ -266,8 +352,11 @@ class PhysicalData:
         undefined (no non-macro area or denominator <= 0).
 
         Physical-only boxes are ignored entirely, so filler area neither raises the
-        numerator nor distorts the macro term.
+        numerator nor distorts the macro term. With the ``none`` backend it returns
+        NaN without touching any geometry.
         """
+        if not self.contour_enabled:
+            return float("nan")
         sl = self._slice_for(path)
         area = self._ensure_area(path, self.contour_gap, sl)
         phys = self._is_phys_only[sl]
@@ -445,12 +534,20 @@ def _load_blocks_and_cells(block_paths, cell_path):
 
 
 def build_physical(block_paths, cell_path, grid_size: float = 3.0,
-                   contour_gap: float = None, pins=None) -> PhysicalData:
+                   contour_gap: float = None, pins=None,
+                   contour_backend=None, contour_pixel=None,
+                   contour_max_side=None) -> PhysicalData:
     """Build heat-map grids for a single-top-block design.
 
     ``contour_gap`` is the proximity threshold (in physical units) for merging a
     hierarchy's instances into one contour loop; defaults to
     ``config.DEFAULT_CONTOUR_GAP_FACTOR * grid_size`` and must be >= 0.
+
+    ``contour_backend`` selects Density%/contour computation: ``"pixel"`` (default,
+    raster-derived), ``"exact"`` (merge+sweep/shapely), or ``"none"`` (disabled).
+    ``contour_pixel``/``contour_max_side`` tune the pixel raster; the default
+    resolution is ``grid_size * config.DEFAULT_CONTOUR_PIXEL_FACTOR``, coarsened so
+    the padded die's long side fits the max side.
 
     ``pins`` is ``{cell_name: [(x, y), ...]}`` - each macro's signal-pin centres in its own
     microns, as ``convert.cell_info_from_lef(with_pins=True)`` returns them. It enables the
@@ -467,6 +564,15 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
         contour_gap = config.DEFAULT_CONTOUR_GAP_FACTOR * grid_size
     if contour_gap < 0:
         raise ValueError("contour gap must be >= 0")
+    backend = (config.DEFAULT_CONTOUR_BACKEND
+               if contour_backend is None else contour_backend)
+    if backend not in ("pixel", "exact", "none"):
+        raise ValueError(f"invalid contour backend {backend!r}")
+    if backend != "pixel":
+        if contour_pixel is not None or contour_max_side is not None:
+            logger.info("physical: contour pixel options ignored for %s backend", backend)
+        contour_pixel = None
+        contour_max_side = None
     blocks, cells, power_overrides = _load_blocks_and_cells(block_paths, cell_path)
 
     referenced = set()
@@ -616,6 +722,27 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     extent = (min(bx), min(by), max(bx), max(by))
     x0, y0, x1, y1 = extent
 
+    contour_grid = None
+    if backend == "pixel":
+        target = (contour_pixel if contour_pixel is not None
+                  else grid_size * config.DEFAULT_CONTOUR_PIXEL_FACTOR)
+        pixel, cw, ch, padded = raster_contour.raster_grid(
+            extent, contour_gap, grid_size, pixel=contour_pixel,
+            max_side=contour_max_side)
+        contour_grid = (pixel, cw, ch, padded)
+        logger.info(
+            "physical: contour backend pixel, grid %dx%d px @ %.3g um/px "
+            "(target %.3g%s)", cw, ch, pixel, target,
+            ", capped" if pixel > target + 1e-12 else "")
+        outside = ((geom[:, 0] < x0) | (geom[:, 1] < y0)
+                   | (geom[:, 2] > x1) | (geom[:, 3] > y1))
+        if outside.any():
+            logger.warning(
+                "physical: %d box(es) extend outside the die; pixel contour/density "
+                "clips them", int(outside.sum()))
+    else:
+        logger.info("physical: contour backend %s (no raster)", backend)
+
     cols = max(1, int(np.ceil((x1 - x0) / grid_size)))
     rows = max(1, int(np.ceil((y1 - y0) / grid_size)))
     density = np.zeros((rows, cols), dtype="float64")
@@ -759,7 +886,10 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     data = PhysicalData(top, boundary_polys, grid_size,
                         extent, rows, cols, density, leakage, dynamic, bi_dynamic, ulvt,
                         geom, is_ulvt, is_macro, is_phys_only, leak, dyn,
-                        leaf_paths, contour_gap)
+                        leaf_paths, contour_gap, contour_backend=backend,
+                        contour_pixel=contour_pixel,
+                        contour_max_side=contour_max_side,
+                        contour_grid=contour_grid)
     data._layout_mask = layout_mask
     data._layout_pixel = layout_pixel
     data._cell_codes = cell_codes

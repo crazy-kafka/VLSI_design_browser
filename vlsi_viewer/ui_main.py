@@ -4,14 +4,15 @@ import logging
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
-    QAction, QCheckBox, QComboBox, QLabel, QLineEdit, QMainWindow, QMenu,
-    QShortcut, QSpinBox, QSplitter, QStackedWidget, QToolBar, QToolButton,
+    QAction, QCheckBox, QComboBox, QDockWidget, QLabel, QLineEdit, QMainWindow,
+    QMenu, QShortcut, QSpinBox, QSplitter, QStackedWidget, QToolBar, QToolButton,
 )
 
 from . import config, schema
 from .model import view_for_single
 from .region import RegionData
 from .ui_compare import CompareWidget
+from .ui_highlight import HighlightPanel, canonical_path
 from .ui_layout import LayoutView
 from .ui_metal import CellDetailPanel, MetalPanel
 from .ui_region import RegionPanel
@@ -47,6 +48,9 @@ class MainWindow(QMainWindow):
         self._layout = None
         self._panel = None
         self._detail = None
+        self._highlight_panel = None
+        self._highlight_dock = None
+        self.highlight_action = None
         self._density = None
         self._region_panel = None
         self._region_tree = None
@@ -128,6 +132,16 @@ class MainWindow(QMainWindow):
             self._density = density_column(physical)
             self._density.series.ready.connect(self._on_density_ready)
             self._density.series.status.connect(self._on_density_status)
+
+            self._highlight_panel = HighlightPanel(physical.top_name, self)
+            self._highlight_dock = QDockWidget("Hierarchy Highlight", self)
+            self._highlight_dock.setWidget(self._highlight_panel)
+            self.addDockWidget(Qt.RightDockWidgetArea, self._highlight_dock)
+            self._highlight_dock.hide()
+            self._highlight_panel.changed.connect(self._on_highlights_changed)
+            self._tree.set_highlight_enabled(True)
+            self._tree.highlight_requested.connect(self._on_highlight_requested)
+            self._tree.dehighlight_requested.connect(self._on_dehighlight_requested)
         else:
             self.setCentralWidget(self._stack)
 
@@ -207,6 +221,12 @@ class MainWindow(QMainWindow):
             tb.addSeparator()
             tb.addWidget(self._layout.ruler_btn)
             tb.addWidget(self._layout.ruler_mode_combo)
+
+        if self._highlight_dock is not None:
+            tb.addSeparator()
+            self.highlight_action = self._highlight_dock.toggleViewAction()
+            self.highlight_action.setText("Highlight")
+            tb.addAction(self.highlight_action)
 
     def _build_metal_toolbar(self):
         """Metal mode's toolbar: the map's value range and ruler controls, no hierarchy.
@@ -320,6 +340,42 @@ class MainWindow(QMainWindow):
         """Clicking a hierarchy node toggles its contour in the layout view."""
         if getattr(self, "_layout", None) is not None:
             self._layout.toggle_contour(path)
+
+    # -- hierarchy highlight ----------------------------------------------
+    def _on_highlights_changed(self, mapping):
+        """The panel's committed mapping is the only thing that drives the map."""
+        self._layout.set_highlights(list(mapping.items()))
+        count = len(mapping)
+        if count:
+            noun = "hierarchy" if count == 1 else "hierarchies"
+            self.statusBar().showMessage(f"Highlight: {count} {noun}")
+        else:
+            self.statusBar().showMessage("Highlight cleared")
+
+    def _on_highlight_requested(self, path: str):
+        """Tree context menu: choose a colour, then add/update the panel row."""
+        if self._highlight_panel is None or self._physical is None:
+            return
+        canonical = canonical_path(self._physical.top_name, path)
+        if canonical is None:
+            return
+        panel = self._highlight_panel
+        initial = panel.color_for(canonical)
+        if initial is None:
+            initial = panel.next_color()
+        color = panel.pick_color(initial)
+        if color is None or not color.isValid():
+            return
+        panel.highlight_path(canonical, color)
+        self._highlight_dock.show()
+        self._highlight_dock.raise_()
+
+    def _on_dehighlight_requested(self, path: str):
+        if self._highlight_panel is None or self._physical is None:
+            return
+        canonical = canonical_path(self._physical.top_name, path)
+        if canonical is not None:
+            self._highlight_panel.dehighlight_path(canonical)
 
     def _on_region_selected(self, selection):
         """A tile selection was made in the heat map (or cleared)."""

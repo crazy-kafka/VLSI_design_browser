@@ -1,19 +1,26 @@
 """Standard-cell shadow rasterizer for the physical layout map (pure NumPy)."""
+import math
+
 import numpy as np
 import pytest
 
 from vlsi_viewer.layout_map import (
-    SHADOW_ARGB, build_shadow, rasterize_boxes, shadow_argb, shadow_grid,
+    SHADOW_ARGB, SHADOW_MAX_SIDE, SHADOW_OVERSAMPLE, build_shadow, composite_shadow,
+    rasterize_box_range, rasterize_boxes, shadow_argb, shadow_grid,
 )
 
 
 def test_shadow_grid_oversamples_then_caps():
-    assert shadow_grid((0, 0, 20, 20), 4.0) == (0.5, 40, 40)
+    pixel, width, height = shadow_grid((0, 0, 20, 20), 4.0)
+    assert pixel == pytest.approx(4.0 / SHADOW_OVERSAMPLE)
+    assert width == math.ceil(20 / pixel - 1e-9)
+    assert height == math.ceil(20 / pixel - 1e-9)
 
     pixel, width, height = shadow_grid((0, 0, 20000, 15000), 3.0)
-    assert pixel == pytest.approx(20000 / 2048)
-    assert (width, height) == (2048, 1536)
-    assert width <= 2048 and height <= 2048
+    assert pixel == pytest.approx(max(3.0 / SHADOW_OVERSAMPLE, 20000 / SHADOW_MAX_SIDE))
+    assert width == math.ceil(20000 / pixel - 1e-9)
+    assert height == math.ceil(15000 / pixel - 1e-9)
+    assert max(width, height) == SHADOW_MAX_SIDE
 
 
 def test_shadow_grid_respects_an_explicit_cap():
@@ -69,17 +76,128 @@ def test_build_shadow_excludes_macros_but_keeps_other_boxes():
     ], dtype=np.float32)
     is_macro = np.array([False, False, True])
     mask, pixel = build_shadow(geom, is_macro, (0, 0, 20, 20), 4.0)
+    expected_pixel, width, height = shadow_grid((0, 0, 20, 20), 4.0)
 
-    assert pixel == 0.5
-    assert mask[0, 0] and mask[8, 8]
-    assert not mask[20, 20]
+    assert pixel == expected_pixel
+    assert mask.shape == (height, width)
+
+    def at(x, y):
+        return bool(mask[int(y / pixel), int(x / pixel)])
+
+    assert at(1, 1)          # standard cell
+    assert at(4.5, 4.5)      # physical-only tap
+    assert not at(11, 11)    # hard macro is excluded from the shadow
 
 
 def test_shadow_argb_packs_only_occupied_pixels():
     mask = np.zeros((2, 3), dtype=bool)
     mask[0, 1] = True
     argb = shadow_argb(mask)
-    assert SHADOW_ARGB == 0xFFB39DDB
+    assert SHADOW_ARGB == 0xFFA0A8B0
     assert argb.dtype == np.uint32
     assert argb[0, 1] == SHADOW_ARGB
     assert argb[0, 0] == 0
+
+
+def test_rasterize_box_range_matches_the_full_raster_window():
+    boxes = np.array([[2, 2, 6, 6], [8, 8, 10, 10]], dtype=np.float32)
+    extent = (0, 0, 20, 20)
+    full = rasterize_boxes(boxes, extent, 1.0, 20, 20)
+
+    mask, row0, col0 = rasterize_box_range(
+        boxes, None, 1, 2, extent, 1.0, 20, 20)
+    assert (row0, col0) == (8, 8)
+    np.testing.assert_array_equal(mask, full[8:10, 8:10])
+
+    include = np.array([True, False])
+    mask, row0, col0 = rasterize_box_range(
+        boxes, include, 0, 2, extent, 1.0, 20, 20, chunk=1)
+    assert (row0, col0) == (2, 2)
+    np.testing.assert_array_equal(mask, full[2:6, 2:6])
+
+
+def test_rasterize_box_range_matches_the_full_raster_on_a_float32_boundary():
+    """The window origin must use the same float32 index math as the full raster."""
+    extent = (0.0, 0.0, 20.0, 20.0)
+    pixel = 0.3
+    width = height = math.ceil(20 / pixel - 1e-9)
+    boxes = np.array([[15.0, 15.0, 15.3, 15.3]], dtype=np.float32)
+    full = rasterize_boxes(boxes, extent, pixel, width, height)
+
+    mask, row0, col0 = rasterize_box_range(
+        boxes, None, 0, 1, extent, pixel, width, height)
+    np.testing.assert_array_equal(
+        mask, full[row0:row0 + mask.shape[0], col0:col0 + mask.shape[1]])
+
+
+def test_rasterize_box_range_clips_the_window_to_the_die_edge():
+    """A ceil-sized window can overhang the extent; boxes beyond the die must not paint."""
+    extent = (0.0, 0.0, 10.3, 10.3)
+    pixel = 0.4
+    width = height = math.ceil(10.3 / pixel - 1e-9)
+    boxes = np.array([
+        [8.0, 0.0, 12.0, 1.0],       # reaches the last pixel column
+        [0.0, 1.5, 2.0, 2.0],        # reaches the last pixel rows
+        [10.35, 1.5, 12.0, 2.0],     # outside the die, inside the ceil overhang
+        [4.0, 4.0, 5.0, 5.0],
+    ], dtype=np.float32)
+    full = rasterize_boxes(boxes, extent, pixel, width, height)
+
+    mask, row0, col0 = rasterize_box_range(
+        boxes, None, 0, 3, extent, pixel, width, height)
+    np.testing.assert_array_equal(
+        mask, full[row0:row0 + mask.shape[0], col0:col0 + mask.shape[1]])
+
+    red = 0xFFFF0000
+    out = composite_shadow(full, boxes, None, extent, pixel, [(0, 3, red)])
+    assert not np.any((out == red) & ~full)
+
+
+def test_rasterize_box_range_returns_none_when_nothing_to_draw():
+    boxes = np.array([[0, 0, 2, 2], [4, 4, 6, 6]], dtype=np.float32)
+    extent = (0, 0, 20, 20)
+    assert rasterize_box_range(boxes, None, 2, 2, extent, 1.0, 20, 20) == (None, 0, 0)
+    assert rasterize_box_range(
+        boxes, np.array([False, False]), 0, 2, extent, 1.0, 20, 20) == (None, 0, 0)
+    outside = np.array([[50, 50, 60, 60]], dtype=np.float32)
+    assert rasterize_box_range(
+        outside, None, 0, 1, extent, 1.0, 20, 20) == (None, 0, 0)
+
+
+def test_composite_shadow_applies_layers_in_order_over_the_base():
+    boxes = np.array([[0, 0, 2, 2], [1, 1, 3, 3], [3, 3, 4, 4]], dtype=np.float32)
+    extent = (0, 0, 4, 4)
+    base = rasterize_boxes(boxes, extent, 1.0, 4, 4)
+    red, green = 0xFFFF0000, 0xFF00FF00
+
+    out = composite_shadow(base, boxes, None, extent, 1.0,
+                           [(0, 1, red), (1, 2, green)])
+    assert out.shape == (4, 4) and out.dtype == np.uint32
+    assert out[0, 0] == red
+    assert out[1, 1] == green       # later layer wins on overlap
+    assert out[2, 2] == green
+    assert out[3, 3] == SHADOW_ARGB  # base silhouette outside every layer
+
+    np.testing.assert_array_equal(
+        composite_shadow(base, boxes, None, extent, 1.0, []),
+        shadow_argb(base))
+
+
+def test_composite_shadow_full_range_fast_path_recolors_the_base():
+    boxes = np.array([[0, 0, 2, 2], [3, 3, 4, 4]], dtype=np.float32)
+    extent = (0, 0, 4, 4)
+    base = rasterize_boxes(boxes, extent, 1.0, 4, 4)
+    red = 0xFFFF0000
+
+    out = composite_shadow(base, boxes, None, extent, 1.0, [(0, len(boxes), red)])
+    assert out[0, 0] == red and out[3, 3] == red
+    assert out[0, 3] == 0           # outside the silhouette stays transparent
+
+
+def test_composite_shadow_handles_empty_inputs():
+    empty = np.zeros((3, 3), dtype=bool)
+    no_boxes = np.zeros((0, 4), dtype=np.float32)
+    extent = (0, 0, 3, 3)
+    assert not composite_shadow(empty, no_boxes, None, extent, 1.0, []).any()
+    assert not composite_shadow(
+        empty, no_boxes, None, extent, 1.0, [(0, 0, 0xFFFF0000)]).any()

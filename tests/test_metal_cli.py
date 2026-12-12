@@ -141,6 +141,9 @@ def test_dump_only_needs_somewhere_to_dump(capsys):
     ["--compare_verilog", "x.v"],
     ["--physical_mode"],
     ["--contour_gap", "2.0"],
+    ["--contour_backend", "exact"],
+    ["--contour_pixel", "0.57"],
+    ["--contour_max_side", "2048"],
     ["--out", "somewhere"],
     # The JSON pipeline's options: metal converts no JSON, builds no tree and caches
     # nothing, so these were accepted and ignored - and their help text described a

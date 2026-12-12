@@ -1,4 +1,5 @@
 """Headless (offscreen) smoke tests for the Qt frontend."""
+import math
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,7 +16,7 @@ from vlsi_viewer.ui_search import SearchDialog
 from vlsi_viewer.ui_tree import BAR_COLOR_ROLE, BAR_ROLE, HierarchyTree
 
 
-def _tiny_physical(tmp_path, pins=None):
+def _tiny_physical(tmp_path, pins=None, **kwargs):
     import json
     from vlsi_viewer.physical import build_physical
     cell = tmp_path / "cell.json"
@@ -27,7 +28,7 @@ def _tiny_physical(tmp_path, pins=None):
         "instances": {"c": {"cell_name": "C1", "location_x": 0, "location_y": 0,
                             "leakage_power": 1.0, "dynamic_power": 2.0}},
     }))
-    return build_physical([str(top)], str(cell), grid_size=4.0, pins=pins)
+    return build_physical([str(top)], str(cell), grid_size=4.0, pins=pins, **kwargs)
 
 
 def _tiny_physical_macro(tmp_path):
@@ -70,6 +71,33 @@ def _tiny_physical_offset(tmp_path):
         },
     }))
     return build_physical([str(top)], str(cell), grid_size=2.0)
+
+
+def _tiny_physical_nested(tmp_path):
+    """TOP/u/a, TOP/u/b under a sub-block, plus TOP/s directly under the top."""
+    import json
+    from vlsi_viewer.physical import build_physical
+    cell = tmp_path / "cell_nested.json"
+    cell.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    unit = tmp_path / "unit.json"
+    unit.write_text(json.dumps({
+        "top_name": "UNIT",
+        "boundary": [(0, 0), (10, 10)],
+        "instances": {
+            "a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
+            "b": {"cell_name": "C1", "location_x": 2, "location_y": 0},
+        },
+    }))
+    top = tmp_path / "top_nested.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP",
+        "boundary": [(0, 0), (20, 20)],
+        "instances": {
+            "u": {"cell_name": "UNIT", "location_x": 0, "location_y": 0},
+            "s": {"cell_name": "C1", "location_x": 10, "location_y": 0},
+        },
+    }))
+    return build_physical([str(top), str(unit)], str(cell), grid_size=4.0)
 
 
 @pytest.fixture(scope="module")
@@ -299,15 +327,18 @@ def test_layout_hides_the_legend_and_range_controls(app, tmp_path):
 
 
 def test_layout_shadow_pixels_and_mirroring(app, tmp_path):
+    from vlsi_viewer.layout_map import shadow_grid
     from vlsi_viewer.ui_layout import LayoutView
 
-    view = LayoutView(_tiny_physical(tmp_path))   # one 2x2 cell at (0,0)
+    pd_ = _tiny_physical(tmp_path)                # one 2x2 cell at (0,0)
+    _pixel, width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
     image = view._pix_item.pixmap().toImage()
-    assert (image.width(), image.height()) == (40, 40)
+    assert (image.width(), image.height()) == (width, height)
     # The 2x2 cell sits at physical (0,0)-(2,2); the image is mirrored for display.
-    assert image.pixelColor(0, 36).alpha() == 255
-    assert image.pixelColor(3, 39).alpha() == 255
+    assert image.pixelColor(2, height - 3).alpha() == 255
     assert image.pixelColor(0, 0).alpha() == 0
+    assert image.pixelColor(width - 1, height - 1).alpha() == 0
 
 
 def test_layout_macro_path_is_one_vector_item(app, tmp_path):
@@ -335,17 +366,20 @@ def test_layout_macro_path_is_one_vector_item(app, tmp_path):
 
 def test_layout_pixmap_and_macros_follow_a_nonzero_origin(app, tmp_path):
     from PyQt5.QtCore import QPointF, QRectF
+    from vlsi_viewer.layout_map import shadow_grid
     from vlsi_viewer.ui_layout import LayoutView
 
-    view = LayoutView(_tiny_physical_offset(tmp_path))
-    # scale is 0.5 um/px here, so an offset-based placement would land at (50, 50)
+    pd_ = _tiny_physical_offset(tmp_path)
+    _pixel, width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    # physical units per pixel here, so an offset-based placement would land at (50, 50)
     assert view._pix_item.sceneBoundingRect() == QRectF(100, 100, 20, 20)
     assert view._view.boundingRect == QRectF(100, 100, 20, 20)
     # macro (110,110)-(114,114) physical -> scene (110,106)-(114,110)
     assert view._macro_item.path().contains(QPointF(112, 108))
     image = view._pix_item.pixmap().toImage()
-    assert (image.width(), image.height()) == (80, 80)
-    assert image.pixelColor(0, 72).alpha() == 255
+    assert (image.width(), image.height()) == (width, height)
+    assert image.pixelColor(0, height - 1).alpha() == 255
 
     # The heat maps share the placement rule; they must stay on the die too.
     view.set_kind("density")
@@ -367,6 +401,122 @@ def test_layout_shadow_pixmap_is_cached(app, tmp_path):
     assert view._shadow_pixmap() is view._shadow_pixmap()
     view.refresh()
     assert view._shadow_pixmap() is view._shadow_pixmap()
+
+
+def test_layout_highlight_recolors_cells_and_clears(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path)
+    _pixel, width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    base = view._shadow_pixmap()
+
+    view.set_highlights([("TOP/c", QColor("#ff0000"))])
+    image = view._pix_item.pixmap().toImage()
+    assert image.pixelColor(2, height - 3).name() == "#ff0000"
+    assert image.pixelColor(width - 1, 0).alpha() == 0
+    assert view._shadow_pixmap() is not base
+
+    view.set_highlights([])
+    image = view._pix_item.pixmap().toImage()
+    assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
+
+
+def test_layout_highlight_macro_overlay_and_map_visibility(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical_macro(tmp_path))
+    baseline = view._macro_item
+    view.set_highlights([("TOP/m", QColor("#0000ff"))])
+    assert len(view._highlight_macro_items) == 1
+    item = view._highlight_macro_items[0]
+    assert item.brush().color().name() == "#0000ff"
+    assert 5 < item.zValue() < 10
+    assert item.acceptedMouseButtons() == Qt.NoButton
+    assert item.isVisible()
+    assert baseline.brush().color().name() == "#66cdaa" and baseline.zValue() == 5
+
+    view.set_kind("density")
+    assert not item.isVisible()
+    view.set_kind("layout")
+    assert item.isVisible()
+
+    view.set_highlights([])
+    assert view._highlight_macro_items == []
+
+
+def test_layout_highlight_root_recolors_cells_and_macros(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical_macro(tmp_path)
+    _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    view.set_highlights([("TOP", QColor("#ff0000"))])
+
+    image = view._pix_item.pixmap().toImage()
+    assert image.pixelColor(2, height - 3).name() == "#ff0000"
+    assert len(view._highlight_macro_items) == 1
+    assert view._highlight_macro_items[0].brush().color().name() == "#ff0000"
+
+
+def test_layout_highlight_nested_uses_the_deeper_color(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical_nested(tmp_path)
+    pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    # Insertion order says TOP last; depth order must still let TOP/u win inside it.
+    view.set_highlights([("TOP/u", QColor("blue")), ("TOP", QColor("red"))])
+
+    image = view._pix_item.pixmap().toImage()
+    y = height - 1 - int(1 / pixel)
+    assert image.pixelColor(int(1 / pixel), y).name() == "#0000ff"    # TOP/u/a
+    assert image.pixelColor(int(11 / pixel), y).name() == "#ff0000"  # TOP/s
+
+
+def test_layout_highlight_short_circuits_an_equal_config(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    first = view._shadow_pixmap()
+    view.set_highlights([("TOP/c", QColor("red"))])
+    changed = view._shadow_pixmap()
+    assert changed is not first
+    view.set_highlights([("TOP/c", QColor("red"))])
+    assert view._shadow_pixmap() is changed
+
+
+def test_layout_highlight_unknown_paths_are_noops(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path)
+    _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    view.set_highlights([("no/such/path", QColor("red")), ("", QColor("blue"))])
+
+    image = view._pix_item.pixmap().toImage()
+    assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
+    assert view._highlight_macro_items == []
+
+
+def test_layout_highlight_adds_no_per_cell_items(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical_macro(tmp_path))
+    before = len(view._view.scene().items())
+    view.set_highlights([("TOP", QColor("red"))])
+    assert len(view._view.scene().items()) == before + 1  # one macro overlay only
 
 
 def test_layout_fit_rect_is_the_die(app, tmp_path):
@@ -424,6 +574,24 @@ def test_layout_contour_toggle(app, tmp_path):
     view.toggle_contour("TOP")           # click again -> clears immediately
     assert view._contour_path is None
     assert view._contour_items == []
+
+
+def test_none_backend_disables_density_jobs_and_contour(app, tmp_path):
+    from vlsi_viewer.model import density_column
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path, contour_backend="none")
+    series = density_column(pd_).series
+    assert math.isnan(series.get("TOP"))
+    assert series._pending == set() and series._cache == {}
+
+    view = LayoutView(pd_)
+    msgs = []
+    view.status_message.connect(msgs.append)
+    view.toggle_contour("TOP")
+    assert view._contour_path is None
+    assert view._contour_items == []
+    assert msgs and "disabled" in msgs[-1]
 
 
 def test_stale_contour_job_is_skipped_before_compute(app):
@@ -553,6 +721,82 @@ def test_mainwindow_physical(app, design, tmp_path):
     assert w._hover_label is not None
 
 
+def test_physical_window_has_a_hidden_highlight_dock_and_action(app, design, tmp_path):
+    from PyQt5.QtWidgets import QToolBar
+
+    w = MainWindow(design, physical=_tiny_physical(tmp_path))
+    try:
+        assert w._highlight_panel is not None and w._highlight_dock is not None
+        assert w._highlight_dock.isHidden()
+        assert w._tree._highlight_enabled is True
+        assert w._region_tree._highlight_enabled is False
+
+        toolbar = w.findChildren(QToolBar)[0]
+        action = next(a for a in toolbar.actions() if a.text() == "Highlight")
+        action.trigger()
+        assert not w._highlight_dock.isHidden()
+        action.trigger()
+        assert w._highlight_dock.isHidden()
+    finally:
+        w.close()
+
+
+def test_tree_highlight_updates_panel_and_layout(app, design, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+
+    w = MainWindow(design, physical=_tiny_physical(tmp_path))
+    w.show()
+    app.processEvents()
+    try:
+        w._highlight_panel._color_picker = lambda initial: QColor("#ff0000")
+        w._tree.highlight_requested.emit("TOP/c")
+        app.processEvents()
+
+        assert w._highlight_panel.highlights()["TOP/c"].name() == "#ff0000"
+        assert not w._highlight_dock.isHidden()
+        _pixel, _width, height = shadow_grid(w._physical.extent, w._physical.grid_size)
+        image = w._layout._pix_item.pixmap().toImage()
+        assert image.pixelColor(2, height - 3).name() == "#ff0000"
+
+        # A panel edit is applied through the same one-way changed -> layout path.
+        w._highlight_panel.highlight_path("TOP/c", QColor("blue"))
+        app.processEvents()
+        image = w._layout._pix_item.pixmap().toImage()
+        assert image.pixelColor(2, height - 3).name() == "#0000ff"
+
+        w._tree.dehighlight_requested.emit("TOP/c")
+        app.processEvents()
+        assert w._highlight_panel.highlights() == {}
+        image = w._layout._pix_item.pixmap().toImage()
+        assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
+    finally:
+        w.close()
+
+
+def test_tree_highlight_with_a_cancelled_picker_is_a_noop(app, design, tmp_path):
+    w = MainWindow(design, physical=_tiny_physical(tmp_path))
+    try:
+        w._highlight_panel._color_picker = lambda initial: None
+        w._tree.highlight_requested.emit("TOP/c")
+        assert w._highlight_panel.highlights() == {}
+        assert w._highlight_dock.isHidden()
+    finally:
+        w.close()
+
+
+def test_design_only_window_has_no_highlight_ui(app, design):
+    from PyQt5.QtWidgets import QToolBar
+
+    w = MainWindow(design)
+    try:
+        assert w._highlight_panel is None and w._highlight_dock is None
+        labels = [a.text() for tb in w.findChildren(QToolBar) for a in tb.actions()]
+        assert "Highlight" not in labels
+    finally:
+        w.close()
+
+
 def test_the_last_column_is_fully_visible(app, design, tmp_path):
     """Density% is the last column in physical mode, and it must not be the one that pays.
 
@@ -666,6 +910,70 @@ def test_middle_drag_does_not_emit_selection(app):
                                Qt.NoButton, Qt.MiddleButton))
 
     assert drags == []
+
+
+def test_arrow_keys_pan_the_view(app):
+    from PyQt5.QtCore import QEvent, QRectF
+    from PyQt5.QtGui import QKeyEvent
+    from vlsi_viewer.genericView import GenericGraphicsView
+
+    view = GenericGraphicsView()
+    view.updateBoundingRect(QRectF(0, 0, 100, 100))
+    view.fit()
+
+    def send(key):
+        before = QRectF(view.range)
+        view.keyPressEvent(QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier))
+        return before, QRectF(view.range)
+
+    before, after = send(Qt.Key_Right)
+    assert after.left() == pytest.approx(before.left() + before.width() * 0.1)
+    before, after = send(Qt.Key_Left)
+    assert after.left() == pytest.approx(before.left() - before.width() * 0.1)
+    before, after = send(Qt.Key_Up)
+    assert after.top() == pytest.approx(before.top() - before.height() * 0.1)
+    before, after = send(Qt.Key_Down)
+    assert after.top() == pytest.approx(before.top() + before.height() * 0.1)
+
+
+def test_right_drag_zooms_to_the_dragged_box_and_shows_it(app):
+    from PyQt5.QtCore import QEvent, QPoint, QRectF
+    from vlsi_viewer.genericView import GenericGraphicsView
+
+    view = GenericGraphicsView()
+    view.updateBoundingRect(QRectF(0, 0, 100, 100))
+    view.fit()
+
+    expected = QRectF(view.mapToScene(QPoint(100, 100)),
+                      view.mapToScene(QPoint(200, 200))).normalized()
+    view.mousePressEvent(_mouse(QEvent.MouseButtonPress, 100, 100,
+                                Qt.RightButton, Qt.RightButton))
+    assert view.zoomBoxItem is not None and not view.zoomBoxItem.isVisible()
+    view.mouseMoveEvent(_mouse(QEvent.MouseMove, 200, 200,
+                               Qt.NoButton, Qt.RightButton))
+    assert view.zoomBoxItem is not None and view.zoomBoxItem.isVisible()
+    shown = view.zoomBoxItem.rect()
+    assert shown.left() == pytest.approx(expected.left())
+    assert shown.top() == pytest.approx(expected.top())
+    assert shown.width() == pytest.approx(expected.width())
+    assert shown.height() == pytest.approx(expected.height())
+
+    view.mouseReleaseEvent(_mouse(QEvent.MouseButtonRelease, 200, 200,
+                                  Qt.RightButton, Qt.NoButton))
+    assert view.zoomBoxItem is None
+    assert view.range.left() == pytest.approx(expected.left())
+    assert view.range.top() == pytest.approx(expected.top())
+    assert view.range.width() == pytest.approx(expected.width())
+    assert view.range.height() == pytest.approx(expected.height())
+    assert view.range.width() < 100 and view.range.height() < 100
+
+    unchanged = QRectF(view.range)
+    view.mousePressEvent(_mouse(QEvent.MouseButtonPress, 150, 150,
+                                Qt.RightButton, Qt.RightButton))
+    view.mouseReleaseEvent(_mouse(QEvent.MouseButtonRelease, 151, 151,
+                                  Qt.RightButton, Qt.NoButton))
+    assert view.range == unchanged
+    assert view.zoomBoxItem is None
 
 
 def _vp_for_physical(view, px, py):

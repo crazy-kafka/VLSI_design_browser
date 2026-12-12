@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
 
 from .genericView import GenericGraphicsView
 from .heatmap import grid_to_image, thermal_color
-from .layout_map import shadow_argb
+from .layout_map import composite_shadow, shadow_argb
 from .physical import PhysicalData
 from .region import selection_from_points
 from .ruler import MODES, RulerTool
@@ -111,6 +111,10 @@ class LayoutView(QWidget):
         self._pix_item = QGraphicsPixmapItem()
         scene.addItem(self._pix_item)
         self._shadow_pixmap_cache = None
+        self._highlights = []            # [(path, QColor)], depth-sorted
+        self._highlight_macro_items = []
+        self._non_macro_mask = (
+            ~physical._is_macro if hasattr(physical, "_is_macro") else None)
         self._macro_item = None if self._fixed_ratio else self._build_macro_item()
         self._boundary_items = []
         self._contour_items = []
@@ -331,9 +335,8 @@ class LayoutView(QWidget):
             self.cell_hovered.emit(-1, -1)
 
     # -- layout map --------------------------------------------------------
-    def _build_macro_item(self):
-        """One vector item for every hard macro; None when the source has none."""
-        boxes = self._physical._geom[self._physical._is_macro]
+    def _path_for_boxes(self, boxes):
+        """Scene-space path for a box array, or None when nothing survives clipping."""
         if not boxes.size:
             return None
         x0, y0, x1, y1 = self._physical.extent
@@ -347,7 +350,13 @@ class LayoutView(QWidget):
             if bx1 <= bx0 or by1 <= by0:
                 continue
             path.addRect(QRectF(bx0, y0 + y1 - by1, bx1 - bx0, by1 - by0))
-        if path.isEmpty():
+        return None if path.isEmpty() else path
+
+    def _build_macro_item(self):
+        """One vector item for every hard macro; None when the source has none."""
+        boxes = self._physical._geom[self._physical._is_macro]
+        path = self._path_for_boxes(boxes)
+        if path is None:
             return None
         item = QGraphicsPathItem(path)
         item.setBrush(QBrush(QColor(0x66, 0xCD, 0xAA, 235)))
@@ -359,10 +368,62 @@ class LayoutView(QWidget):
         self._view.scene().addItem(item)
         return item
 
+    def set_highlights(self, highlights):
+        """Recolour the given ``(path, QColor)`` hierarchies in the Layout map.
+
+        Deeper paths are painted last so a nested highlight wins over its parent.
+        An equal configuration is a no-op, which keeps the cached pixmap object.
+        """
+        new = [(str(path), QColor(color)) for path, color in highlights]
+        new.sort(key=lambda item: item[0].count("/"))
+        if new == self._highlights:
+            return
+        self._highlights = new
+        self._rebuild_highlight_macro_items()
+        self._shadow_pixmap_cache = None
+        if self._kind == "layout":
+            self.refresh()
+
+    def _rebuild_highlight_macro_items(self):
+        """One overlay per highlighted hierarchy that contains hard macros."""
+        scene = self._view.scene()
+        for item in self._highlight_macro_items:
+            scene.removeItem(item)
+        self._highlight_macro_items = []
+        if self._non_macro_mask is None:
+            return
+        for path, color in self._highlights:
+            sl = self._physical._slice_for(path)
+            boxes = self._physical._geom[sl][self._physical._is_macro[sl]]
+            path_geom = self._path_for_boxes(boxes)
+            if path_geom is None:
+                continue
+            item = QGraphicsPathItem(path_geom)
+            brush = QColor(color)
+            brush.setAlpha(235)
+            item.setBrush(QBrush(brush))
+            pen = QPen(QColor(color).lighter(140), 0)
+            pen.setCosmetic(True)
+            item.setPen(pen)
+            item.setZValue(min(6.0 + 0.1 * len(self._highlight_macro_items), 9.9))
+            item.setAcceptedMouseButtons(Qt.NoButton)
+            item.setVisible(self._kind == "layout")
+            scene.addItem(item)
+            self._highlight_macro_items.append(item)
+
     def _shadow_pixmap(self):
         if self._shadow_pixmap_cache is None:
             mask = self._physical._layout_mask
-            argb = shadow_argb(mask)
+            if self._highlights:
+                layers = []
+                for path, color in self._highlights:
+                    sl = self._physical._slice_for(path)
+                    layers.append((sl.start, sl.stop, int(color.rgb()) | 0xFF000000))
+                argb = composite_shadow(
+                    mask, self._physical._geom, self._non_macro_mask,
+                    self._physical.extent, self._physical._layout_pixel, layers)
+            else:
+                argb = shadow_argb(mask)
             height, width = mask.shape
             img = QImage(argb.data, width, height, width * 4,
                          QImage.Format_ARGB32).mirrored(False, True)
@@ -488,7 +549,7 @@ class LayoutView(QWidget):
     def toggle_contour(self, path: str):
         """Show the contour for ``path``; click again (same path) hides it.
 
-        The exact contour is computed on a background worker so the GUI stays
+        The contour is computed on a background worker so the GUI stays
         responsive; the dashed overlay appears when the result arrives. Clicking
         the same node again clears it immediately (a stale result is discarded).
 
@@ -498,6 +559,9 @@ class LayoutView(QWidget):
         """
         if not self._contour_enabled:
             return
+        if not getattr(self._physical, "contour_enabled", True):
+            self.status_message.emit("Contour computation disabled")
+            return
         if self._contour_path == path:
             self._clear_contour()
             self.status_message.emit("")
@@ -505,7 +569,7 @@ class LayoutView(QWidget):
         self._clear_contour()
         self._contour_path = path
         self._contour_token += 1
-        self.status_message.emit(f"Computing exact contour for {path}…")
+        self.status_message.emit(f"Computing contour for {path}…")
         self._contour_worker.request(self._physical, path, self._contour_token)
 
     def _on_contour_ready(self, path, token, loops):
@@ -542,9 +606,11 @@ class LayoutView(QWidget):
             self._pix_item.setPos(QPointF(x0, y0))
             self._pix_item.setOffset(QPointF(0, 0))
             self._pix_item.setScale(self._physical._layout_pixel)
-            self._pix_item.setTransformationMode(Qt.SmoothTransformation)
+            self._pix_item.setTransformationMode(Qt.FastTransformation)
             if self._macro_item is not None:
                 self._macro_item.setVisible(True)
+            for item in self._highlight_macro_items:
+                item.setVisible(True)
         else:
             arr = self._physical.heat(self._kind)
             img = grid_to_image(arr, self._lo, self._hi).mirrored(False, True)
@@ -555,6 +621,8 @@ class LayoutView(QWidget):
             self._pix_item.setTransformationMode(Qt.FastTransformation)
             if self._macro_item is not None:
                 self._macro_item.setVisible(False)
+            for item in self._highlight_macro_items:
+                item.setVisible(False)
         self._rebuild_boundaries()
         self._view.updateBoundingRect(self._map_scene_rect())
 

@@ -42,6 +42,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         self.mousePressPos = None
         self.mouseReleasePos = None
         self.zoomBoxLastPos = None
+        self.zoomBoxItem = None
         self.scaleCenter = None
 
         self.setDragMode(QtWidgets.QGraphicsView.NoDrag)
@@ -70,6 +71,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
     def close(self):
         self.scene().clear()
         self.sceneObj = None
+        self.zoomBoxItem = None
         self.closed = True
         self.setViewport(None)
         super(GenericGraphicsView, self).close()
@@ -78,6 +80,21 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         self.fit_key = key
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:
+        key = event.key()
+        if key in (QtCore.Qt.Key_Left, QtCore.Qt.Key_Right,
+                   QtCore.Qt.Key_Up, QtCore.Qt.Key_Down):
+            dx = self.range.width() * 0.1
+            dy = self.range.height() * 0.1
+            if key == QtCore.Qt.Key_Left:
+                self.translate(-dx, 0)
+            elif key == QtCore.Qt.Key_Right:
+                self.translate(dx, 0)
+            elif key == QtCore.Qt.Key_Up:
+                self.translate(0, -dy)
+            else:
+                self.translate(0, dy)
+            event.accept()
+            return
         if self.fit_key is not None and event.key() == self.fit_key:
             self.fit()
         self.scene().keyPressEvent(event)
@@ -196,6 +213,11 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         sc = 1.001 ** delta
         self.scale(sc, sc)
 
+    def _clear_zoom_box(self):
+        if self.zoomBoxItem is not None:
+            self.scene().removeItem(self.zoomBoxItem)
+            self.zoomBoxItem = None
+
     def mousePressEvent(self, ev: QtGui.QMouseEvent) -> None:
         super().mousePressEvent(ev)
 
@@ -206,7 +228,20 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         if not self.clickAccepted:
             self.scene().clearSelection()
         if ev.buttons() == QtCore.Qt.RightButton:
+            self._clear_zoom_box()
             self.zoomBoxLastPos = self.mapToScene(ev.pos())
+            item = QtWidgets.QGraphicsRectItem()
+            zoom_color = QtGui.QColor(0x00, 0xE5, 0xFF)   # cyan, distinct from ruler/contour
+            pen = QtGui.QPen(zoom_color, 2)
+            pen.setStyle(QtCore.Qt.DashLine)
+            pen.setCosmetic(True)
+            item.setPen(pen)
+            item.setBrush(QtGui.QBrush(QtGui.QColor(0x00, 0xE5, 0xFF, 24)))
+            item.setZValue(1000)
+            item.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            item.setVisible(False)
+            self.scene().addItem(item)
+            self.zoomBoxItem = item
         return
 
     def mouseReleaseEvent(self, ev: QtGui.QMouseEvent):
@@ -215,12 +250,19 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         self.lastButtonReleased = ev.button()
 
         if ev.button() == QtCore.Qt.RightButton and self.zoomBoxLastPos is not None:
-            zoomBoxCurrentPos = self.mapToScene(ev.pos())
-            x0 = zoomBoxCurrentPos.x()
-            y0 = zoomBoxCurrentPos.y()
-            x1 = self.zoomBoxLastPos.x()
-            y1 = self.zoomBoxLastPos.y()
-            scene_rect = QtCore.QRectF(min(x0, x1), min(y0, y1), abs(x0 - x1), abs(y0 - y1))
+            press = self.mousePressPos if self.mousePressPos is not None else ev.pos()
+            if abs(ev.pos().x() - press.x()) > 3 or abs(ev.pos().y() - press.y()) > 3:
+                zoomBoxCurrentPos = self.mapToScene(ev.pos())
+                x0 = zoomBoxCurrentPos.x()
+                y0 = zoomBoxCurrentPos.y()
+                x1 = self.zoomBoxLastPos.x()
+                y1 = self.zoomBoxLastPos.y()
+                scene_rect = QtCore.QRectF(min(x0, x1), min(y0, y1),
+                                           abs(x0 - x1), abs(y0 - y1))
+                if scene_rect.width() > 0 and scene_rect.height() > 0:
+                    self.setRange(scene_rect, padding=0)
+            self._clear_zoom_box()
+            self.zoomBoxLastPos = None
         elif ev.button() == QtCore.Qt.LeftButton:
             press = self.mousePressPos if self.mousePressPos is not None else ev.pos()
             self.mouseReleasePos = ev.pos()
@@ -256,6 +298,14 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
 
                 self.translate(tr[0], tr[1])
                 self.sigDeviceRangeChanged.emit(self, self.range)
+
+            if ev.buttons() & QtCore.Qt.RightButton and self.zoomBoxItem is not None:
+                press = self.mousePressPos if self.mousePressPos is not None else lpos
+                if abs(lpos.x() - press.x()) > 3 or abs(lpos.y() - press.y()) > 3:
+                    current = self.mapToScene(lpos)
+                    self.zoomBoxItem.setRect(
+                        QtCore.QRectF(self.zoomBoxLastPos, current).normalized())
+                    self.zoomBoxItem.setVisible(True)
 
     def pixelSize(self):
         p0 = Point(0, 0)

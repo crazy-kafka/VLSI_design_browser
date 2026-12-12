@@ -69,7 +69,8 @@ def main():
 
     design, t_design = _timed(lambda: build_design(BLOCKS, CELLS), 1)
     physical, t_physical = _timed(
-        lambda: build_physical(BLOCKS, CELLS, grid_size=3.0), 1)
+        lambda: build_physical(BLOCKS, CELLS, grid_size=3.0,
+                               contour_backend="exact"), 1)
     paths = list(design.hier.index)
     gap = physical.contour_gap
     print(f"sample: {len(physical._geom):,} boxes, {len(paths)} hierarchy nodes, "

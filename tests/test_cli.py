@@ -30,6 +30,9 @@ def test_json_defaults():
     assert args.verbose is False
     assert args.grid_size == config.DEFAULT_GRID_SIZE
     assert args.contour_gap is None
+    assert args.contour_backend == config.DEFAULT_CONTOUR_BACKEND
+    assert args.contour_pixel is None
+    assert args.contour_max_side is None
     assert args.physical_mode is False
 
 
@@ -46,6 +49,9 @@ def test_json_multiple_blocks_and_flags():
         "--verbose",
         "--grid_size", "5.0",
         "--contour_gap", "12.0",
+        "--contour_backend", "exact",
+        "--contour_pixel", "0.57",
+        "--contour_max_side", "2048",
     ])
     assert args.block_info == ["a.json", "b.json", "c.json"]
     assert args.compare_block_info == ["a2.json", "b2.json"]
@@ -56,6 +62,14 @@ def test_json_multiple_blocks_and_flags():
     assert args.verbose is True
     assert args.grid_size == 5.0
     assert args.contour_gap == 12.0
+    assert args.contour_backend == "exact"
+    assert args.contour_pixel == 0.57
+    assert args.contour_max_side == 2048
+
+
+def test_contour_backend_none_is_accepted():
+    args = parse_args(JSON_ARGS + ["--contour_backend", "none"])
+    assert args.contour_backend == "none"
 
 
 def test_json_required_flags():

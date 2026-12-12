@@ -1,10 +1,12 @@
 import json
+import math
 import threading
 import time
 
 import pytest
 
-from vlsi_viewer import contour
+from vlsi_viewer import contour, raster_contour
+from vlsi_viewer.layout_map import shadow_grid
 from vlsi_viewer.physical import build_physical
 
 
@@ -249,13 +251,19 @@ def test_layout_shadow_is_built_with_the_physical_data(tmp_path):
     }, boundary=[(0, 0), (20, 20)])
     pd_ = build_physical([b], str(cell), grid_size=4.0)
 
-    assert pd_._layout_pixel == pytest.approx(0.5)
-    assert pd_._layout_mask.shape == (40, 40)
+    pixel, width, height = shadow_grid(pd_.extent, 4.0)
+    assert pd_._layout_pixel == pytest.approx(pixel)
+    assert pd_._layout_mask.shape == (height, width)
     # STD (2x2) and the physical-only TAP (1x1) are in the shadow; the macro is not.
-    assert pd_._layout_mask.sum() == 20
-    assert pd_._layout_mask[0, 0]
-    assert pd_._layout_mask[0, 8]
-    assert not pd_._layout_mask[20, 20]
+    assert pd_._layout_mask.sum() == (
+        math.ceil(2 / pixel - 1e-9) ** 2 + math.ceil(1 / pixel - 1e-9) ** 2)
+
+    def at(x, y):
+        return bool(pd_._layout_mask[int(y / pixel), int(x / pixel)])
+
+    assert at(1, 1)
+    assert at(4.5, 0.5)
+    assert not at(11, 11)
 
 
 def test_path_tagging_and_hierarchy_density(tmp_path):
@@ -291,7 +299,8 @@ def test_density_and_contour_share_one_merge(tmp_path, monkeypatch):
                {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
                 "b": {"cell_name": "C1", "location_x": 5, "location_y": 0}},
                boundary=[(0, 0), (20, 20)])
-    pd_ = build_physical([b], str(cell), grid_size=4.0)
+    pd_ = build_physical([b], str(cell), grid_size=4.0,
+                         contour_backend="exact")
 
     calls = []
     real = contour.merge_rects
@@ -334,7 +343,8 @@ def test_density_matches_the_manual_formula(tmp_path):
                 "s": {"cell_name": "S", "location_x": 5, "location_y": 0},
                 "t": {"cell_name": "T", "location_x": 10, "location_y": 10}},
                boundary=[(0, 0), (20, 20)])
-    pd_ = build_physical([b], str(cell), grid_size=4.0)
+    pd_ = build_physical([b], str(cell), grid_size=4.0,
+                         contour_backend="exact")
 
     sl = pd_._slice_for("TOP")
     area = contour.contour_area(pd_.boxes_for("TOP"), pd_.contour_gap)
@@ -355,7 +365,8 @@ def test_concurrent_density_single_flight(tmp_path, monkeypatch):
                {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
                 "b": {"cell_name": "C1", "location_x": 5, "location_y": 0}},
                boundary=[(0, 0), (20, 20)])
-    pd_ = build_physical([b], str(cell), grid_size=4.0)
+    pd_ = build_physical([b], str(cell), grid_size=4.0,
+                         contour_backend="exact")
 
     calls = []
     real = contour.merge_rects
@@ -387,14 +398,14 @@ def test_concurrent_density_single_flight(tmp_path, monkeypatch):
 
 
 def test_heavy_contour_cache_is_bounded(tmp_path):
-    """Evicting heavy payloads keeps areas and rematerializes identical loops."""
+    """Evicting heavy exact payloads keeps areas and rematerializes identical loops."""
     cell = tmp_path / "cell.json"
     _cell(cell, "C1", area=4, size_x=2, size_y=2)
     b = _block(tmp_path, "TOP",
                {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
                 "b": {"cell_name": "C1", "location_x": 5, "location_y": 0}},
                boundary=[(0, 0), (20, 20)])
-    pd_ = build_physical([b], str(cell), grid_size=4.0)
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="exact")
     pd_._max_cached_rects = 1
     pd_._max_cached_points = 1
 
@@ -408,6 +419,27 @@ def test_heavy_contour_cache_is_bounded(tmp_path):
     assert pd_._heavy_rects <= 1 or len(pd_._heavy_order) == 1
     assert pd_._heavy_points <= 1 or len(pd_._heavy_order) == 1
 
+    assert pd_.contour_for("TOP") == loops_before
+
+
+def test_pixel_loop_cache_is_bounded(tmp_path):
+    """The pixel backend's loop points use the same bounded heavy LRU."""
+    cell = tmp_path / "cell.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _block(tmp_path, "TOP",
+               {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
+                "b": {"cell_name": "C1", "location_x": 5, "location_y": 0}},
+               boundary=[(0, 0), (20, 20)])
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+    pd_._max_cached_points = 1
+
+    pd_.density_for("TOP")
+    loops_before = pd_.contour_for("TOP")
+    pd_.contour_for("TOP/a")               # pushes TOP out of the LRU
+
+    entry = pd_._contour_cache[("TOP", pd_.contour_gap)]
+    assert entry.area is not None
+    assert entry.loops is None
     assert pd_.contour_for("TOP") == loops_before
 
 
@@ -791,3 +823,168 @@ def test_the_build_says_what_it_is_computing(tmp_path, caplog):
     assert first("computing density") < first("cell box(es), grid")    # the four grids
     assert first("computing pin density") < first("pin density computed")   # the fifth
     assert data.heat("pins").sum() == 8
+
+
+# -- pixel / none contour backends -------------------------------------------------
+
+def _dense_contour_fixture(tmp_path):
+    cell = tmp_path / "cell_pixel.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    spots = [(0, 0), (2, 0), (0, 2), (2, 2), (4, 0), (4, 2), (6, 0), (6, 2)]
+    inst = {f"c{i}": {"cell_name": "C1", "location_x": x, "location_y": y}
+            for i, (x, y) in enumerate(spots)}
+    return _block(tmp_path, "TOP", inst, boundary=[(0, 0), (20, 20)])
+
+
+def test_pixel_density_is_close_to_exact_on_dense_boxes(tmp_path):
+    cell = tmp_path / "cell_pixel.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _dense_contour_fixture(tmp_path)
+    exact = build_physical([b], str(cell), grid_size=4.0, contour_backend="exact")
+    pixel = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+    assert pixel.contour_pixel == pytest.approx(2.0)
+    assert abs(pixel.density_for("TOP") - exact.density_for("TOP")) <= 0.02
+
+
+def test_pixel_loops_are_closed(tmp_path):
+    cell = tmp_path / "cell_pixel.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _dense_contour_fixture(tmp_path)
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+    loops = pd_.contour_for("TOP")
+    assert loops
+    assert all(loop[0] == loop[-1] and len(loop) >= 5 for loop in loops)
+
+
+def test_none_backend_disables_density_and_contour(tmp_path, monkeypatch):
+    cell = tmp_path / "cell_none.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _block(tmp_path, "TOP",
+               {"c": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+               boundary=[(0, 0), (20, 20)])
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="none")
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("none backend must not compute")
+
+    monkeypatch.setattr(raster_contour, "raster_union_mask", boom)
+    monkeypatch.setattr(contour, "merge_rects", boom)
+    assert pd_.contour_enabled is False
+    assert math.isnan(pd_.density_for("TOP"))
+    assert pd_.contour_for("TOP") == []
+    assert pd_._contour_cache == {}
+
+
+def test_pixel_density_single_flight(tmp_path, monkeypatch):
+    cell = tmp_path / "cell_pixel.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _dense_contour_fixture(tmp_path)
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+
+    calls = []
+    real = raster_contour.raster_union_mask
+
+    def slow(*args, **kwargs):
+        calls.append(1)
+        time.sleep(0.05)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(raster_contour, "raster_union_mask", slow)
+    barrier = threading.Barrier(8)
+    results, errors = [], []
+
+    def work():
+        try:
+            barrier.wait()
+            results.append(pd_.density_for("TOP"))
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert len(calls) == 1
+    assert all(value == results[0] for value in results)
+
+
+def test_pixel_contour_first_supplies_area_then_density_rerasters(tmp_path, monkeypatch):
+    cell = tmp_path / "cell_pixel.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _dense_contour_fixture(tmp_path)
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+    calls = []
+    real = raster_contour.raster_union_mask
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(raster_contour, "raster_union_mask", counted)
+    assert pd_.contour_for("TOP")
+    pd_.density_for("TOP")
+    assert len(calls) == 1              # contour stored the area too
+
+    pd_.clear_contour_cache()
+    pd_.density_for("TOP")
+    pd_.contour_for("TOP")
+    assert len(calls) == 3              # density first; contour re-rasterizes for loops
+
+
+def test_pixel_loop_coordinates_follow_the_window_offset(tmp_path):
+    cell = tmp_path / "cell_offset_pixel.json"
+    _cell(cell, "C1", area=16, size_x=4, size_y=4)
+    b = _block(tmp_path, "TOP",
+               {"c": {"cell_name": "C1", "location_x": 100, "location_y": 100}},
+               boundary=[(0, 0), (200, 200)])
+    pd_ = build_physical([b], str(cell), grid_size=4.0,
+                         contour_backend="pixel", contour_pixel=2.0)
+    loops = pd_.contour_for("TOP")
+    assert loops
+    xs = [x for loop in loops for x, _y in loop]
+    ys = [y for loop in loops for _x, y in loop]
+    # gap 8 -> box expanded to 96..108; the raster window starts near it.
+    assert min(xs) >= 95.9 and max(xs) <= 108.1
+    assert min(ys) >= 95.9 and max(ys) <= 108.1
+    assert min(xs) > 50          # an ignored window offset would park this near 0
+
+
+def test_pixel_macros_stay_in_the_mask_and_are_subtracted(tmp_path):
+    cell = tmp_path / "cell_macro_only.json"
+    cell.write_text(json.dumps({
+        "M": {"area": 4, "size_x": 2, "size_y": 2, "is_macro": True},
+    }))
+    b = _block(tmp_path, "TOP",
+               {"m": {"cell_name": "M", "location_x": 0, "location_y": 0}},
+               boundary=[(0, 0), (20, 20)])
+    pd_ = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+    assert pd_._ensure_pixel_area("TOP", pd_.contour_gap) > 0
+    assert math.isnan(pd_.density_for("TOP"))
+
+
+def test_pixel_density_formula_and_whole_die_area_include_macros(tmp_path):
+    cell = tmp_path / "cell_macro_mix.json"
+    cell.write_text(json.dumps({
+        "M": {"area": 16, "size_x": 4, "size_y": 4, "is_macro": True},
+        "S": {"area": 4, "size_x": 2, "size_y": 2},
+    }))
+    inst = {f"s{i}": {"cell_name": "S", "location_x": x, "location_y": y}
+            for i, (x, y) in enumerate([(x, y) for x in (0, 2, 4, 6)
+                                        for y in (0, 2, 4, 6)])}
+    inst["m"] = {"cell_name": "M", "location_x": 12, "location_y": 12}
+    b = _block(tmp_path, "TOP", inst, boundary=[(0, 0), (20, 20)])
+
+    pixel = build_physical([b], str(cell), grid_size=4.0, contour_backend="pixel")
+    exact = build_physical([b], str(cell), grid_size=4.0, contour_backend="exact")
+    sl = pixel._slice_for("TOP")
+    phys = pixel._is_phys_only[sl]
+    box_area = pixel._box_area[sl]
+    mac = float(box_area[pixel._is_macro[sl] & ~phys].sum())
+    non = float(box_area[~pixel._is_macro[sl] & ~phys].sum())
+    pixel_area = pixel._ensure_pixel_area("TOP", pixel.contour_gap)
+    expected = min(1.0, non / (pixel_area - mac))
+    assert pixel.density_for("TOP") == pytest.approx(expected)
+    assert abs(pixel_area - exact._ensure_area("TOP", exact.contour_gap)) / exact._ensure_area(
+        "TOP", exact.contour_gap) <= 0.03

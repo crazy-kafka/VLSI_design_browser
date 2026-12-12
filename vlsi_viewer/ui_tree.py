@@ -125,11 +125,14 @@ class HierarchyTree(QTreeWidget):
     sort_changed = pyqtSignal(str)  # human-readable sort summary
     gradient_range_changed = pyqtSignal()  # a gradient range was edited here
     node_clicked = pyqtSignal(str)  # a hierarchy path was clicked (for contours)
+    highlight_requested = pyqtSignal(str)    # context menu: Highlight…
+    dehighlight_requested = pyqtSignal(str)  # context menu: Dehighlight
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._view = None
         self._threshold = 0
+        self._highlight_enabled = False
         # Area (column 1) descending from the first population, so the table opens on the
         # largest hierarchies instead of in lexicographic path order.
         self._sort_column = 1
@@ -357,6 +360,10 @@ class HierarchyTree(QTreeWidget):
             self._sort_item(item.child(i), col, order)
 
     # -- context menu ------------------------------------------------------
+    def set_highlight_enabled(self, enabled: bool):
+        """Offer Highlight/Dehighlight in the node menu (physical mode only)."""
+        self._highlight_enabled = bool(enabled)
+
     def _on_context_menu(self, pos):
         item = self.itemAt(pos)
         if item is None:
@@ -367,10 +374,18 @@ class HierarchyTree(QTreeWidget):
         path = item.data(0, Qt.UserRole)
         if path is None:
             return
+        self._build_context_menu(path).exec_(self.viewport().mapToGlobal(pos))
+
+    def _build_context_menu(self, path):
+        """The node menu for ``path``; split out so tests need no live popup."""
         menu = QMenu(self)
         menu.addAction("Copy full name", lambda: self._copy(self._full_name(path)))
         menu.addAction("Copy base name", lambda: self._copy(path.rsplit("/", 1)[-1]))
-        menu.exec_(self.viewport().mapToGlobal(pos))
+        if self._highlight_enabled:
+            menu.addSeparator()
+            menu.addAction("Highlight…", lambda: self.highlight_requested.emit(path))
+            menu.addAction("Dehighlight", lambda: self.dehighlight_requested.emit(path))
+        return menu
 
     @staticmethod
     def _full_name(path: str) -> str:

@@ -183,3 +183,11 @@ compute.
   only 1.8-compatible APIs.
 - Density jobs for rows hidden by a later threshold change still complete (one per unique
   path), as before; viewport-based scheduling is out of scope.
+
+## Follow-up (2026-12-13)
+
+The approved coarse density fallback is now implemented as the default **pixel** backend:
+Density% and contour loops come from a `grid_size/2` analysis raster (1.14 µm at grid 2.28),
+with the exact merge/sweep/shapely path kept behind `--contour_backend exact` and a
+`--contour_backend none` mode that disables both computations. See
+[pixel_contour_density.md](pixel_contour_density.md) for the measurements and plan.

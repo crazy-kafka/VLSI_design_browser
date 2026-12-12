@@ -86,6 +86,7 @@ Physical layout, heat-map grids and legends, contours, and placement fixes.
 | [heatmap_interactive_feature_plan.md](physical/heatmap_interactive_feature_plan.md) | Selectable heat-map region, region hierarchy tree, measured results. | current |
 | [hierarchy_contour.md](physical/hierarchy_contour.md) | Contour display and the hierarchy Density% metric. | current |
 | [contour_density_performance.md](physical/contour_density_performance.md) | Contour/density performance plan and its measured as-built. | current |
+| [pixel_contour_density.md](physical/pixel_contour_density.md) | Pixel-raster Density%/contours (1.14 µm analysis), exact/none backends, benchmarks, DP next round. | current |
 | [pin_density_map.md](physical/pin_density_map.md) | Hierarchy area sort and the pin-density map. | current |
 | [ulvt_density_map.md](physical/ulvt_density_map.md) | ULVT density as a fourth physical-mode heat map. | current |
 | [bi_dynamic_power.md](physical/bi_dynamic_power.md) | Data-path B/I dynamic-power metric + heat map; density-first map order. | current |
@@ -104,6 +105,8 @@ Map interaction tools.
 | [ruler_utility_plan.md](gui/ruler_utility_plan.md) | Approved implementation plan: RulerTool, toolbar controls, K/Escape, tests. | current |
 | [layout_map.md](gui/layout_map.md) | Requirements: default layout map with macros, boundary and scalable std-cell rendering. | current |
 | [layout_map_plan.md](gui/layout_map_plan.md) | Approved plan: raster std-cell shadow, vector macros, non-numeric map UI, tests. | current |
+| [hierarchy_highlight.md](gui/hierarchy_highlight.md) | Requirements: color highlighted hierarchies in the layout map, panel + JSON config, tree actions. | current |
+| [hierarchy_highlight_plan.md](gui/hierarchy_highlight_plan.md) | Approved plan: dock panel, exact paths, raster recolor + macro overlays, tests. | current |
 
 ## User interface (`ui/`)
 

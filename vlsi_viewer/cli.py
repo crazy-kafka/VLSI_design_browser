@@ -80,6 +80,19 @@ def _add_physical(parser):
         "--contour_gap", type=float, default=None, metavar="N",
         help="physical-mode hierarchy contour merge gap; defaults to "
              f"{config.DEFAULT_CONTOUR_GAP_FACTOR} x grid_size")
+    parser.add_argument(
+        "--contour_backend", choices=("pixel", "exact", "none"),
+        default=config.DEFAULT_CONTOUR_BACKEND,
+        help="hierarchy Density%%/contour backend: pixel raster, exact geometry, "
+             "or none to disable (default: %(default)s)")
+    parser.add_argument(
+        "--contour_pixel", type=float, default=None, metavar="N",
+        help="contour/density raster pixel size in physical units; defaults to "
+             f"{config.DEFAULT_CONTOUR_PIXEL_FACTOR} x grid_size")
+    parser.add_argument(
+        "--contour_max_side", type=int, default=None, metavar="N",
+        help="coarsen the raster so its longer side is at most N pixels "
+             f"(default: {config.DEFAULT_CONTOUR_MAX_SIDE})")
 
 
 def parse_args(argv=None):
@@ -450,9 +463,12 @@ def main(argv=None):
         # "verilog has no physical mode" is enforced: the flag does not exist there.
         if getattr(args, "physical_mode", False):
             from .physical import build_physical
-            physical = build_physical(blocks, cell_info,
-                                      grid_size=args.grid_size,
-                                      contour_gap=args.contour_gap, pins=pins)
+            physical = build_physical(
+                blocks, cell_info, grid_size=args.grid_size,
+                contour_gap=args.contour_gap, pins=pins,
+                contour_backend=args.contour_backend,
+                contour_pixel=args.contour_pixel,
+                contour_max_side=args.contour_max_side)
         elif compare_blocks:
             design2 = load_or_build(compare_blocks, cell_info,
                                     cache_dir=args.cache_dir, force=args.force)

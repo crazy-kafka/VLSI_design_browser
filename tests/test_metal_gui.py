@@ -73,6 +73,7 @@ def test_metal_mode_has_no_hierarchy_toolbar(window):
 
     for attribute in ("search_edit", "mode_combo", "min_spin", "macro_check"):
         assert not hasattr(window, attribute), attribute
+
     toolbars = window.findChildren(QToolBar)
     assert len(toolbars) == 1
     assert toolbars[0].objectName() == "metal_range_toolbar"
@@ -82,6 +83,12 @@ def test_metal_mode_has_no_hierarchy_toolbar(window):
     # The only combo is the ruler mode selector; the hierarchy's match mode is absent.
     assert toolbars[0].findChildren(QComboBox) == [window._layout.ruler_mode_combo]
     assert len(toolbars[0].findChildren(QDoubleSpinBox)) == 2   # the ramp's Min and Max
+
+
+def test_metal_mode_has_no_highlight_ui(window):
+    assert window._highlight_panel is None and window._highlight_dock is None
+    labels = [a.text() for tb in window.findChildren(QToolBar) for a in tb.actions()]
+    assert "Highlight" not in labels
 
 
 def test_ruler_controls_are_in_the_metal_toolbar(window):

@@ -142,6 +142,8 @@ class _LazyDensity(QObject):
         self.ready.connect(self._record)
 
     def get(self, path, default=None):
+        if not getattr(self._physical, "contour_enabled", True):
+            return float("nan")        # none backend: no jobs, em-dash cells
         if path in self._cache:
             return self._cache[path]
         if path not in self._pending:
