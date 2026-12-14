@@ -110,7 +110,7 @@ def test_tree_constructs(app, design):
     tree = HierarchyTree()
     tree.set_view(view)
 
-    assert tree.columnCount() == 15  # Hierarchy + 14 std metrics
+    assert tree.columnCount() == 12  # Hierarchy + 11 common metrics
     assert tree.topLevelItemCount() == 1
 
     top = tree.topLevelItem(0)
@@ -129,7 +129,7 @@ def test_include_macros_adds_columns(app, design):
     view = view_for_single(design, include_macros=True)
     tree = HierarchyTree()
     tree.set_view(view)
-    assert tree.columnCount() == 17  # Hierarchy + 14 std + 2 macro
+    assert tree.columnCount() == 14  # Hierarchy + 11 common + 2 macro
 
 
 def test_threshold_filters_children(app, design):
@@ -170,9 +170,9 @@ def test_search_dialog_compare(app, design):
     dlg = SearchDialog(v1, v2, "*unit1*", "wildcard")
     assert dlg.tables["v1"].rowCount() == 1
     assert dlg.tables["v2"].rowCount() == 1
-    # v2 table has macro columns (14 std + 2 macro)
-    assert dlg.tables["v2"].columnCount() == 1 + 16
-    assert dlg.tables["v1"].columnCount() == 1 + 14
+    # v2 table has macro columns (11 common + 2 macro)
+    assert dlg.tables["v2"].columnCount() == 1 + 13
+    assert dlg.tables["v1"].columnCount() == 1 + 11
 
 
 def _sortable_view():
@@ -386,6 +386,47 @@ def test_layout_pixmap_and_macros_follow_a_nonzero_origin(app, tmp_path):
     assert view._pix_item.sceneBoundingRect() == QRectF(100, 100, 20, 20)
 
 
+def test_layout_pixmap_uses_bounding_rect_hit_testing(app, tmp_path):
+    from PyQt5.QtWidgets import QGraphicsPixmapItem
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    assert view._pix_item.shapeMode() == QGraphicsPixmapItem.BoundingRectShape
+
+
+def test_view_mouse_events_do_not_dispatch_to_scene_items(app):
+    from PyQt5.QtCore import QEvent, QRectF
+    from PyQt5.QtWidgets import QGraphicsRectItem
+    from vlsi_viewer.genericView import GenericGraphicsView
+
+    view = GenericGraphicsView()
+    view.updateBoundingRect(QRectF(0, 0, 100, 100))
+    view.fit()
+    hits = []
+
+    class Item(QGraphicsRectItem):
+        def mousePressEvent(self, ev):
+            hits.append("press")
+            super().mousePressEvent(ev)
+
+        def mouseMoveEvent(self, ev):
+            hits.append("move")
+            super().mouseMoveEvent(ev)
+
+    item = Item(0, 0, 100, 100)
+    item.setFlag(QGraphicsRectItem.ItemIsSelectable, True)
+    view.scene().addItem(item)
+
+    view.mousePressEvent(_mouse(QEvent.MouseButtonPress, 10, 10,
+                                Qt.LeftButton, Qt.LeftButton))
+    view.mouseMoveEvent(_mouse(QEvent.MouseMove, 50, 50,
+                               Qt.NoButton, Qt.LeftButton))
+    view.mouseReleaseEvent(_mouse(QEvent.MouseButtonRelease, 50, 50,
+                                  Qt.LeftButton, Qt.NoButton))
+    assert hits == []
+    assert not item.isSelected()
+
+
 def test_layout_scene_has_no_per_cell_items(app, tmp_path):
     from vlsi_viewer.ui_layout import LayoutView
 
@@ -414,14 +455,16 @@ def test_layout_highlight_recolors_cells_and_clears(app, tmp_path):
     base = view._shadow_pixmap()
 
     view.set_highlights([("TOP/c", QColor("#ff0000"))])
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(2, height - 3).name() == "#ff0000")
     image = view._pix_item.pixmap().toImage()
     assert image.pixelColor(2, height - 3).name() == "#ff0000"
     assert image.pixelColor(width - 1, 0).alpha() == 0
     assert view._shadow_pixmap() is not base
 
     view.set_highlights([])
-    image = view._pix_item.pixmap().toImage()
-    assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name())
 
 
 def test_layout_highlight_macro_overlay_and_map_visibility(app, tmp_path):
@@ -458,6 +501,8 @@ def test_layout_highlight_root_recolors_cells_and_macros(app, tmp_path):
     view = LayoutView(pd_)
     view.set_highlights([("TOP", QColor("#ff0000"))])
 
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(2, height - 3).name() == "#ff0000")
     image = view._pix_item.pixmap().toImage()
     assert image.pixelColor(2, height - 3).name() == "#ff0000"
     assert len(view._highlight_macro_items) == 1
@@ -475,8 +520,10 @@ def test_layout_highlight_nested_uses_the_deeper_color(app, tmp_path):
     # Insertion order says TOP last; depth order must still let TOP/u win inside it.
     view.set_highlights([("TOP/u", QColor("blue")), ("TOP", QColor("red"))])
 
-    image = view._pix_item.pixmap().toImage()
     y = height - 1 - int(1 / pixel)
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(int(1 / pixel), y).name() == "#0000ff")
+    image = view._pix_item.pixmap().toImage()
     assert image.pixelColor(int(1 / pixel), y).name() == "#0000ff"    # TOP/u/a
     assert image.pixelColor(int(11 / pixel), y).name() == "#ff0000"  # TOP/s
 
@@ -542,6 +589,19 @@ def _pump_events(app, ms=400):
     loop = QEventLoop()
     QTimer.singleShot(ms, loop.quit)
     loop.exec_()
+
+
+def _wait_until(app, predicate, timeout=3.0):
+    """Pump the event loop until ``predicate()`` is true (background workers deliver)."""
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.005)
+    app.processEvents()
+    return bool(predicate())
 
 
 def _tiny_layout(tmp_path):
@@ -756,18 +816,23 @@ def test_tree_highlight_updates_panel_and_layout(app, design, tmp_path):
         assert w._highlight_panel.highlights()["TOP/c"].name() == "#ff0000"
         assert not w._highlight_dock.isHidden()
         _pixel, _width, height = shadow_grid(w._physical.extent, w._physical.grid_size)
+        assert _wait_until(app, lambda: w._layout._pix_item.pixmap().toImage()
+                           .pixelColor(2, height - 3).name() == "#ff0000")
         image = w._layout._pix_item.pixmap().toImage()
         assert image.pixelColor(2, height - 3).name() == "#ff0000"
 
         # A panel edit is applied through the same one-way changed -> layout path.
         w._highlight_panel.highlight_path("TOP/c", QColor("blue"))
-        app.processEvents()
+        assert _wait_until(app, lambda: w._layout._pix_item.pixmap().toImage()
+                           .pixelColor(2, height - 3).name() == "#0000ff")
         image = w._layout._pix_item.pixmap().toImage()
         assert image.pixelColor(2, height - 3).name() == "#0000ff"
 
         w._tree.dehighlight_requested.emit("TOP/c")
         app.processEvents()
         assert w._highlight_panel.highlights() == {}
+        assert _wait_until(app, lambda: w._layout._pix_item.pixmap().toImage()
+                           .pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name())
         image = w._layout._pix_item.pixmap().toImage()
         assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
     finally:
@@ -833,15 +898,18 @@ def test_layout_hover_reports_coords_and_grid(app, tmp_path):
     view.hover_changed.connect(msgs.append)
     # scene point for physical (2, 2): y flipped -> scene (2, 20-2) = (2, 18)
     view._on_hover(QPointF(2.0, 18.0))
-    assert msgs and "x=2.00" in msgs[-1]
+    assert _wait_until(app, lambda: msgs)
+    assert "x=2.00" in msgs[-1]
     assert "y=2.00" in msgs[-1]
     assert "density" not in msgs[-1]           # Layout map: coordinates only
 
     view.set_kind("density")
     view._on_hover(QPointF(2.0, 18.0))
+    assert _wait_until(app, lambda: "density[0,0] = 0.250" in msgs[-1])
     assert "density[0,0] = 0.250" in msgs[-1]  # 2x2 cell fills 1/4 of the bin
     # out-of-die hover reports coordinates only
     view._on_hover(QPointF(50.0, 50.0))
+    assert _wait_until(app, lambda: "x=50.00" in msgs[-1])
     assert "x=50.00" in msgs[-1] and "density" not in msgs[-1]
 
 
@@ -1148,6 +1216,8 @@ def test_mainwindow_region_tree_wiring(app, tmp_path):
         assert "Drag" in w._region_panel.summary.text()
 
         w._on_region_selected(region.selection)
+        assert _wait_until(app, lambda: w._region is not None
+                           and w._region_tree.topLevelItemCount() == 1)
         assert w._region is not None
         assert not w._region_panel.isHidden()
         assert w._region_tree.topLevelItemCount() == 1
@@ -1273,85 +1343,222 @@ def test_region_tree_follows_hidden_metrics(app, tmp_path):
     try:
         _action(w.metrics_menu, "Area").trigger()
         w._on_region_selected(region.selection)
+        assert _wait_until(app, lambda: w._region is not None)
         column = w._region_tree.column_index("area")
         assert column is not None and w._region_tree.isColumnHidden(column)
     finally:
         w.close()
 
 
-def test_power_columns_are_hidden_when_no_power_was_read(app, design):
+def test_metric_switch_is_disabled_when_no_power_was_read(app, design):
     w = MainWindow(design)
     try:
         assert not design.has_power
-        for key, label in (("leakage_power", "Leakage"),
-                           ("dynamic_power", "Dynamic"),
-                           ("bi_dynamic_power", "B/I Dyn")):
-            column = w._tree.column_index(key)
-            assert column is not None and w._tree.isColumnHidden(column)
-            action = _action(w.metrics_menu, label)
-            assert action.isCheckable() and not action.isChecked()
-        # The Metrics menu can still bring a hidden one back.
-        _action(w.metrics_menu, "Leakage").trigger()
-        assert not w._tree.isColumnHidden(w._tree.column_index("leakage_power"))
+        assert w.metric_group_button is not None
+        assert not w.metric_group_button.isEnabled()
+        assert "No power" in w.metric_group_button.toolTip()
+        assert w._metric_group == "common"
+        assert w.metric_group_button.text() == "Metrics: Common"
+        # Common group carries no power columns; switching is rejected.
+        for key in schema.POWER_METRIC_KEYS:
+            assert w._tree.column_index(key) is None
+        labels = [action.text() for action in w.metrics_menu.actions()]
+        assert "Leakage" not in labels and "Dynamic" not in labels
+        w._on_metric_group("power")
+        assert w._metric_group == "common"
     finally:
         w.close()
 
 
-def test_power_columns_are_visible_when_power_was_read(app, tmp_path):
+def test_metric_group_switch_rebuilds_tree_and_menu(app, tmp_path):
     powered = _powered_design(tmp_path)
     w = MainWindow(powered)
     try:
         assert powered.has_power
-        for key, label in (("leakage_power", "Leakage"),
-                           ("dynamic_power", "Dynamic"),
-                           ("bi_dynamic_power", "B/I Dyn")):
-            column = w._tree.column_index(key)
+        assert w.metric_group_button.isEnabled()
+        assert w._metric_group == "common"
+        for m in schema.metrics_for(False, "common"):
+            assert w._tree.column_index(m.key) is not None
+        for m in schema.metrics_for(False, "power"):
+            assert w._tree.column_index(m.key) is None
+
+        w._on_metric_group("power")
+        assert w._metric_group == "power"
+        assert w.metric_group_button.text() == "Metrics: Power"
+        for m in schema.metrics_for(False, "power"):
+            column = w._tree.column_index(m.key)
             assert column is not None and not w._tree.isColumnHidden(column)
-            assert _action(w.metrics_menu, label).isChecked()
+        for m in schema.metrics_for(False, "common"):
+            assert w._tree.column_index(m.key) is None
+        labels = [action.text() for action in w.metrics_menu.actions()]
+        assert labels == [m.label for m in schema.metrics_for(False, "power")]
+
+        # Hidden columns are keyed, so a hidden choice survives a switch round-trip.
+        _action(w.metrics_menu, "Total").trigger()
+        assert w._tree.isColumnHidden(w._tree.column_index("total_power"))
+        w._on_metric_group("common")
+        w._on_metric_group("power")
+        column = w._tree.column_index("total_power")
+        assert column is not None and w._tree.isColumnHidden(column)
+        _action(w.metrics_menu, "Total").trigger()
+        assert not w._tree.isColumnHidden(w._tree.column_index("total_power"))
     finally:
         w.close()
 
 
-def test_region_power_columns_are_hidden_without_power(app, tmp_path):
+def test_include_macros_adds_columns_only_to_common_group(app, design):
+    common = view_for_single(design, include_macros=True, group="common")
+    assert [c.label for c in common.columns] == \
+        [m.label for m in schema.metrics_for(True, "common")]
+    assert common.columns[-2].label == "Macro Cnt"
+    power = view_for_single(design, include_macros=True, group="power")
+    assert [c.label for c in power.columns] == \
+        [m.label for m in schema.metrics_for(False, "power")]
+
+
+def test_region_columns_follow_the_active_group(app, tmp_path):
     design, physical, region = _region_fixture(tmp_path)
     w = MainWindow(design, physical=physical)
     try:
         w._on_region_selected(region.selection)
+        assert _wait_until(app, lambda: w._region is not None)
         assert not design.has_power
+        for m in schema.metrics_for(False, "common"):
+            assert w._region_tree.column_index(m.key) is not None
         for key in schema.POWER_METRIC_KEYS:
-            column = w._region_tree.column_index(key)
-            assert column is not None and w._region_tree.isColumnHidden(column)
+            assert w._region_tree.column_index(key) is None
     finally:
         w.close()
 
 
-def test_compare_power_columns_hide_without_power(app, design):
-    w = MainWindow(design, design, threshold=0)
+def _powered_physical(tmp_path):
+    import json
+    from vlsi_viewer.metrics import build_design
+    from vlsi_viewer.physical import build_physical
+
+    cell = tmp_path / "pcell.json"
+    cell.write_text(json.dumps({
+        "C1": {"area": 4, "size_x": 2, "size_y": 2},
+        "DFF": {"area": 3, "size_x": 2, "size_y": 2, "is_register_cell": True},
+    }))
+    top = tmp_path / "ptop.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [(0, 0), (20, 20)],
+        "instances": {
+            "a": {"cell_name": "C1", "location_x": 0, "location_y": 0,
+                  "dynamic_power": 2.0, "leakage_power": 1.0},
+            "b": {"cell_name": "DFF", "location_x": 4, "location_y": 0,
+                  "dynamic_power": 4.0, "leakage_power": 3.0},
+        },
+    }))
+    paths = [str(top)]
+    return (build_design(paths, str(cell)),
+            build_physical(paths, str(cell), grid_size=4.0))
+
+
+def test_physical_group_switch_updates_region_tree_and_density_only_in_common(app, tmp_path):
+    from vlsi_viewer.region import RegionSelection
+
+    design, physical = _powered_physical(tmp_path)
+    w = MainWindow(design, physical=physical)
     try:
-        for tree in (w._compare.v1, w._compare.v2):
-            for key in schema.POWER_METRIC_KEYS:
-                column = tree.column_index(key)
-                assert column is not None and tree.isColumnHidden(column)
-        for key in schema.POWER_METRIC_KEYS:
-            for suffix in ("_abs", "_rel"):
-                column = w._compare.diff.column_index(key + suffix)
-                assert column is not None and w._compare.diff.isColumnHidden(column)
+        assert w.metric_group_button.isEnabled()
+        full = RegionSelection(rect=(-1.0, -1.0, 21.0, 21.0),
+                               col0=0, row0=0, col1=4, row1=4)
+        w._on_region_selected(full)
+        assert _wait_until(app, lambda: w._region is not None
+                           and w._region_tree.topLevelItemCount() == 1)
+        assert w._tree.column_index("density") == w._tree.columnCount() - 1
+        assert "Density%" in [a.text() for a in w.metrics_menu.actions()]
+        assert w._region_tree.column_index("total_power") is None
+
+        w._on_metric_group("power")
+        assert w._tree.column_index("density") is None
+        assert "Density%" not in [a.text() for a in w.metrics_menu.actions()]
+        assert w._tree.column_index("total_power") is not None
+        for m in schema.metrics_for(False, "power"):
+            assert w._region_tree.column_index(m.key) is not None
+        w._on_metric_group("common")
+        assert w._region_tree.column_index("total_power") is None
+        assert w._region_tree.column_index("area") is not None
+        assert w._tree.column_index("density") == w._tree.columnCount() - 1
     finally:
         w.close()
 
 
-def test_compare_power_columns_show_when_one_side_has_power(app, design, tmp_path):
+def test_sort_column_resets_on_metric_group_switch(app, tmp_path):
+    powered = _powered_design(tmp_path)
+    w = MainWindow(powered)
+    try:
+        w._on_metric_group("power")
+        w._tree._on_header_clicked(3)
+        assert w._tree._sort_column == 3
+        w._on_metric_group("common")
+        assert w._tree._sort_column == 1
+        assert w._tree._sort_order == Qt.DescendingOrder
+        assert w._tree.header().sortIndicatorSection() == 1
+    finally:
+        w.close()
+
+
+def test_metric_group_switch_updates_compare_trees(app, design, tmp_path):
     powered = _powered_design(tmp_path)
     w = MainWindow(powered, design, threshold=0)
     try:
+        assert w.metric_group_button.isEnabled()
+        assert w._compare.v1.column_index("total_power") is None
+        for key in schema.POWER_METRIC_KEYS:
+            assert w._compare.diff.column_index(key + "_abs") is None
+
+        w._on_metric_group("power")
+        for tree in (w._compare.v1, w._compare.v2):
+            for m in schema.metrics_for(False, "power"):
+                assert tree.column_index(m.key) is not None
+            for m in schema.metrics_for(False, "common"):
+                assert tree.column_index(m.key) is None
+        for key in schema.POWER_METRIC_KEYS:
+            assert w._compare.diff.column_index(key + "_abs") is not None
+            assert w._compare.diff.column_index(key + "_rel") is not None
+        assert w._compare.diff.column_index("area_abs") is None
+
+        w._on_metric_group("common")
+        assert w._compare.diff.column_index("area_abs") is not None
+        assert w._compare.diff.column_index("total_power_abs") is None
+    finally:
+        w.close()
+
+
+def test_power_group_supports_search_threshold_and_macros(app, tmp_path):
+    powered = _powered_design(tmp_path)
+    w = MainWindow(powered)
+    try:
+        w._on_metric_group("power")
+        view = view_for_single(powered, False, "power")
+        dlg = SearchDialog(view, None, "TOP", "wildcard")
+        assert dlg.tables["v1"].columnCount() == 1 + len(schema.metrics_for(False, "power"))
+
+        w.min_spin.setValue(0)
+        assert w._metric_group == "power"
+        assert w._tree.column_index("total_power") is not None
+        w.macro_check.setChecked(True)
+        assert w._tree.column_index("total_power") is not None
+        labels = [action.text() for action in w.metrics_menu.actions()]
+        assert "Total" in labels and "Macro Cnt" not in labels
+    finally:
+        w.close()
+
+
+def test_compare_metric_switch_is_disabled_without_power_on_either_side(app, design):
+    w = MainWindow(design, design, threshold=0)
+    try:
+        assert w.metric_group_button is not None
+        assert not w.metric_group_button.isEnabled()
+        assert w.metric_group_button.text() == "Metrics: Common"
         for tree in (w._compare.v1, w._compare.v2):
             for key in schema.POWER_METRIC_KEYS:
-                column = tree.column_index(key)
-                assert column is not None and not tree.isColumnHidden(column)
-        for key in schema.POWER_METRIC_KEYS:
-            for suffix in ("_abs", "_rel"):
-                column = w._compare.diff.column_index(key + suffix)
-                assert column is not None and not w._compare.diff.isColumnHidden(column)
+                assert tree.column_index(key) is None
+        w._on_metric_group("power")
+        assert w._metric_group == "common"
     finally:
         w.close()
 
@@ -1374,7 +1581,7 @@ def test_mainwindow_tree_only_has_no_region_panel(app, design):
 
 def test_diff_view(app, design):
     view = view_for_diff(design, design)
-    assert len(view.columns) == 28  # 14 metrics x {abs, rel}
+    assert len(view.columns) == 22  # 11 common metrics x {abs, rel}
     # Δrel columns carry a gradient; Δabs columns do not
     rel_col = view.columns[1]    # ΔArea% (index 1 = first rel after ΔArea at 0)
     assert rel_col.gradient == "lower_better"
@@ -1403,7 +1610,7 @@ def test_mainwindow_compare(app, design):
     assert w._stack.currentWidget() is w._compare
     assert w._compare.v1.topLevelItemCount() == 1
     assert w._compare.diff.topLevelItemCount() == 1
-    assert w._compare.diff.columnCount() == 29  # Hierarchy + 28 diff columns
+    assert w._compare.diff.columnCount() == 23  # Hierarchy + 22 common diff columns
 
 
 def test_deep_hierarchy_expand_arrow(app, tmp_path):
@@ -1441,7 +1648,7 @@ def test_toggle_macros_preserves_expansion(app, design):
 
     tree.set_view(view_for_single(design, include_macros=True))
     assert tree._expanded_paths() == ["TOP"]       # expansion preserved
-    assert tree.columnCount() == 17                # +2 macro columns
+    assert tree.columnCount() == 14                # 11 common + 2 macro columns
     assert tree.topLevelItem(0).childCount() == 2
 
 
@@ -1533,3 +1740,227 @@ def test_gradient_fill_scaled_to_range(app, design):
         assert top.data(3, BAR_ROLE) == pytest.approx(7 / 11.5)
     finally:
         schema.set_gradient_range("ulvt_ratio", 0.0, 0.35)
+
+# -- physical hot-path work is cached/deferred ---------------------------------------
+
+def test_boundaries_are_built_once(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    items = list(view._boundary_items)
+    assert len(items) == 1
+    assert items[0].acceptedMouseButtons() == Qt.NoButton
+    view.set_kind("density")
+    view.set_range(0.0, 0.5)
+    view.set_kind("layout")
+    view.refresh()
+    assert view._boundary_items == items
+    assert all(item.scene() is view._view.scene() for item in items)
+
+
+def test_heat_pixmaps_are_cached_by_kind_and_range(app, tmp_path, monkeypatch):
+    from vlsi_viewer import ui_layout
+
+    calls = []
+    original = ui_layout.grid_to_image
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ui_layout, "grid_to_image", counted)
+    view = ui_layout.LayoutView(_tiny_physical(tmp_path))
+    view.set_kind("density")
+    calls.clear()
+    view.set_range(0.0, 0.5)
+    assert len(calls) == 1
+    view.set_range(0.0, 0.5)
+    assert len(calls) == 1
+    view.set_range(0.0, 1.0)
+    assert len(calls) == 2
+    view.set_range(0.0, 0.5)
+    assert len(calls) == 2                     # cached, not re-rendered
+
+
+def test_hover_coalesces_coordinates_and_skips_the_same_cell(app, tmp_path):
+    from PyQt5.QtCore import QPointF
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    cells, msgs = [], []
+    view.cell_hovered.connect(lambda ix, iy: cells.append((ix, iy)))
+    view.hover_changed.connect(msgs.append)
+    view._on_hover(QPointF(2.0, 18.0))
+    assert _wait_until(app, lambda: msgs)
+    assert cells == [(0, 0)]
+
+    view._on_hover(QPointF(2.1, 18.0))
+    view._on_hover(QPointF(2.2, 18.0))
+    assert cells == [(0, 0)]                   # same grid cell: not re-emitted
+    assert _wait_until(app, lambda: "x=2.20" in msgs[-1])
+    assert not any("x=2.10" in message for message in msgs)
+
+    view._on_hover(QPointF(50.0, 50.0))
+    assert _wait_until(app, lambda: cells and cells[-1] == (-1, -1))
+    assert "x=50.00" in msgs[-1]
+
+
+def test_contour_loops_are_drawn_as_one_item(app, tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+    from vlsi_viewer.ui_layout import LayoutView
+
+    cell = tmp_path / "cell.json"
+    cell.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    top = tmp_path / "top.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP",
+        "boundary": [(0, 0), (20, 20)],
+        "instances": {
+            "a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
+            "b": {"cell_name": "C1", "location_x": 15, "location_y": 15},
+        },
+    }))
+    view = LayoutView(build_physical([str(top)], str(cell), grid_size=4.0))
+    view.toggle_contour("TOP")
+    _pump_events(app)
+    assert len(view._contour_items) == 1
+    from PyQt5.QtWidgets import QGraphicsPathItem
+    assert isinstance(view._contour_items[0], QGraphicsPathItem)
+    assert view._contour_items[0].zValue() == 20
+    view.toggle_contour("TOP")
+    assert view._contour_items == []
+
+
+def test_highlight_update_runs_off_the_gui_thread(app, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QThread
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer import layout_map
+    from vlsi_viewer.layout_map import shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path)
+    _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    calls = []
+    original = layout_map.composite_shadow
+
+    def wrapped(*args, **kwargs):
+        calls.append(QThread.currentThread() is app.thread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(layout_map, "composite_shadow", wrapped)
+    view = LayoutView(pd_)
+    view.set_highlights([("TOP/c", QColor("#ff0000"))])
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(2, height - 3).name() == "#ff0000")
+    assert calls == [False]
+
+
+def test_highlight_update_keeps_the_previous_pixmap_until_ready(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path)
+    _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    view.set_highlights([("TOP/c", QColor("#ff0000"))])
+    # The worker has not delivered yet: the base map stays up rather than freezing here.
+    assert view._pix_item.pixmap().toImage().pixelColor(2, height - 3).name() == \
+        QColor(*SHADOW_RGB).name()
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(2, height - 3).name() == "#ff0000")
+
+
+def test_shadow_stale_token_is_ignored(app, tmp_path):
+    import numpy as np
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path)
+    _pixel, width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    view.set_highlights([("TOP/c", QColor("#0000ff"))])
+    stale = np.full((height, width), 0xFFFF0000, dtype=np.uint32)
+    view._on_shadow_ready(view._shadow_token - 1, width, height, stale)
+    assert view._pix_item.pixmap().toImage().pixelColor(width - 1, 0).alpha() == 0
+
+
+def test_highlights_skip_macro_items_while_a_heat_map_is_shown(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical_macro(tmp_path))
+    view.set_kind("density")
+    calls = []
+    original = view._path_for_boxes
+
+    def counted(boxes):
+        calls.append(1)
+        return original(boxes)
+
+    view._path_for_boxes = counted
+    view.set_highlights([("TOP/m", QColor("#0000ff"))])
+    assert calls == []
+    assert view._highlight_macro_items == []
+    view.set_kind("layout")
+    assert calls and len(view._highlight_macro_items) == 1
+    assert view._highlight_macro_items[0].isVisible()
+
+
+def test_region_build_runs_off_the_gui_thread_and_stale_is_ignored(app, tmp_path, monkeypatch):
+    from PyQt5.QtCore import QThread
+    from vlsi_viewer import region as region_mod
+
+    design, physical, region = _region_fixture(tmp_path)
+    threads = []
+    original = region_mod.RegionData
+
+    def wrapped(*args, **kwargs):
+        threads.append(QThread.currentThread() is app.thread())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(region_mod, "RegionData", wrapped)
+    w = MainWindow(design, physical=physical)
+    try:
+        w._on_region_selected(region.selection)
+        assert _wait_until(app, lambda: w._region is not None)
+        assert threads == [False]
+
+        w._on_region_selected(region.selection)
+        stale_token = w._region_token - 1
+        w._on_region_ready(stale_token, region)
+        assert w._region is None
+        assert _wait_until(app, lambda: w._region is not None)
+        assert w._region_tree.topLevelItemCount() == 1
+    finally:
+        w.close()
+
+def test_middle_drag_emits_one_range_change_per_move(app):
+    from PyQt5.QtCore import QEvent, QRectF
+    from vlsi_viewer.genericView import GenericGraphicsView
+
+    view = GenericGraphicsView()
+    view.range = QRectF(0, 0, 100, 100)
+    view.updateMatrix()
+    events = []
+    view.sigDeviceRangeChanged.connect(lambda *args: events.append(1))
+    view.mouseMoveEvent(_mouse(QEvent.MouseMove, 20, 20, Qt.NoButton, Qt.MiddleButton))
+    assert len(events) == 1
+
+
+def test_resize_updates_the_matrix_once(app, monkeypatch):
+    from vlsi_viewer.genericView import GenericGraphicsView
+
+    view = GenericGraphicsView()
+    calls = []
+    original = view.updateMatrix
+
+    def counted():
+        calls.append(1)
+        return original()
+
+    monkeypatch.setattr(view, "updateMatrix", counted)
+    view.resizeEvent(None)
+    assert len(calls) == 1

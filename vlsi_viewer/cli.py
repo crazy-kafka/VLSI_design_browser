@@ -23,7 +23,6 @@ import os
 import sys
 
 from . import __version__, config
-from .metrics import load_or_build
 
 logger = logging.getLogger(__name__)
 
@@ -453,25 +452,34 @@ def main(argv=None):
     if args.cmd == "metal":
         return _run_metal(args)
 
+    from .metrics import load_or_build
+
     physical = None
     try:
         cell_info, blocks, compare_blocks, pins = resolve_inputs(args)
-        design1 = load_or_build(blocks, cell_info,
-                                cache_dir=args.cache_dir, force=args.force)
         design2 = None
         # Only the json and def subparsers define --physical_mode, which is how
         # "verilog has no physical mode" is enforced: the flag does not exist there.
         if getattr(args, "physical_mode", False):
+            from .metrics import build_design, load_inputs
             from .physical import build_physical
+            loaded = load_inputs(blocks, cell_info)
+            design1 = build_design(blocks, cell_info, loaded=loaded)
             physical = build_physical(
                 blocks, cell_info, grid_size=args.grid_size,
                 contour_gap=args.contour_gap, pins=pins,
                 contour_backend=args.contour_backend,
                 contour_pixel=args.contour_pixel,
-                contour_max_side=args.contour_max_side)
-        elif compare_blocks:
-            design2 = load_or_build(compare_blocks, cell_info,
-                                    cache_dir=args.cache_dir, force=args.force)
+                contour_max_side=args.contour_max_side, loaded=loaded)
+        else:
+            cell_cache = {}
+            design1 = load_or_build(blocks, cell_info,
+                                    cache_dir=args.cache_dir, force=args.force,
+                                    cell_cache=cell_cache)
+            if compare_blocks:
+                design2 = load_or_build(compare_blocks, cell_info,
+                                        cache_dir=args.cache_dir, force=args.force,
+                                        cell_cache=cell_cache)
     except Exception as exc:  # surface load errors on the CLI, no window needed
         print(f"error: {exc}", file=sys.stderr)
         return 1

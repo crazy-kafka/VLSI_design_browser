@@ -19,14 +19,22 @@ RAW_COLS = [
     "d1d2_count", "bi_count", "bi_area", "pul_count", "ckb_count", "icg_count",
     "macro_count", "macro_area", "leakage_power", "dynamic_power",
     "bi_dynamic_power",
+    "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
+    "macro_dynamic_power", "comb_leakage_power", "seq_leakage_power",
+    "clock_leakage_power", "macro_leakage_power",
 ]
 _COUNT_COLS = ["count", "d1d2_count", "bi_count", "pul_count", "ckb_count",
                "icg_count", "macro_count"]
 _STD_COLS = ["count", "area", "ulvt_area", "reg_bits", "mb_bits",
              "d1d2_count", "bi_count", "bi_area", "pul_count", "ckb_count", "icg_count"]
 _MACRO_COLS = ["macro_count", "macro_area"]
-_POWER_COLS = ["leakage_power", "dynamic_power", "bi_dynamic_power"]
-CACHE_VERSION = "4"  # bump to invalidate stale pickles when RAW_COLS / metrics change
+_POWER_COLS = [
+    "leakage_power", "dynamic_power", "bi_dynamic_power",
+    "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
+    "macro_dynamic_power", "comb_leakage_power", "seq_leakage_power",
+    "clock_leakage_power", "macro_leakage_power",
+]
+CACHE_VERSION = "5"  # bump to invalidate stale pickles when RAW_COLS / metrics change
 
 
 def _parent_of(path: str) -> str:
@@ -66,36 +74,51 @@ def _merge_blocks(earlier: pd.DataFrame, later: pd.DataFrame) -> pd.DataFrame:
     return merged
 
 
-def load_blocks(block_paths) -> pd.DataFrame:
-    """Load every block and merge them into flat leaves with absolute paths.
-
-    A leaf whose ``cell_name`` matches another block's ``top_name`` is a block
-    instance: that block's leaves are nested at the leaf's absolute path.
+def _load_block_table(block_paths):
+    """Read each block once -> ``{top_name: (instances_df, boundary)}``.
 
     Files sharing a ``top_name`` are merged; the earlier file takes precedence
     on duplicate leaf paths (A.1 absorbs A.2, which absorbs A.3).
     """
     blocks = {}
     for p in block_paths:
-        name, df, _boundary = load_block(p)
+        name, df, boundary = load_block(p)
         if name in blocks:
+            prev_df, prev_boundary = blocks[name]
             logger.warning("duplicate top_name '%s'; merging %s (earlier file wins)",
                            name, p if isinstance(p, str) else "<in-memory>")
-            df = _merge_blocks(blocks[name], df)
-        blocks[name] = df
+            df = _merge_blocks(prev_df, df)
+            boundary = prev_boundary if prev_boundary is not None else boundary
+        blocks[name] = (df, boundary)
+    return blocks
 
-    names = set(blocks)
+
+def load_inputs(block_paths, cell_path):
+    """Load the blocks and the cell library once -> ``(blocks, cells)``.
+
+    Shared by :func:`build_design` and ``build_physical`` so physical mode does not
+    read and coerce the same inputs twice.
+    """
+    blocks = _load_block_table(block_paths)
+    cells = load_cell_info(cell_path)
+    return blocks, cells
+
+
+def _blocks_to_instances(blocks) -> pd.DataFrame:
+    """Expand a loaded block table into flat leaf instances with absolute paths."""
+    frames = {name: df for name, (df, _boundary) in blocks.items()}
+    names = set(frames)
     referenced = set()
-    for df in blocks.values():
+    for df in frames.values():
         referenced.update(df["cell_name"].dropna().astype(str).unique())
 
-    tops = [n for n in blocks if n not in referenced]
+    tops = [n for n in frames if n not in referenced]
     if not tops:
         logger.warning("no top-level block found (every top_name is referenced); "
                        "treating all blocks as top-level")
-        tops = list(blocks)
+        tops = list(frames)
 
-    logger.info("%d block(s) loaded; top-level: %s", len(blocks), ", ".join(tops))
+    logger.info("%d block(s) loaded; top-level: %s", len(frames), ", ".join(tops))
 
     parts = []
     visiting = []
@@ -106,7 +129,7 @@ def load_blocks(block_paths) -> pd.DataFrame:
                            " -> ".join(visiting + [name]))
             return
         visiting.append(name)
-        df = blocks[name]
+        df = frames[name]
         is_ref = df["cell_name"].isin(names)
         leaf = df[~is_ref].copy()
         if prefix and len(leaf):
@@ -121,7 +144,7 @@ def load_blocks(block_paths) -> pd.DataFrame:
         expand(top, top)
 
     overrides = {}
-    for df in blocks.values():
+    for df in frames.values():
         for path, attrs in (df.attrs.get("power_overrides") or {}).items():
             overrides[path] = dict(attrs)
 
@@ -141,10 +164,22 @@ def load_blocks(block_paths) -> pd.DataFrame:
             merged.loc[hit, attr] = placed[hit]
     # concat only propagates attrs when every input agrees; OR them explicitly.
     merged.attrs["has_power"] = (any(bool(df.attrs.get("has_power", False))
-                                     for df in blocks.values())
+                                     for df in frames.values())
                                  or bool(overrides))
     logger.info("merged %d leaf instance(s)", len(merged))
     return merged
+
+
+def load_blocks(block_paths) -> pd.DataFrame:
+    """Load every block and merge them into flat leaves with absolute paths.
+
+    A leaf whose ``cell_name`` matches another block's ``top_name`` is a block
+    instance: that block's leaves are nested at the leaf's absolute path.
+
+    Files sharing a ``top_name`` are merged; the earlier file takes precedence
+    on duplicate leaf paths (A.1 absorbs A.2, which absorbs A.3).
+    """
+    return _blocks_to_instances(_load_block_table(block_paths))
 
 
 def _build_leaves(inst: pd.DataFrame, cells: pd.DataFrame) -> pd.DataFrame:
@@ -233,12 +268,28 @@ def _flatten(leaves: pd.DataFrame) -> pd.DataFrame:
     # standard cells contribute.
     bi = ((powered["is_buffer"] | powered["is_inverter"])
           & ~powered["is_clock_cell"]).to_numpy(dtype=bool)
+    # Class partition for the power split: macro wins over clock, clock over seq,
+    # seq (register or pulse latch) over comb; every powered leaf lands in one bucket.
+    dyn_vals = powered["dynamic_power"].to_numpy(dtype="float64")
+    leak_vals = powered["leakage_power"].to_numpy(dtype="float64")
+    is_macro = powered["is_macro"].to_numpy(dtype=bool)
+    is_clock = powered["is_clock_cell"].to_numpy(dtype=bool) & ~is_macro
+    is_seq = ((powered["is_register_cell"] | powered["is_pulse_latch"]).to_numpy(dtype=bool)
+              & ~is_macro & ~is_clock)
+    is_comb = ~(is_macro | is_clock | is_seq)
     power = pd.DataFrame({
         "parent_path": powered["parent_path"].to_numpy(dtype=str),
-        "leakage_power": powered["leakage_power"].to_numpy(dtype="float64"),
-        "dynamic_power": powered["dynamic_power"].to_numpy(dtype="float64"),
-        "bi_dynamic_power": np.where(
-            bi, powered["dynamic_power"].to_numpy(dtype="float64"), 0.0),
+        "leakage_power": leak_vals,
+        "dynamic_power": dyn_vals,
+        "bi_dynamic_power": np.where(bi, dyn_vals, 0.0),
+        "comb_dynamic_power": np.where(is_comb, dyn_vals, 0.0),
+        "seq_dynamic_power": np.where(is_seq, dyn_vals, 0.0),
+        "clock_dynamic_power": np.where(is_clock, dyn_vals, 0.0),
+        "macro_dynamic_power": np.where(is_macro, dyn_vals, 0.0),
+        "comb_leakage_power": np.where(is_comb, leak_vals, 0.0),
+        "seq_leakage_power": np.where(is_seq, leak_vals, 0.0),
+        "clock_leakage_power": np.where(is_clock, leak_vals, 0.0),
+        "macro_leakage_power": np.where(is_macro, leak_vals, 0.0),
     })
     power = power.groupby("parent_path", sort=False).sum()
 
@@ -292,16 +343,26 @@ class DesignData:
         self.instance_paths = instance_paths  # list of block file paths
         self.cell_path = cell_path
         self.has_power = bool(has_power)     # the input actually carried power data
+        self._metric_cache = {}
 
     @property
     def roots(self):
         return self.children.get("", [])
 
     def metric_values(self, include_macros: bool = False) -> pd.DataFrame:
-        """Return a DataFrame (index=path) of metric columns via the registry."""
-        metrics = schema.METRICS if include_macros else schema.STD_METRICS
-        return pd.DataFrame({m.key: m.compute(self.hier) for m in metrics},
-                            index=self.hier.index)
+        """Return a DataFrame (index=path) of metric columns via the registry.
+
+        Cached per ``include_macros``: a threshold spin, macro toggle or Compare refresh
+        reuses the table instead of recomputing every metric. Treat the result as read-only.
+        """
+        key = bool(include_macros)
+        cached = self._metric_cache.get(key)
+        if cached is None:
+            metrics = schema.METRICS if key else schema.STD_METRICS
+            cached = pd.DataFrame({m.key: m.compute(self.hier) for m in metrics},
+                                  index=self.hier.index)
+            self._metric_cache[key] = cached
+        return cached
 
 
 def _children_map(hier: pd.DataFrame):
@@ -309,17 +370,42 @@ def _children_map(hier: pd.DataFrame):
     return hier.index.to_series().groupby(hier["parent"]).apply(list).to_dict()
 
 
-def build_design(block_paths, cell_path: str) -> DesignData:
-    """Load all blocks, merge into one hierarchy, and build the preprocessed design."""
+def _cells_for(cell_path, cell_cache):
+    if cell_cache is None:
+        return load_cell_info(cell_path)
+    key = (("path", os.path.abspath(cell_path)) if isinstance(cell_path, str)
+           else ("obj", id(cell_path)))
+    cells = cell_cache.get(key)
+    if cells is None:
+        cells = load_cell_info(cell_path)
+        cell_cache[key] = cells
+    return cells
+
+
+def build_design(block_paths, cell_path: str, loaded=None, cell_cache=None) -> DesignData:
+    """Load all blocks, merge into one hierarchy, and build the preprocessed design.
+
+    ``loaded`` is an already-loaded ``(blocks, cells)`` pair from :func:`load_inputs`;
+    physical mode passes the same pair to ``build_physical``. ``cell_cache`` lets two
+    designs in one run share the cell library table.
+    """
     t0 = time.perf_counter()
-    inst = load_blocks(block_paths)
-    has_power = bool(inst.attrs.get("has_power", False))
-    logger.info("tree: loaded %d leaf instance(s) (%.1fs)", len(inst),
-                time.perf_counter() - t0)
-    t0 = time.perf_counter()
-    cells = load_cell_info(cell_path)
-    logger.info("tree: loaded %d cell(s) from cell library (%.1fs)", len(cells),
-                time.perf_counter() - t0)
+    if loaded is None:
+        loaded_blocks = _load_block_table(block_paths)
+        inst = _blocks_to_instances(loaded_blocks)
+        has_power = bool(inst.attrs.get("has_power", False))
+        logger.info("tree: loaded %d leaf instance(s) (%.1fs)", len(inst),
+                    time.perf_counter() - t0)
+        t0 = time.perf_counter()
+        cells = _cells_for(cell_path, cell_cache)
+        logger.info("tree: loaded %d cell(s) from cell library (%.1fs)", len(cells),
+                    time.perf_counter() - t0)
+    else:
+        loaded_blocks, cells = loaded
+        inst = _blocks_to_instances(loaded_blocks)
+        has_power = bool(inst.attrs.get("has_power", False))
+        logger.info("tree: loaded %d leaf instance(s) from shared inputs (%.1fs)",
+                    len(inst), time.perf_counter() - t0)
     t0 = time.perf_counter()
     leaves = _build_leaves(inst, cells)
     logger.info("tree: joined cell attributes -> %d leaf(s) (%.1fs)", len(leaves),
@@ -362,7 +448,8 @@ def _cache_file(block_paths, cell_path: str, cache_dir: str) -> str:
 
 
 def load_or_build(block_paths, cell_path,
-                  cache_dir: str = None, force: bool = False) -> DesignData:
+                  cache_dir: str = None, force: bool = False,
+                  cell_cache=None) -> DesignData:
     """Load from pickle cache when fresh, else build and persist.
 
     Blocks and the cell library are paths or already-parsed dicts. In-memory input skips
@@ -372,7 +459,7 @@ def load_or_build(block_paths, cell_path,
     """
     if isinstance(cell_path, dict) or any(isinstance(s, dict) for s in block_paths):
         logger.debug("in-memory input; pickle cache skipped")
-        return build_design(block_paths, cell_path)
+        return build_design(block_paths, cell_path, cell_cache=cell_cache)
     if cache_dir is None:
         cache_dir = os.path.join(
             os.path.dirname(os.path.abspath(block_paths[0])), config.CACHE_DIR_NAME)
@@ -392,7 +479,7 @@ def load_or_build(block_paths, cell_path,
         except Exception as exc:  # corrupt/stale cache -> rebuild
             logger.warning("cache load failed (%s); rebuilding", exc)
 
-    data = build_design(block_paths, cell_path)
+    data = build_design(block_paths, cell_path, cell_cache=cell_cache)
     os.makedirs(cache_dir, exist_ok=True)
     with open(cache_file, "wb") as f:
         pickle.dump(data, f)

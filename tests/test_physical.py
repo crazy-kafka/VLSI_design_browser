@@ -988,3 +988,41 @@ def test_pixel_density_formula_and_whole_die_area_include_macros(tmp_path):
     assert pixel.density_for("TOP") == pytest.approx(expected)
     assert abs(pixel_area - exact._ensure_area("TOP", exact.contour_gap)) / exact._ensure_area(
         "TOP", exact.contour_gap) <= 0.03
+
+# -- cleanup and lazy imports --------------------------------------------------------
+
+def test_product_locks_are_released_after_each_request(tmp_path):
+    cell = tmp_path / "cell.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _block(tmp_path, "TOP",
+               {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
+                "b": {"cell_name": "C1", "location_x": 5, "location_y": 0}},
+               boundary=[(0, 0), (20, 20)])
+    pd_ = build_physical([b], str(cell), grid_size=4.0)
+    for path in ("TOP", "TOP/a", "TOP/b"):
+        pd_.density_for(path)
+        pd_.contour_for(path)
+        assert pd_._product_locks == {}
+
+
+def test_pixel_backend_does_not_import_shapely(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    cell = tmp_path / "cell.json"
+    _cell(cell, "C1", area=4, size_x=2, size_y=2)
+    b = _block(tmp_path, "TOP",
+               {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+               boundary=[(0, 0), (20, 20)])
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = (
+        "import sys\n"
+        "from vlsi_viewer.physical import build_physical\n"
+        f"pd_ = build_physical([{b!r}], {str(cell)!r}, grid_size=4.0)\n"
+        "pd_.density_for('TOP')\n"
+        "pd_.contour_for('TOP')\n"
+        "print('shapely' in sys.modules)\n"
+    )
+    out = subprocess.check_output([sys.executable, "-c", code], text=True, cwd=repo)
+    assert out.strip().splitlines()[-1] == "False"

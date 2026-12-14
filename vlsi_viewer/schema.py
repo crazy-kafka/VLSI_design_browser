@@ -86,6 +86,48 @@ def _m_icg(g): return g["icg_count"]
 def _m_leakage(g): return g["leakage_power"]
 def _m_dynamic(g): return g["dynamic_power"]
 def _m_bi_dynamic(g): return g["bi_dynamic_power"]
+def _m_total_power(g): return g["dynamic_power"] + g["leakage_power"]
+def _m_comb_dynamic(g): return g["comb_dynamic_power"]
+def _m_seq_dynamic(g): return g["seq_dynamic_power"]
+def _m_clock_dynamic(g): return g["clock_dynamic_power"]
+def _m_macro_dynamic(g): return g["macro_dynamic_power"]
+def _m_comb_leakage(g): return g["comb_leakage_power"]
+def _m_seq_leakage(g): return g["seq_leakage_power"]
+def _m_clock_leakage(g): return g["clock_leakage_power"]
+def _m_macro_leakage(g): return g["macro_leakage_power"]
+
+
+def _design_total(g, col: str) -> float:
+    """The design-wide total used by the power ratios.
+
+    Region frames are one row and carry the design totals in ``attrs["design_totals"]``;
+    the hierarchy frame carries every node, so the top-level total is the sum over rows
+    with ``parent == ""``.
+    """
+    totals = getattr(g, "attrs", {}).get("design_totals")
+    if totals is not None:
+        return float(totals.get(col, float("nan")))
+    if "parent" in g.columns:
+        roots = g[g["parent"] == ""]
+        if col == "total_power":
+            return float(roots["dynamic_power"].sum() + roots["leakage_power"].sum())
+        return float(roots[col].sum())
+    return float("nan")
+
+
+def _ratio_to_design(g, col: str) -> pd.Series:
+    """``g[col] / design total`` (share of design total; NaN when the total is 0)."""
+    total = _design_total(g, col)
+    if pd.isna(total):
+        return pd.Series(float("nan"), index=g.index)
+    numerator = (g["dynamic_power"] + g["leakage_power"]
+                 if col == "total_power" else g[col])
+    return _ratio(numerator, pd.Series(total, index=g.index))
+
+
+def _m_dyn_ratio(g): return _ratio_to_design(g, "dynamic_power")
+def _m_lk_ratio(g): return _ratio_to_design(g, "leakage_power")
+def _m_total_ratio(g): return _ratio_to_design(g, "total_power")
 def _m_macro_count(g): return g["macro_count"]
 def _m_macro_area(g):  return g["macro_area"]
 
@@ -99,9 +141,11 @@ class MetricSpec:
     is_macro: bool
     compute: Callable[[pd.DataFrame], pd.Series]
     gradient: str = None   # None | "lower_better" | "higher_better" (quality bar color)
+    group: str = "common"  # "common" | "power" (which tree metric group it belongs to)
 
 
 METRICS = [
+    # Common metrics (standard cells, excluding macros and physical-only).
     MetricSpec("area", "Area", "area", False, _m_area),
     MetricSpec("count", "Count", "count", False, _m_count),
     MetricSpec("ulvt_ratio", "ULVT%", "percent", False, _m_ulvt, "lower_better"),
@@ -113,16 +157,55 @@ METRICS = [
     MetricSpec("pul_count", "PUL Cnt", "count", False, _m_pul),
     MetricSpec("bi_count", "B/I Cnt", "count", False, _m_bi_count),
     MetricSpec("bi_area", "B/I Area", "area", False, _m_bi_area),
-    MetricSpec("leakage_power", "Leakage", "power", False, _m_leakage),
-    MetricSpec("dynamic_power", "Dynamic", "power", False, _m_dynamic),
-    MetricSpec("bi_dynamic_power", "B/I Dyn", "power", False, _m_bi_dynamic),
     MetricSpec("macro_count", "Macro Cnt", "count", True, _m_macro_count),
     MetricSpec("macro_area", "Macro Area", "area", True, _m_macro_area),
+    # Power metrics (macros included; physical-only and missing instances excluded).
+    MetricSpec("dynamic_power", "Dynamic", "power", False, _m_dynamic, group="power"),
+    MetricSpec("leakage_power", "Leakage", "power", False, _m_leakage, group="power"),
+    MetricSpec("total_power", "Total", "power", False, _m_total_power, group="power"),
+    MetricSpec("comb_dynamic_power", "Comb Dyn", "power", False, _m_comb_dynamic,
+               group="power"),
+    MetricSpec("seq_dynamic_power", "Seq Dyn", "power", False, _m_seq_dynamic,
+               group="power"),
+    MetricSpec("clock_dynamic_power", "Clock Dyn", "power", False, _m_clock_dynamic,
+               group="power"),
+    MetricSpec("macro_dynamic_power", "Macro Dyn", "power", False, _m_macro_dynamic,
+               group="power"),
+    MetricSpec("bi_dynamic_power", "B/I Dyn", "power", False, _m_bi_dynamic,
+               group="power"),
+    MetricSpec("comb_leakage_power", "Comb Lk", "power", False, _m_comb_leakage,
+               group="power"),
+    MetricSpec("seq_leakage_power", "Seq Lk", "power", False, _m_seq_leakage,
+               group="power"),
+    MetricSpec("clock_leakage_power", "Clock Lk", "power", False, _m_clock_leakage,
+               group="power"),
+    MetricSpec("macro_leakage_power", "Macro Lk", "power", False, _m_macro_leakage,
+               group="power"),
+    MetricSpec("dyn_ratio", "Dyn Ratio", "percent", False, _m_dyn_ratio,
+               group="power"),
+    MetricSpec("lk_ratio", "Lk Ratio", "percent", False, _m_lk_ratio,
+               group="power"),
+    MetricSpec("total_ratio", "Total Ratio", "percent", False, _m_total_ratio,
+               group="power"),
 ]
 
 STD_METRICS = [m for m in METRICS if not m.is_macro]
 MACRO_METRICS = [m for m in METRICS if m.is_macro]
-POWER_METRIC_KEYS = tuple(m.key for m in METRICS if m.kind == "power")
+METRIC_GROUPS = ("common", "power")
+POWER_METRIC_KEYS = tuple(m.key for m in METRICS if m.group == "power")
+
+
+def metrics_for(include_macros: bool = False, group: str = "common"):
+    """Metric specs of one group, in registry order.
+
+    Macro metrics (Macro Cnt / Macro Area) are in the common group and appear only when
+    ``include_macros``; power metrics already include macros in their sums and are always
+    listed in full.
+    """
+    if group not in METRIC_GROUPS:
+        raise ValueError(f"unknown metric group {group!r}; expected one of {METRIC_GROUPS}")
+    return [m for m in METRICS
+            if m.group == group and (include_macros or not m.is_macro)]
 
 # Mutable gradient ranges (defaults) keyed by metric key.
 _GRADIENT_RANGES = {

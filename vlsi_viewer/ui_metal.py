@@ -276,7 +276,9 @@ class MetalPanel(QWidget):
         """Adopt the data's current scope, so the two cannot disagree at start-up."""
         index = self.scope_combo.findData(self.data.scope)
         if index >= 0:
+            self.scope_combo.blockSignals(True)
             self.scope_combo.setCurrentIndex(index)
+            self.scope_combo.blockSignals(False)
 
     # -- readouts --------------------------------------------------------------------
 
@@ -303,6 +305,10 @@ class CellDetailPanel(QWidget):
         self.data = data
         self.kind_of = kind_of
         self._last_cell = None
+        self._shown_key = None
+        self._grid_rows = None
+        self._row_labels = []
+        self._row_bottleneck = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -346,12 +352,19 @@ class CellDetailPanel(QWidget):
 
     def on_cell(self, ix: int, iy: int) -> None:
         """Show the cell under the cursor, or blank the readout when there is none."""
-        self._last_cell = (ix, iy) if ix >= 0 else None
-        if ix < 0 or iy < 0:
+        kind = self.kind_of()
+        scope = getattr(self.data, "scope", None)
+        cell = (ix, iy) if ix >= 0 and iy >= 0 else None
+        self._last_cell = cell
+        key = ("cell", kind, scope, cell)
+        if key == self._shown_key:
+            return
+        self._shown_key = key
+        if cell is None:
             self._blank("hover a cell")
             return
         try:
-            detail = self.data.cell_detail(ix, iy, self.kind_of())
+            detail = self.data.cell_detail(ix, iy, kind)
         except (IndexError, ValueError):
             self._blank("hover a cell")
             return
@@ -374,6 +387,10 @@ class CellDetailPanel(QWidget):
         if self._last_cell is not None:
             self.on_cell(*self._last_cell)
         else:
+            key = ("idle", kind)
+            if key == self._shown_key:
+                return
+            self._shown_key = key
             self.detail_head.setText(f"{len(self.data.layers_of(kind))} layer(s) selected")
             self._new_grid()
             self._install_grid()
@@ -421,27 +438,48 @@ class CellDetailPanel(QWidget):
 
         The column headings earn their line: spelling out `D`, `C` and `U` on every row costs
         three characters twelve times over, and the pane is the scarce dimension here.
+
+        The table is built once for a given layer count and its labels are updated in place
+        afterwards: a fresh QWidget/QGridLayout/QLabel tree per hover was the whole cost of
+        moving the cursor.
         """
         rows = detail["layers"]
         worst = max(range(len(rows)), key=lambda index: rows[index]["util"]) if rows else -1
+        built = False
+        if self._grid_rows != len(rows) or self.detail_grid.rowCount() != len(rows) + 1:
+            self._build_grid(len(rows))
+            built = True
+        for row, entry in enumerate(rows, start=1):
+            bottleneck = (row - 1) == worst and entry["util"] > 0
+            cells = self._row_labels[row - 1]
+            cells[0].setText(entry["name"] + (" *" if bottleneck else ""))
+            cells[1].setText(f"{_fmt(entry['consumed']):>5}/{_fmt(entry['capacity']):<5}")
+            cells[2].setText(f"{entry['util']:.3f}")
+            if built or self._row_bottleneck[row - 1] != bottleneck:
+                style = ("font-family: Consolas, monospace; "
+                         + ("color: #111; font-weight: bold;" if bottleneck
+                            else "color: #444;"))
+                for cell in cells:
+                    cell.setStyleSheet(style)
+                self._row_bottleneck[row - 1] = bottleneck
+        if built or self.detail_area.widget() is not self._inner:
+            self._install_grid()
+
+    def _build_grid(self, n_rows: int) -> None:
+        """Create the heading and label widgets for ``n_rows`` layer rows."""
         grid = self._new_grid()
         for column, heading in enumerate(("layer", "D/C", "U")):
             label = QLabel(heading)
             label.setStyleSheet("color: #999; font-family: Consolas, monospace;")
             grid.addWidget(label, 0, column)
-        for row, entry in enumerate(rows, start=1):
-            bottleneck = (row - 1) == worst and entry["util"] > 0
-            cells = [
-                QLabel(entry["name"] + (" *" if bottleneck else "")),
-                QLabel(f"{_fmt(entry['consumed']):>5}/{_fmt(entry['capacity']):<5}"),
-                QLabel(f"{entry['util']:.3f}"),
-            ]
+        self._row_labels = []
+        self._row_bottleneck = [None] * n_rows
+        for row in range(1, n_rows + 1):
+            cells = [QLabel(), QLabel(), QLabel()]
             for column, cell in enumerate(cells):
-                cell.setStyleSheet(
-                    "font-family: Consolas, monospace; "
-                    + ("color: #111; font-weight: bold;" if bottleneck else "color: #444;"))
                 grid.addWidget(cell, row, column)
-        self._install_grid()
+            self._row_labels.append(cells)
+        self._grid_rows = n_rows
 
     def _new_grid(self) -> QGridLayout:
         """Start a fresh table on a widget that is **not yet** in the scroll area.
@@ -468,7 +506,8 @@ class CellDetailPanel(QWidget):
         """Size the scroll area to the table it is about to hold, then hand it over."""
         needed = self.detail_grid.sizeHint().height() + 2 * self.detail_area.frameWidth()
         self.detail_area.setFixedHeight(min(max(0, needed), DETAIL_MAX_HEIGHT))
-        self.detail_area.setWidget(self._inner)     # deletes the widget it had before
+        if self.detail_area.widget() is not self._inner:
+            self.detail_area.setWidget(self._inner)     # deletes the widget it had before
 
     @staticmethod
     def _split_words(detail) -> str:
@@ -493,4 +532,7 @@ class CellDetailPanel(QWidget):
         self.detail_sum.setText("")
         self.detail_split.setText("")
         self._new_grid()
+        self._row_labels = []
+        self._row_bottleneck = []
+        self._grid_rows = None
         self._install_grid()

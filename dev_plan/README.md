@@ -116,8 +116,11 @@ Cross-mode UI behavior and documentation work.
 |---|---|---|
 | [metrics_menu.md](ui/metrics_menu.md) | Metrics menu of checkboxes to show/hide hierarchy columns. | current |
 | [power_tree_metrics.md](ui/power_tree_metrics.md) | Dynamic/leakage power rollups as tree columns, hidden when absent. | current |
+| [split_power_metrics.md](ui/split_power_metrics.md) | Requirements: split power metrics by cell class, common/power metric switch, metrics doc. | current |
+| [split_power_metrics_plan.md](ui/split_power_metrics_plan.md) | Approved plan / as-built for split power metrics, group switch, metrics docs. | current |
 | [search_results_ui.md](ui/search_results_ui.md) | Sortable search-results popup with correct row-to-path jump. | current |
 | [readme_for_visitors.md](ui/readme_for_visitors.md) | README rewrite around three real captures, anchors preserved. | historical |
+| [readme_polish_plan.md](ui/readme_polish_plan.md) | README accuracy/clarity polish and condensation; as-built record. | current |
 
 ## Performance (`performance/`)
 
@@ -130,6 +133,7 @@ under `metal/`.
 | [parse_once_flow.md](performance/parse_once_flow.md) | Eliminate duplicate LEF/block/DEF reads in the `--jobs` flow (Phase 17). | historical |
 | [pooled_cancel.md](performance/pooled_cancel.md) | Cross-process cancel/^C for `--jobs`; fixes `thread_error.md` (Phase 19). | historical |
 | [pooled_reader_stride.md](performance/pooled_reader_stride.md) | Workers read only their stride; the final `--jobs` blocker (Phase 21). | historical |
+| [mode_performance_review.md](performance/mode_performance_review.md) | Cross-mode performance review and hot-path fix plan (UI, startup, metrics). | current |
 
 ## Sample data (`samples/`)
 

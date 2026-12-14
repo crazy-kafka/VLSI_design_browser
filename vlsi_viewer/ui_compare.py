@@ -1,7 +1,6 @@
 """Two-version comparison: V1 / V2 / Diff tabs."""
 from PyQt5.QtWidgets import QTabWidget
 
-from . import schema
 from .model import view_for_diff, view_for_single
 from .ui_tree import HierarchyTree
 
@@ -19,6 +18,7 @@ class CompareWidget(QTabWidget):
         self._d2 = None
         self._include_macros = False
         self._threshold = 0
+        self._group = "common"
         for t in (self.v1, self.v2, self.diff):
             t.gradient_range_changed.connect(self._on_range_changed)
 
@@ -27,10 +27,17 @@ class CompareWidget(QTabWidget):
         self._d2 = d2
         self._refresh()
 
-    def configure(self, threshold, include_macros):
+    def configure(self, threshold, include_macros, group=None):
         self._threshold = threshold
         self._include_macros = include_macros
+        if group is not None:
+            self._group = group
         self._refresh()
+
+    def set_metric_group(self, group):
+        if group != self._group:
+            self._group = group
+            self._refresh()
 
     def set_include_macros(self, flag):
         self._include_macros = flag
@@ -50,17 +57,7 @@ class CompareWidget(QTabWidget):
             return
         for t in (self.v1, self.v2, self.diff):
             t.set_threshold(self._threshold, rebuild=False)
-        self.v1.set_view(view_for_single(self._d1, self._include_macros))
-        self.v2.set_view(view_for_single(self._d2, self._include_macros))
-        self.diff.set_view(view_for_diff(self._d1, self._d2, self._include_macros))
-
-        # Compare has no Metrics menu, so the power columns are shown only when there is
-        # power to read on at least one side. Re-seeding each refresh keeps this idempotent
-        # across threshold/macro changes.
-        no_power = (not getattr(self._d1, "has_power", False)
-                    and not getattr(self._d2, "has_power", False))
-        for key in schema.POWER_METRIC_KEYS:
-            self.v1.set_metric_hidden(key, no_power)
-            self.v2.set_metric_hidden(key, no_power)
-            self.diff.set_metric_hidden(key + "_abs", no_power)
-            self.diff.set_metric_hidden(key + "_rel", no_power)
+        self.v1.set_view(view_for_single(self._d1, self._include_macros, self._group))
+        self.v2.set_view(view_for_single(self._d2, self._include_macros, self._group))
+        self.diff.set_view(view_for_diff(self._d1, self._d2, self._include_macros,
+                                         self._group))

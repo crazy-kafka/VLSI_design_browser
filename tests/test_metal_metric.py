@@ -798,3 +798,72 @@ def test_a_virtual_connection_costs_nothing_and_an_inline_rect_costs_its_area(tm
     assert data.totals["virtual"] == 1
     assert data.totals["diagonals"] == 0
     assert data.totals["emitted"] == 3          # the two wires and the rectangle
+
+
+# -- repeated reads reuse cached grids ---------------------------------------------
+
+def test_capacity_is_cached_per_layer(tmp_path):
+    data = _build(tmp_path, _nets([_one_horizontal_wire()]), grid_size=10.0)
+    layer = data.layers_of("L:M3")[0]
+    cap = data.capacity(layer)
+    assert data.capacity(layer) is cap
+    assert cap.shape == (data.rows, data.cols)
+
+
+def test_composed_consumed_is_cached_per_layer_and_scope(tmp_path):
+    """SCOPE_ALL sums signal+power; that full-grid sum must not be rebuilt per call."""
+    body = """\
+COMPONENTS 0 ;
+END COMPONENTS
+SPECIALNETS 1 ;
+- VDD + USE POWER
+  + ROUTED M3 200 ( 1000 2000 ) ( 9000 2000 ) ;
+END SPECIALNETS
+NETS 1 ;
+- sig ( PIN A ) + USE SIGNAL + ROUTED M3 ( 1000 6000 ) ( 9000 6000 ) ;
+END NETS
+"""
+    data = _build(tmp_path, body, grid_size=10.0)
+    data.set_scope(SCOPE_ALL)
+    layer = data.layers_of("L:M3")[0]
+    first = data._consumed(layer, SCOPE_ALL)
+    assert data._consumed(layer, SCOPE_ALL) is first
+    assert first is not None and first.max() > 0
+
+
+def test_layer_util_is_cached_per_scope(tmp_path):
+    data = _build(tmp_path, _nets([_one_horizontal_wire()]), grid_size=10.0)
+    data.set_scope(SCOPE_ALL)
+    layer = data.layers_of("L:M3")[0]
+    value = data.layer_util(layer)
+    assert data._layer_util_cache[(SCOPE_ALL, int(layer.index))] == value
+
+
+def test_heat_cache_is_bounded(tmp_path):
+    body = """\
+COMPONENTS 0 ;
+END COMPONENTS
+SPECIALNETS 1 ;
+- VDD + USE POWER
+  + ROUTED M3 200 ( 1000 2000 ) ( 9000 2000 ) ;
+END SPECIALNETS
+NETS 3 ;
+- sig1 ( PIN A ) + USE SIGNAL + ROUTED M3 ( 1000 6000 ) ( 9000 6000 ) ;
+- sig2 ( PIN B ) + USE SIGNAL + ROUTED M4 ( 1000 7000 ) ( 9000 7000 ) ;
+- sig3 ( PIN C ) + USE SIGNAL + ROUTED M5 ( 1000 8000 ) ( 9000 8000 ) ;
+END NETS
+"""
+    from vlsi_viewer.metal import HEAT_CACHE_MAX
+
+    data = _build(tmp_path, body, grid_size=10.0)
+    data.set_scope(SCOPE_ALL)
+    names = [layer.name for layer in data.layers]
+    kinds = [f"L:{name}" for name in names]
+    kinds += [data.group_kind(pair) for pair in
+              (("M3", "M4"), ("M3", "M5"), ("M4", "M5"), ("M3", "M4", "M5"))]
+    assert len(kinds) > HEAT_CACHE_MAX
+    for kind in kinds:
+        data.heat(kind)
+        assert len(data._cache) <= HEAT_CACHE_MAX
+    # An evicted map is rebuilt correctly rather than returned stale.
+    assert data.heat("L:M3") is data.heat("L:M3")

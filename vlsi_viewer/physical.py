@@ -5,6 +5,7 @@ the lower-left corner of its (possibly rotated) bounding box, and ``orient`` is 
 of N/S/W/E/FN/FS/FW/FE. Nested sub-block instances are composed through their
 placement frame using :mod:`vlsi_viewer.coordinateProcess`.
 """
+import contextlib
 import logging
 import threading
 import time
@@ -12,12 +13,11 @@ from collections import OrderedDict
 
 import numpy as np
 
-from . import config, contour, raster_contour, schema
+from . import config, raster_contour, schema
 from .assembly import (HierarchyAssembler, _ORIENT_MATRIX, boundary_bounds,
                        placement_origin)
 from .coordinateProcess import CoordinateProcess, Orient
 from .layout_map import build_shadow
-from .loader import load_block, load_cell_info
 
 logger = logging.getLogger(__name__)
 
@@ -163,14 +163,24 @@ class PhysicalData:
         """
         return np.array(self._boxes_for_slice(self._slice_for(path)), copy=True)
 
-    def _lock_for(self, key):
-        """Per-product lock; only same-key work serializes, not other paths."""
+    @contextlib.contextmanager
+    def _product_lock(self, key):
+        """Per-product lock; only same-key work serializes, and it is released when done."""
         with self._contour_lock:
-            lock = self._product_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._product_locks[key] = lock
-            return lock
+            entry = self._product_locks.get(key)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._product_locks[key] = entry
+            entry[1] += 1
+        entry[0].acquire()
+        try:
+            yield
+        finally:
+            entry[0].release()
+            with self._contour_lock:
+                entry[1] -= 1
+                if entry[1] == 0:
+                    self._product_locks.pop(key, None)
 
     def _account_heavy(self, key, rects_delta=0, points_delta=0):
         """Track cached rectangles/points and evict the least-recently-used entry."""
@@ -222,7 +232,7 @@ class PhysicalData:
     def _ensure_pixel_area(self, path: str, gap: float, sl=None) -> float:
         self._check_pixel_gap(gap)
         key = (path, gap)
-        with self._lock_for((key, "pixel")):
+        with self._product_lock((key, "pixel")):
             with self._contour_lock:
                 entry = self._contour_cache.get(key)
                 if entry is not None and entry.area is not None:
@@ -238,7 +248,7 @@ class PhysicalData:
     def _ensure_pixel_loops(self, path: str, gap: float):
         self._check_pixel_gap(gap)
         key = (path, gap)
-        with self._lock_for((key, "pixel")):
+        with self._product_lock((key, "pixel")):
             with self._contour_lock:
                 entry = self._contour_cache.get(key)
                 if entry is not None and entry.loops is not None:
@@ -265,7 +275,7 @@ class PhysicalData:
     def _ensure_rects(self, path: str, gap: float, sl=None):
         """Merged rectangles for one path, computed once across threads."""
         key = (path, gap)
-        with self._lock_for((key, "rects")):
+        with self._product_lock((key, "rects")):
             with self._contour_lock:
                 entry = self._contour_cache.get(key)
                 if entry is not None and entry.rects is not None:
@@ -276,6 +286,7 @@ class PhysicalData:
                 sl = self._slice_for(path)
             boxes = self._boxes_for_slice(sl)
             t0 = time.perf_counter()
+            from . import contour       # shapely is only needed by the exact backend
             rects = contour.merge_rects(boxes, gap)
             with self._contour_lock:
                 entry = self._contour_cache.setdefault(key, _ContourEntry())
@@ -291,13 +302,14 @@ class PhysicalData:
         if self.contour_backend == "pixel":
             return self._ensure_pixel_area(path, gap, sl)
         key = (path, gap)
-        with self._lock_for((key, "area")):
+        with self._product_lock((key, "area")):
             with self._contour_lock:
                 entry = self._contour_cache.get(key)
                 if entry is not None and entry.area is not None:
                     return entry.area
             rects = self._ensure_rects(path, gap, sl)
             t0 = time.perf_counter()
+            from . import contour       # shapely is only needed by the exact backend
             area = contour.rect_union_area(rects)
             with self._contour_lock:
                 entry = self._contour_cache.setdefault(key, _ContourEntry())
@@ -312,7 +324,7 @@ class PhysicalData:
         if self.contour_backend == "pixel":
             return self._ensure_pixel_loops(path, gap)
         key = (path, gap)
-        with self._lock_for((key, "loops")):
+        with self._product_lock((key, "loops")):
             with self._contour_lock:
                 entry = self._contour_cache.get(key)
                 if entry is not None and entry.loops is not None:
@@ -321,6 +333,7 @@ class PhysicalData:
                     return entry.loops
             rects = self._ensure_rects(path, gap)
             t0 = time.perf_counter()
+            from . import contour       # shapely is only needed by the exact backend
             loops = contour.loops_from_rects(rects)
             with self._contour_lock:
                 entry = self._contour_cache.setdefault(key, _ContourEntry())
@@ -421,6 +434,7 @@ def _cell_attr_arrays(cells):
         "is_bi": (cells["is_buffer"].to_numpy(dtype=bool)
                   | cells["is_inverter"].to_numpy(dtype=bool)),
         "is_pulse": cells["is_pulse_latch"].to_numpy(dtype=bool),
+        "is_register": cells["is_register_cell"].to_numpy(dtype=bool),
         "is_clock": cells["is_clock_cell"].to_numpy(dtype=bool),
         "is_icg": cells["is_integrated_clock_gating_cell"].to_numpy(dtype=bool),
     }
@@ -515,28 +529,23 @@ def _pin_density(blocks, top, cells, pins, extent, rows, cols, grid_size,
     return grid
 
 
-def _load_blocks_and_cells(block_paths, cell_path):
-    blocks = {}
-    for p in block_paths:
-        name, df, boundary = load_block(p)
-        if name in blocks:
-            prev_df, prev_b = blocks[name]
-            from .metrics import _merge_blocks
-            df = _merge_blocks(prev_df, df)
-            boundary = prev_b if prev_b is not None else boundary
-        blocks[name] = (df, boundary)
+def _load_blocks_and_cells(block_paths, cell_path, loaded=None):
+    if loaded is None:
+        from .metrics import load_inputs
+        loaded = load_inputs(block_paths, cell_path)
+    blocks, cell_table = loaded
     power_overrides = {}
     for df, _boundary in blocks.values():
         for path, attrs in (df.attrs.get("power_overrides") or {}).items():
             power_overrides[path] = dict(attrs)
-    cells = load_cell_info(cell_path).set_index("cell_name")
+    cells = cell_table.set_index("cell_name")
     return blocks, cells, power_overrides
 
 
 def build_physical(block_paths, cell_path, grid_size: float = 3.0,
                    contour_gap: float = None, pins=None,
                    contour_backend=None, contour_pixel=None,
-                   contour_max_side=None) -> PhysicalData:
+                   contour_max_side=None, loaded=None) -> PhysicalData:
     """Build heat-map grids for a single-top-block design.
 
     ``contour_gap`` is the proximity threshold (in physical units) for merging a
@@ -553,6 +562,9 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     microns, as ``convert.cell_info_from_lef(with_pins=True)`` returns them. It enables the
     pin-density map; without it (a source whose cells came from a ``cell_info.json``, which
     cannot carry pins) that map is not offered at all.
+
+    ``loaded`` is an already-loaded ``(blocks, cells)`` pair from
+    ``metrics.load_inputs``; physical mode passes the same pair it built the hierarchy from.
 
     Raises ``ValueError`` if there is not exactly one top-level block, if the top
     block has no ``boundary``, if a boundary is not rectilinear, or if the grid
@@ -573,7 +585,8 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
             logger.info("physical: contour pixel options ignored for %s backend", backend)
         contour_pixel = None
         contour_max_side = None
-    blocks, cells, power_overrides = _load_blocks_and_cells(block_paths, cell_path)
+    blocks, cells, power_overrides = _load_blocks_and_cells(
+        block_paths, cell_path, loaded=loaded)
 
     referenced = set()
     for df, _ in blocks.values():

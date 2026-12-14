@@ -810,3 +810,55 @@ def test_a_map_rebuilt_from_a_db_renders_the_same(app, metal, tmp_path):
     finally:
         parsed_win.close()
         replayed_win.close()
+
+
+# -- hover and startup do not redo work ---------------------------------------------
+
+def test_hovering_another_cell_reuses_the_detail_table(window):
+    detail = window._detail
+    detail.on_cell(12, 9)
+    grid = detail.detail_grid
+    first_row = grid.itemAtPosition(1, 0).widget()
+    detail.on_cell(13, 9)
+    assert detail.detail_grid is grid
+    assert grid.itemAtPosition(1, 0).widget() is first_row
+    assert "cell (13,9)" in detail.detail_head.text()
+
+
+def test_hovering_the_same_cell_again_recomputes_nothing(window, monkeypatch):
+    detail = window._detail
+    detail.on_cell(12, 9)
+    calls = []
+    original = detail.data.cell_detail
+    monkeypatch.setattr(detail.data, "cell_detail",
+                        lambda *a, **k: calls.append(a) or original(*a, **k))
+    detail.on_cell(12, 9)
+    detail.refresh()
+    assert calls == []
+
+
+def test_metal_startup_renders_the_map_once(app, metal, monkeypatch):
+    """The view used to draw its default layer, then the panel drew the real selection."""
+    from vlsi_viewer.metal import SCOPE_ALL, SCOPE_SIGNAL
+    from vlsi_viewer.ui_layout import LayoutView
+    from vlsi_viewer.ui_main import MainWindow
+
+    calls = []
+    original = LayoutView.refresh
+
+    def counted(self):
+        calls.append(self._kind)
+        return original(self)
+
+    monkeypatch.setattr(LayoutView, "refresh", counted)
+    for scope in (SCOPE_ALL, SCOPE_SIGNAL):
+        metal.set_scope(scope)
+        win = MainWindow(metal=metal)
+        try:
+            assert len(calls) == 1, calls
+            assert win._layout._kind == win._panel.current_kind()
+            assert win._layout._lo == 0.0 and win._layout._hi == 1.0
+        finally:
+            win.close()
+            calls.clear()
+    metal.set_scope(SCOPE_ALL)

@@ -142,6 +142,7 @@ class HierarchyTree(QTreeWidget):
         self._path_items = {}   # hierarchy path -> item (for lazy density updates)
         self._density_col = None
         self._hidden_keys = set()  # metric keys hidden from the table
+        self._column_keys = None   # metric keys of the last view (layout changes reset sort)
         self.setAlternatingRowColors(True)
         self.setUniformRowHeights(True)
         self.setItemDelegate(BarDelegate(self))
@@ -204,6 +205,7 @@ class HierarchyTree(QTreeWidget):
         self.clear()
         self._path_items = {}
         self._density_col = None
+        self._column_keys = None
         self._populated_once = False
         self.setColumnCount(1)
         self.setHeaderLabels(["Hierarchy"])
@@ -221,6 +223,16 @@ class HierarchyTree(QTreeWidget):
         if self._view is None:
             return
         labels = ["Hierarchy"] + [c.label for c in self._view.columns]
+        keys = tuple(c.key for c in self._view.columns)
+        if self._column_keys is not None and keys != self._column_keys:
+            # The column layout changed (metric group switch / macro columns): the
+            # sort column is an index, so start again from the first metric descending.
+            self._sort_column = 1
+            self._sort_order = Qt.DescendingOrder
+        self._column_keys = keys
+        if not 1 <= self._sort_column < len(labels):
+            self._sort_column = 1
+            self._sort_order = Qt.DescendingOrder
         self.setColumnCount(len(labels))
         self.setHeaderLabels(labels)
         # the density column is the last (physical-only); refresh it via update_density

@@ -91,10 +91,143 @@ def test_metric_registry_columns(design):
     assert [m.key for m in schema.STD_METRICS] == [
         "area", "count", "ulvt_ratio", "mb_ratio", "d1d2_ratio", "bits",
         "ckb_count", "icg_count", "pul_count", "bi_count", "bi_area",
-        "leakage_power", "dynamic_power", "bi_dynamic_power",
+        "dynamic_power", "leakage_power", "total_power",
+        "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
+        "macro_dynamic_power", "bi_dynamic_power",
+        "comb_leakage_power", "seq_leakage_power", "clock_leakage_power",
+        "macro_leakage_power", "dyn_ratio", "lk_ratio", "total_ratio",
     ]
     assert [m.key for m in schema.MACRO_METRICS] == ["macro_count", "macro_area"]
-    assert schema.POWER_METRIC_KEYS[-1] == "bi_dynamic_power"
+    assert schema.POWER_METRIC_KEYS[-1] == "total_ratio"
+
+
+def test_metric_groups_split_common_and_power():
+    common = [m.key for m in schema.metrics_for(False, "common")]
+    assert common == [
+        "area", "count", "ulvt_ratio", "mb_ratio", "d1d2_ratio", "bits",
+        "ckb_count", "icg_count", "pul_count", "bi_count", "bi_area",
+    ]
+    assert [m.key for m in schema.metrics_for(True, "common")] == \
+        common + ["macro_count", "macro_area"]
+    power = [m.key for m in schema.metrics_for(False, "power")]
+    assert power == [
+        "dynamic_power", "leakage_power", "total_power",
+        "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
+        "macro_dynamic_power", "bi_dynamic_power",
+        "comb_leakage_power", "seq_leakage_power", "clock_leakage_power",
+        "macro_leakage_power", "dyn_ratio", "lk_ratio", "total_ratio",
+    ]
+    assert [m.key for m in schema.metrics_for(True, "power")] == power
+    assert schema.POWER_METRIC_KEYS == tuple(power)
+    assert all(m.group == "power" for m in schema.metrics_for(False, "power"))
+    assert all(m.group == "common" for m in schema.metrics_for(True, "common"))
+    with pytest.raises(ValueError):
+        schema.metrics_for(False, "other")
+
+
+def _power_design(tmp_path):
+    cells = {
+        "COMB": {"area": 1.0},
+        "BUF": {"area": 1.0, "is_buffer": True},
+        "DFF": {"area": 1.0, "is_register_cell": True, "register_bit_count": 1},
+        "LATCH": {"area": 1.0, "is_pulse_latch": True},
+        "CKBD": {"area": 1.0, "is_buffer": True, "is_clock_cell": True},
+        "CKDFF": {"area": 1.0, "is_register_cell": True, "is_clock_cell": True},
+        "MACRO": {"area": 100.0, "is_macro": True, "is_clock_cell": True},
+        "TAP": {"area": 0.5},
+    }
+    inst = {"top_name": "TOP", "instances": {
+        "u/comb": {"cell_name": "COMB", "dynamic_power": 4.0, "leakage_power": 1.0},
+        "u/buf": {"cell_name": "BUF", "dynamic_power": 2.0, "leakage_power": 0.5},
+        "s/dff": {"cell_name": "DFF", "dynamic_power": 8.0, "leakage_power": 2.0},
+        "s/latch": {"cell_name": "LATCH", "dynamic_power": 16.0, "leakage_power": 4.0},
+        "c/ckbd": {"cell_name": "CKBD", "dynamic_power": 32.0, "leakage_power": 8.0},
+        "c/ckdff": {"cell_name": "CKDFF", "dynamic_power": 64.0, "leakage_power": 16.0},
+        "m/macro": {"cell_name": "MACRO", "dynamic_power": 128.0, "leakage_power": 32.0},
+        "tap": {"cell_name": "TAP", "is_physical_only": True,
+                "dynamic_power": 1000.0, "leakage_power": 1000.0},
+        "miss": {"cell_name": "UNKNOWN", "dynamic_power": 2000.0, "leakage_power": 2000.0},
+    }}
+    (tmp_path / "cell.json").write_text(json.dumps(cells))
+    (tmp_path / "inst.json").write_text(json.dumps(inst))
+    return build_design([str(tmp_path / "inst.json")], str(tmp_path / "cell.json"))
+
+
+def test_power_split_is_an_exhaustive_class_partition(tmp_path):
+    design = _power_design(tmp_path)
+    mv = design.metric_values()
+    top = mv.loc["TOP"]
+    assert top["dynamic_power"] == pytest.approx(254.0)
+    assert top["leakage_power"] == pytest.approx(63.5)
+    assert top["total_power"] == pytest.approx(317.5)
+    # comb = COMB(4) + BUF(2); seq = DFF(8) + LATCH(16); clock = CKBD(32) + CKDFF(64);
+    # macro = MACRO(128); MACRO also carries is_clock_cell so macro wins, and CKDFF is
+    # both register and clock so clock wins.
+    assert top["comb_dynamic_power"] == pytest.approx(6.0)
+    assert top["seq_dynamic_power"] == pytest.approx(24.0)
+    assert top["clock_dynamic_power"] == pytest.approx(96.0)
+    assert top["macro_dynamic_power"] == pytest.approx(128.0)
+    assert top["comb_leakage_power"] == pytest.approx(1.5)
+    assert top["seq_leakage_power"] == pytest.approx(6.0)
+    assert top["clock_leakage_power"] == pytest.approx(24.0)
+    assert top["macro_leakage_power"] == pytest.approx(32.0)
+    dyn_buckets = sum(top[k] for k in (
+        "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
+        "macro_dynamic_power"))
+    lk_buckets = sum(top[k] for k in (
+        "comb_leakage_power", "seq_leakage_power", "clock_leakage_power",
+        "macro_leakage_power"))
+    assert dyn_buckets == pytest.approx(top["dynamic_power"])
+    assert lk_buckets == pytest.approx(top["leakage_power"])
+    assert top["bi_dynamic_power"] == pytest.approx(2.0)
+    assert mv.loc["TOP/u", "comb_dynamic_power"] == pytest.approx(6.0)
+    assert mv.loc["TOP/s", "seq_dynamic_power"] == pytest.approx(24.0)
+    assert mv.loc["TOP/s", "seq_leakage_power"] == pytest.approx(6.0)
+    assert mv.loc["TOP/c", "clock_dynamic_power"] == pytest.approx(96.0)
+    assert mv.loc["TOP/c", "clock_leakage_power"] == pytest.approx(24.0)
+    assert mv.loc["TOP/m", "macro_dynamic_power"] == pytest.approx(128.0)
+    assert mv.loc["TOP/m", "macro_leakage_power"] == pytest.approx(32.0)
+
+
+def test_power_ratios_are_share_of_design_total(tmp_path):
+    design = _power_design(tmp_path)
+    mv = design.metric_values()
+    top = mv.loc["TOP"]
+    assert top["dyn_ratio"] == pytest.approx(1.0)
+    assert top["lk_ratio"] == pytest.approx(1.0)
+    assert top["total_ratio"] == pytest.approx(1.0)
+    assert mv.loc["TOP/u", "dyn_ratio"] == pytest.approx(6.0 / 254.0)
+    assert mv.loc["TOP/u", "lk_ratio"] == pytest.approx(1.5 / 63.5)
+    assert mv.loc["TOP/u", "total_ratio"] == pytest.approx(7.5 / 317.5)
+
+
+def test_power_ratios_multi_root_and_zero_denominator(tmp_path):
+    import math
+
+    cells = {"C": {"area": 1.0}}
+    (tmp_path / "cell.json").write_text(json.dumps(cells))
+    for name, dyn, lk in (("A", 3.0, 1.0), ("B", 1.0, 1.0)):
+        (tmp_path / f"{name}.json").write_text(json.dumps({
+            "top_name": name,
+            "instances": {"x": {"cell_name": "C", "dynamic_power": dyn,
+                                "leakage_power": lk}}}))
+    design = build_design([str(tmp_path / "A.json"), str(tmp_path / "B.json")],
+                          str(tmp_path / "cell.json"))
+    mv = design.metric_values()
+    assert mv.loc["A", "dyn_ratio"] == pytest.approx(0.75)
+    assert mv.loc["B", "dyn_ratio"] == pytest.approx(0.25)
+    assert mv.loc["A", "lk_ratio"] == pytest.approx(0.5)
+    assert mv.loc["A", "total_ratio"] == pytest.approx(4.0 / 6.0)
+    assert mv.loc["B", "total_ratio"] == pytest.approx(2.0 / 6.0)
+
+    (tmp_path / "zero.json").write_text(json.dumps({
+        "top_name": "Z", "instances": {"x": {"cell_name": "C"}}}))
+    zero = build_design([str(tmp_path / "zero.json")], str(tmp_path / "cell.json"))
+    zmv = zero.metric_values()
+    assert zmv.loc["Z", "total_power"] == 0.0
+    assert math.isnan(zmv.loc["Z", "dyn_ratio"])
+    assert math.isnan(zmv.loc["Z", "lk_ratio"])
+    assert math.isnan(zmv.loc["Z", "total_ratio"])
 
 
 def test_power_metrics_include_macros_and_exclude_physical_only(tmp_path):
@@ -388,3 +521,95 @@ def test_load_or_build_skips_the_cache_for_in_memory_data(sample_dir, tmp_path):
     data = load_or_build([inst], cells, cache_dir=str(cache))
     assert list(data.hier.index)
     assert not cache.exists(), "in-memory input must not write a cache"
+
+# -- repeated metric reads and shared loading ----------------------------------------
+
+def _count_metric_computes(monkeypatch):
+    import dataclasses
+    from vlsi_viewer import metrics as metrics_mod
+
+    calls = []
+
+    def wrap(specs):
+        out = []
+        for spec in specs:
+            original = spec.compute
+            out.append(dataclasses.replace(
+                spec, compute=lambda hier, orig=original: calls.append(1) or orig(hier)))
+        return out
+
+    class _ProxiedSchema:
+        METRICS = wrap(schema.METRICS)
+        STD_METRICS = wrap(schema.STD_METRICS)
+
+    monkeypatch.setattr(metrics_mod, "schema", _ProxiedSchema)
+    return calls
+
+
+def test_metric_values_are_cached_per_include_macros(sample_dir, monkeypatch):
+    inst = os.path.join(sample_dir, "instance_info.json")
+    cell = os.path.join(sample_dir, "cell_info.json")
+    design = build_design([inst], cell)
+    calls = _count_metric_computes(monkeypatch)
+
+    first = design.metric_values(False)
+    n_std = len(schema.STD_METRICS)
+    assert len(calls) == n_std
+    again = design.metric_values(False)
+    assert again is first or again.equals(first)
+    assert len(calls) == n_std
+
+    with_macros = design.metric_values(True)
+    n_all = len(schema.METRICS)
+    assert len(calls) == n_std + n_all
+    design.metric_values(True)
+    assert len(calls) == n_std + n_all
+    assert list(with_macros.columns) != list(first.columns)
+
+
+def test_diff_table_reuses_cached_metric_values(sample_dir, monkeypatch):
+    from vlsi_viewer.metrics import diff_table
+
+    inst = os.path.join(sample_dir, "instance_info.json")
+    cell = os.path.join(sample_dir, "cell_info.json")
+    d1 = build_design([inst], cell)
+    d2 = build_design([inst], cell)
+    calls = _count_metric_computes(monkeypatch)
+
+    diff_table(d1, d2, False)
+    n = len(calls)
+    assert n == 2 * len(schema.STD_METRICS)
+    diff_table(d1, d2, False)
+    assert len(calls) == n
+
+
+def test_physical_and_design_share_one_input_load(tmp_path, monkeypatch):
+    from vlsi_viewer import metrics as metrics_mod
+    from vlsi_viewer.physical import build_physical
+
+    (tmp_path / "cell.json").write_text(json.dumps({
+        "C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    (tmp_path / "top.json").write_text(json.dumps({
+        "top_name": "TOP",
+        "boundary": [(0, 0), (20, 20)],
+        "instances": {"c": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+    }))
+    cell = str(tmp_path / "cell.json")
+    top = str(tmp_path / "top.json")
+    expected = metrics_mod.build_design([top], cell)
+
+    calls = []
+    orig_block = metrics_mod.load_block
+    orig_cells = metrics_mod.load_cell_info
+    monkeypatch.setattr(metrics_mod, "load_block",
+                        lambda src: calls.append("block") or orig_block(src))
+    monkeypatch.setattr(metrics_mod, "load_cell_info",
+                        lambda src: calls.append("cell") or orig_cells(src))
+    loaded = metrics_mod.load_inputs([top], cell)
+    design = metrics_mod.build_design([top], cell, loaded=loaded)
+    physical = build_physical([top], cell, grid_size=4.0, loaded=loaded)
+
+    assert calls == ["block", "cell"]
+    pd.testing.assert_frame_equal(design.hier, expected.hier)
+    assert physical.top_name == "TOP"
+    assert physical._geom.shape[0] == 1

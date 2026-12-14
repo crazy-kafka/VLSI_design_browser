@@ -119,7 +119,6 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         if self.closed:
             return
         GenericGraphicsView.setRange(self, self.range, padding=0)
-        self.updateMatrix()
 
     def updateMatrix(self):
         self.setSceneRect(self.range)
@@ -204,45 +203,59 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         GenericGraphicsView.setRange(self, r1, padding=[0, padding])
 
     def wheelEvent(self, ev: QtGui.QWheelEvent) -> None:
-        super().wheelEvent(ev)
-
+        # The scene is display-only; do not forward the wheel to it (a scene
+        # dispatch hit-tests every item, including the huge layout pixmap).
         delta = ev.angleDelta().x()
         if delta == 0:
             delta = ev.angleDelta().y()
 
         sc = 1.001 ** delta
         self.scale(sc, sc)
+        ev.accept()
 
     def _clear_zoom_box(self):
         if self.zoomBoxItem is not None:
             self.scene().removeItem(self.zoomBoxItem)
             self.zoomBoxItem = None
 
-    def mousePressEvent(self, ev: QtGui.QMouseEvent) -> None:
-        super().mousePressEvent(ev)
+    def _begin_zoom_box(self, ev):
+        self._clear_zoom_box()
+        self.zoomBoxLastPos = self.mapToScene(ev.pos())
+        item = QtWidgets.QGraphicsRectItem()
+        zoom_color = QtGui.QColor(0x00, 0xE5, 0xFF)   # cyan, distinct from ruler/contour
+        pen = QtGui.QPen(zoom_color, 2)
+        pen.setStyle(QtCore.Qt.DashLine)
+        pen.setCosmetic(True)
+        item.setPen(pen)
+        item.setBrush(QtGui.QBrush(QtGui.QColor(0x00, 0xE5, 0xFF, 24)))
+        item.setZValue(1000)
+        item.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        item.setVisible(False)
+        self.scene().addItem(item)
+        self.zoomBoxItem = item
 
+    def mousePressEvent(self, ev: QtGui.QMouseEvent) -> None:
+        # The scene is display-only: handle interaction here and do not forward
+        # to the scene, whose hit-test would walk the huge layout pixmap and the
+        # macro path on every press.
+        if ev.buttons() == QtCore.Qt.RightButton:
+            self._begin_zoom_box(ev)
+        self.setFocus(QtCore.Qt.MouseFocusReason)
         lpos = ev.localPos()
         self.lastMousePos = lpos
         self.mousePressPos = ev.pos()
-        self.clickAccepted = ev.isAccepted()
-        if not self.clickAccepted:
-            self.scene().clearSelection()
-        if ev.buttons() == QtCore.Qt.RightButton:
-            self._clear_zoom_box()
-            self.zoomBoxLastPos = self.mapToScene(ev.pos())
-            item = QtWidgets.QGraphicsRectItem()
-            zoom_color = QtGui.QColor(0x00, 0xE5, 0xFF)   # cyan, distinct from ruler/contour
-            pen = QtGui.QPen(zoom_color, 2)
-            pen.setStyle(QtCore.Qt.DashLine)
-            pen.setCosmetic(True)
-            item.setPen(pen)
-            item.setBrush(QtGui.QBrush(QtGui.QColor(0x00, 0xE5, 0xFF, 24)))
-            item.setZValue(1000)
-            item.setAcceptedMouseButtons(QtCore.Qt.NoButton)
-            item.setVisible(False)
-            self.scene().addItem(item)
-            self.zoomBoxItem = item
+        self.clickAccepted = False
+        self.scene().clearSelection()
+        ev.accept()
         return
+
+    def mouseDoubleClickEvent(self, ev: QtGui.QMouseEvent) -> None:
+        # The scene is passive; do not let a double-click hit-test it.
+        ev.accept()
+
+    def contextMenuEvent(self, ev: QtGui.QContextMenuEvent) -> None:
+        # No item context menus here (the hierarchy tree owns its own menu).
+        ev.accept()
 
     def mouseReleaseEvent(self, ev: QtGui.QMouseEvent):
 
@@ -273,7 +286,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
             else:
                 self.sigSelectPos.emit(press)
 
-        super().mouseReleaseEvent(ev)
+        ev.accept()
         return
 
     def mouseMoveEvent(self, ev: QtGui.QMouseEvent) -> None:
@@ -283,7 +296,13 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
             delta = Point(lpos - self.lastMousePos)
             self.lastMousePos = lpos
 
-            super().mouseMoveEvent(ev)
+            if ev.buttons() & QtCore.Qt.RightButton and self.zoomBoxItem is not None:
+                press = self.mousePressPos if self.mousePressPos is not None else lpos
+                if abs(lpos.x() - press.x()) > 3 or abs(lpos.y() - press.y()) > 3:
+                    current = self.mapToScene(lpos)
+                    self.zoomBoxItem.setRect(
+                        QtCore.QRectF(self.zoomBoxLastPos, current).normalized())
+                    self.zoomBoxItem.setVisible(True)
 
             self.sigSceneMouseMoved.emit(self.mapToScene(lpos))
 
@@ -296,24 +315,11 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
                 px = self.pixelSize()
                 tr = -delta * px
 
-                self.translate(tr[0], tr[1])
-                self.sigDeviceRangeChanged.emit(self, self.range)
-
-            if ev.buttons() & QtCore.Qt.RightButton and self.zoomBoxItem is not None:
-                press = self.mousePressPos if self.mousePressPos is not None else lpos
-                if abs(lpos.x() - press.x()) > 3 or abs(lpos.y() - press.y()) > 3:
-                    current = self.mapToScene(lpos)
-                    self.zoomBoxItem.setRect(
-                        QtCore.QRectF(self.zoomBoxLastPos, current).normalized())
-                    self.zoomBoxItem.setVisible(True)
+                self.translate(tr[0], tr[1])      # translate() emits sigDeviceRangeChanged
 
     def pixelSize(self):
-        p0 = Point(0, 0)
-        p1 = Point(1, 1)
-        tr = self.transform().inverted()[0]
-        p01 = tr.map(p0)
-        p11 = tr.map(p1)
-        return Point(p11 - p01)
+        t = self.transform()
+        return Point(1.0 / t.m11(), 1.0 / t.m22())
 
     def dragEnterEvent(self, ev):
         ev.ignore()

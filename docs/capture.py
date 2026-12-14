@@ -35,7 +35,7 @@ from PyQt5.QtGui import QFont, QFontDatabase  # noqa: E402  - after the offscree
 from PyQt5.QtWidgets import QApplication, QSplitter  # noqa: E402
 
 SIZE = (1600, 900)
-# The physical tree now carries 15 columns (including power and Density%); at 1600 px the
+# The physical tree carries 12 columns (11 common metrics plus Density%); at 1600 px the
 # widest values lose their leading digits, so that capture gets a wider window. Its 750x495
 # die is landscape, so the window is shorter too, or the map letterboxes in black bars.
 SIZES = {"physical": (1920, 650)}

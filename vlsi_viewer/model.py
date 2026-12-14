@@ -51,9 +51,10 @@ def _column(spec, series, bar=None, fmt=None) -> Column:
                   gradient=spec.gradient, key=spec.key)
 
 
-def metric_columns(design, include_macros: bool = False) -> List[Column]:
+def metric_columns(design, include_macros: bool = False,
+                   group: str = "common") -> List[Column]:
     mv = design.metric_values(include_macros)
-    metrics = schema.METRICS if include_macros else schema.STD_METRICS
+    metrics = schema.metrics_for(include_macros, group)
     cols = []
     for m in metrics:
         bar = None if m.gradient else bar_series(mv[m.key], design.roots, m.kind)
@@ -61,8 +62,9 @@ def metric_columns(design, include_macros: bool = False) -> List[Column]:
     return cols
 
 
-def diff_columns(d1, d2, include_macros: bool = False) -> List[Column]:
-    metrics = schema.METRICS if include_macros else schema.STD_METRICS
+def diff_columns(d1, d2, include_macros: bool = False,
+                 group: str = "common") -> List[Column]:
+    metrics = schema.metrics_for(include_macros, group)
     dt = diff_table(d1, d2, include_macros)
     cols = []
     for m in metrics:
@@ -210,6 +212,111 @@ class ContourWorker(QObject):
         self._latest = None
 
 
+class _ShadowJob(QRunnable):
+    """Composite the layout shadow (with highlights) off the GUI thread."""
+
+    def __init__(self, physical, include, layers, token, owner):
+        super().__init__()
+        self._physical = physical
+        self._include = include
+        self._layers = layers
+        self._token = token
+        self._owner = owner
+
+    def run(self):
+        if not self._owner.is_current(self._token):
+            return
+        from .layout_map import composite_shadow, shadow_argb
+        try:
+            mask = self._physical._layout_mask
+            if self._layers:
+                argb = composite_shadow(
+                    mask, self._physical._geom, self._include,
+                    self._physical.extent, self._physical._layout_pixel,
+                    self._layers)
+            else:
+                argb = shadow_argb(mask)
+        except Exception:
+            return
+        if not self._owner.is_current(self._token):
+            return
+        height, width = mask.shape
+        self._owner.shadow_ready.emit(self._token, width, height, argb)
+
+
+class ShadowWorker(QObject):
+    """Owns a single-threaded pool for the layout highlight composite.
+
+    ``request(physical, include, layers, token)`` computes the ARGB image off the GUI thread;
+    results arrive on ``shadow_ready(token, width, height, argb)`` and a newer token makes an
+    older result stale, the same contract as :class:`ContourWorker`.
+    """
+
+    shadow_ready = pyqtSignal(int, int, int, object)
+
+    def __init__(self):
+        super().__init__()
+        self._pool = QThreadPool()
+        self._pool.setMaxThreadCount(1)
+        self._latest = None
+
+    def request(self, physical, include, layers, token):
+        self._latest = token
+        self._pool.start(_ShadowJob(physical, include, layers, token, self))
+
+    def is_current(self, token) -> bool:
+        return self._latest == token
+
+    def invalidate(self):
+        self._latest = None
+
+
+class _RegionJob(QRunnable):
+    """Build a RegionData (box scan + partial-overlap fractions) off the GUI thread."""
+
+    def __init__(self, physical, design, selection, token, owner):
+        super().__init__()
+        self._physical = physical
+        self._design = design
+        self._selection = selection
+        self._token = token
+        self._owner = owner
+
+    def run(self):
+        if not self._owner.is_current(self._token):
+            return
+        from .region import RegionData
+        try:
+            region = RegionData(self._physical, self._design, self._selection)
+        except Exception:
+            return
+        if not self._owner.is_current(self._token):
+            return
+        self._owner.region_ready.emit(self._token, region)
+
+
+class RegionWorker(QObject):
+    """Single-threaded builder for map selections; stale results are dropped."""
+
+    region_ready = pyqtSignal(int, object)
+
+    def __init__(self):
+        super().__init__()
+        self._pool = QThreadPool()
+        self._pool.setMaxThreadCount(1)
+        self._latest = None
+
+    def request(self, physical, design, selection, token):
+        self._latest = token
+        self._pool.start(_RegionJob(physical, design, selection, token, self))
+
+    def is_current(self, token) -> bool:
+        return self._latest == token
+
+    def invalidate(self):
+        self._latest = None
+
+
 def density_column(physical) -> Column:
     """Physical-only "Density%" column (higher-better, gradient range 20%-65%).
 
@@ -221,12 +328,13 @@ def density_column(physical) -> Column:
                   gradient="higher_better", key="density")
 
 
-def view_for_single(design, include_macros: bool = False) -> TreeView:
+def view_for_single(design, include_macros: bool = False,
+                    group: str = "common") -> TreeView:
     return TreeView(
         roots=design.roots,
         children=design.children,
         counts=design.hier["count"],
-        columns=metric_columns(design, include_macros),
+        columns=metric_columns(design, include_macros, group),
         paths=list(design.hier.index),
     )
 
@@ -326,9 +434,10 @@ class _RegionCounts:
         return 0 if stats is None else stats["count"]
 
 
-def region_columns(region, roots, include_macros: bool = False) -> List[Column]:
+def region_columns(region, roots, include_macros: bool = False,
+                   group: str = "common") -> List[Column]:
     """Columns for the region tree, driven by the same registry as the main tree."""
-    metrics = schema.METRICS if include_macros else schema.STD_METRICS
+    metrics = schema.metrics_for(include_macros, group)
     cols = []
     for m in metrics:
         series = _RegionSeries(region, m.key)
@@ -339,24 +448,26 @@ def region_columns(region, roots, include_macros: bool = False) -> List[Column]:
     return cols
 
 
-def view_for_region(region, include_macros: bool = False) -> TreeView:
+def view_for_region(region, include_macros: bool = False,
+                    group: str = "common") -> TreeView:
     """A TreeView restricted to branches with selected, non-physical instances."""
     roots = [root for root in region.roots if region.any_selected(root)]
     return TreeView(
         roots=roots,
         children=_RegionChildren(region),
         counts=_RegionCounts(region),
-        columns=region_columns(region, roots, include_macros),
+        columns=region_columns(region, roots, include_macros, group),
         paths=[],
     )
 
 
-def view_for_diff(d1, d2, include_macros: bool = False) -> TreeView:
+def view_for_diff(d1, d2, include_macros: bool = False,
+                  group: str = "common") -> TreeView:
     return TreeView(
         roots=d1.roots,
         children=d1.children,
         counts=d1.hier["count"],
-        columns=diff_columns(d1, d2, include_macros),
+        columns=diff_columns(d1, d2, include_macros, group),
         paths=list(d1.hier.index),
     )
 

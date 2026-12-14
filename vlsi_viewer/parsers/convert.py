@@ -15,10 +15,8 @@ import time
 from dataclasses import dataclass
 from typing import AnyStr, Dict, List, Sequence
 
-from .. import schema
-# The loader's own coercion, so a value this accepts is a value the loader accepts: one
-# definition of what a JSON attribute may look like ("1" for a bool, "2.5" for a float).
-from ..loader import _coerce
+# schema/loader (pandas) are imported lazily where they are used so the DEF/LEF parsing
+# path - including metal mode - does not pay for pandas at import time.
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +90,8 @@ def is_macro_class(macro_class: str) -> bool:
 
 def _cell_attrs(name: str, macro) -> dict:
     """One ``cell_info.json`` entry, shaped exactly like ``schema.CELL_ATTRS``."""
+    from .. import schema
+
     attrs = {spec.name: spec.default for spec in schema.CELL_ATTRS}
     size_x, size_y = macro.size()
     attrs["area"] = size_x * size_y
@@ -543,6 +543,11 @@ def fill_instances(blocks, json_paths) -> FillSummary:
     and counted. Nothing here is fatal, because a partial fill is the normal case - one file
     per sub-block is exactly that.
     """
+    from .. import schema
+    # The loader's own coercion, so a value this accepts is a value the loader accepts: one
+    # definition of what a JSON attribute may look like ("1" for a bool, "2.5" for a float).
+    from ..loader import _coerce
+
     tables = _block_instances(blocks)
     roots, placements = _placements(tables)
     root_blocks: Dict[str, dict] = {}

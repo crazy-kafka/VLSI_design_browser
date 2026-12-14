@@ -48,14 +48,13 @@ import logging
 import os
 import shutil
 import time
+from collections import OrderedDict
 from typing import AnyStr, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import pandas as pd
 
 from . import __version__, config, metal_db
 from .assembly import Frame, HierarchyAssembler, find_single_top, placement_origin
-from .loader import load_block, load_cell_info
 from .parsers import Cancelled
 from .parsers.convert import cell_info_from_lef, instance_info_from_def
 from .parsers.routing import (LAYER_COLUMNS, L_DEGENERATE, L_DIAGONALS, L_JOGS, L_POWER,
@@ -72,6 +71,10 @@ SCOPE_POWER = "power"
 SCOPE_ALL = "all"
 
 SCOPES = (SCOPE_ALL, SCOPE_SIGNAL, SCOPE_POWER)
+
+# How many composed heat grids to keep per scope. Each is a full float32 grid (16 MB at the
+# 4M-bin cap); every layer/group the panel can show would be unbounded.
+HEAT_CACHE_MAX = 4
 
 # How much of a macro's own footprint its obstructions have to cover, together, before they
 # count as blockage. A fraction rather than an absolute area, so it means the same thing on a
@@ -227,7 +230,7 @@ class MetalData:
         self._capacity_base = np.asarray(capacity_base, dtype=np.float64)
         self._grids = grids                    # (layer index, scope) -> inflated area
         self._scope = SCOPE_ALL
-        self._cache: Dict[Tuple[str, str], np.ndarray] = {}
+        self._cache: "OrderedDict[Tuple[str, str], np.ndarray]" = OrderedDict()
         # Routable area per layer, computed once. A macro can block a non-contiguous set of
         # layers - its OBS names them - so there is no "bottom layers" pair to switch between;
         # a layer with no entry keeps the whole die. Precomputed rather than derived in
@@ -235,6 +238,11 @@ class MetalData:
         self._routable: Dict[int, np.ndarray] = {
             int(index): np.clip(self._capacity_base - area, 0.0, None)
             for index, area in blocked.items()}
+        # Full-grid products reused by `heat`, `layer_util` and `cell_detail`; without these
+        # every hover allocated one capacity grid per selected layer and the SCOPE_ALL sum.
+        self._capacity_cache: Dict[int, np.ndarray] = {}
+        self._consumed_cache: Dict[Tuple[int, str], Optional[np.ndarray]] = {}
+        self._layer_util_cache: Dict[Tuple[str, int], float] = {}
 
     # -- geometry --------------------------------------------------------------------
 
@@ -279,7 +287,7 @@ class MetalData:
             raise ValueError(f"unknown scope {scope!r}; expected one of {SCOPES}")
         if scope != self._scope:
             self._scope = scope
-            self._cache = {}
+            self._cache.clear()
 
     def _routable_area(self, layer: RouteLayer) -> np.ndarray:
         """The layer's routable area per cell: the die, less whatever a macro blocks there."""
@@ -287,8 +295,12 @@ class MetalData:
 
     def capacity(self, layer: RouteLayer) -> np.ndarray:
         """Available routing resource per cell, in the same units as the consumed area."""
-        factor = self.pitch_factor(layer)
-        return self._routable_area(layer) * factor
+        index = int(layer.index)
+        cached = self._capacity_cache.get(index)
+        if cached is None:
+            cached = self._routable_area(layer) * self.pitch_factor(layer)
+            self._capacity_cache[index] = cached
+        return cached
 
     @staticmethod
     def pitch_factor(layer: RouteLayer) -> float:
@@ -311,6 +323,9 @@ class MetalData:
         None rather than a zeros grid, because a design has a grid only for the layers and
         scopes it actually uses and allocating the rest would cost more than the metric.
         """
+        cache_key = (int(layer.index), scope)
+        if cache_key in self._consumed_cache:
+            return self._consumed_cache[cache_key]
         if scope == SCOPE_ALL:
             # Keyed by the scope *strings*, the same as `_GridSink.grids()` uses. Looking
             # these up with the routing module's integer SIGNAL/POWER constants silently
@@ -318,23 +333,34 @@ class MetalData:
             signal = self._grids.get((layer.index, SCOPE_SIGNAL))
             power = self._grids.get((layer.index, SCOPE_POWER))
             if signal is None:
-                return power
-            if power is None:
-                return signal
-            return signal + power
-        key = (layer.index, SCOPE_SIGNAL if scope == SCOPE_SIGNAL else SCOPE_POWER)
-        return self._grids.get(key)
+                out = power
+            elif power is None:
+                out = signal
+            else:
+                out = signal + power
+        else:
+            key = (layer.index, SCOPE_SIGNAL if scope == SCOPE_SIGNAL else SCOPE_POWER)
+            out = self._grids.get(key)
+        self._consumed_cache[cache_key] = out
+        return out
 
     def layer_util(self, layer: RouteLayer) -> float:
         """Mean utilisation of one layer, for the panel's per-layer readout."""
+        cache_key = (self._scope, int(layer.index))
+        if cache_key in self._layer_util_cache:
+            return self._layer_util_cache[cache_key]
         consumed = self._consumed(layer, self._scope)
         if consumed is None:
-            return 0.0
-        capacity = self.capacity(layer)
-        live = capacity > 0
-        if not live.any():
-            return 0.0
-        return float(np.clip(consumed[live] / capacity[live], 0.0, 1.0).mean())
+            util = 0.0
+        else:
+            capacity = self.capacity(layer)
+            live = capacity > 0
+            if not live.any():
+                util = 0.0
+            else:
+                util = float(np.clip(consumed[live] / capacity[live], 0.0, 1.0).mean())
+        self._layer_util_cache[cache_key] = util
+        return util
 
     # -- composition -----------------------------------------------------------------
 
@@ -377,6 +403,7 @@ class MetalData:
         cache_key = (kind, self._scope)
         cached = self._cache.get(cache_key)
         if cached is not None:
+            self._cache.move_to_end(cache_key)
             return cached
         layers = self.layers_of(kind)
         consumed = np.zeros((self.rows, self.cols), dtype=np.float64)
@@ -391,6 +418,8 @@ class MetalData:
                             where=capacity > 0)
         out = np.clip(out, 0.0, 1.0).astype(np.float32)
         self._cache[cache_key] = out
+        while len(self._cache) > HEAT_CACHE_MAX:
+            self._cache.popitem(last=False)
         return out
 
     def max_util(self, kind: AnyStr) -> float:
@@ -661,6 +690,8 @@ def _components_table(db: "metal_db.BlockDb"):
     macro names - so these rows answer both, and no other code learns that the block came from a
     db rather than from pass 1.
     """
+    import pandas as pd
+
     rows = db.component_rows()
     return pd.DataFrame({"cell_name": [row[0] for row in rows],
                          "orient": [row[1] for row in rows],
@@ -920,6 +951,7 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
                 continue
             logger.info("metal: db for %s not used: %s", db.block, reason)
         data = instance_info_from_def(path, top)
+        from .loader import load_block
         name, instances, boundary = load_block(data)
         # `data` is the decoded DEF and `instances` the block it was turned into; only the
         # latter outlives this line, and holding both is holding a whole DEF twice.
@@ -1443,6 +1475,7 @@ def _indexed_cells(lef_paths):
     from .parsers.convert import cell_info_from_lef
 
     info, obstructions = cell_info_from_lef(lef_paths, with_obstructions=True)
+    from .loader import load_cell_info
     return load_cell_info(info).set_index("cell_name"), obstructions
 
 
@@ -1594,6 +1627,8 @@ def _macro_blockage(assembler, blocks, cells, obstructions, tech, extent, grid_s
         return bins[layer_index]
 
     def on_block(name, frame: Frame) -> None:
+        import pandas as pd
+
         instances = assembler.instances(name)
         if instances is None or instances.empty:
             return

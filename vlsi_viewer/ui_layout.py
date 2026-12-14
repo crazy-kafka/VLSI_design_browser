@@ -1,5 +1,7 @@
 """Layout view: 2-D heat map + boundary outlines, driven by GenericGraphicsView."""
-from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
+from collections import OrderedDict
+
+from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QBrush, QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
     QPolygonF,
@@ -29,6 +31,11 @@ HEAT_TYPES = DENSITY_TYPES + POWER_TYPES
 _SELECTION_COLOR = QColor(0xFF, 0x2D, 0xE0)
 _SELECTION_FILL = QColor(0xFF, 0x2D, 0xE0, 35)
 
+# Rendered heat-map pixmaps kept per (kind, lo, hi): spin-box ticks and kind switches reuse
+# them instead of re-running the LUT and image conversion.
+_HEAT_PIXMAP_CACHE_MAX = 4
+_HOVER_TEXT_INTERVAL_MS = 30
+
 
 def _kinds_for(physical):
     """The map selector's entries for a physical source.
@@ -57,7 +64,7 @@ class LayoutView(QWidget):
     region_selected = pyqtSignal(object)  # RegionSelection, or None when cleared
 
     def __init__(self, physical: PhysicalData, parent=None, external_controls=False,
-                 selectable=True):
+                 selectable=True, defer_refresh=False):
         """``physical`` is any render source, not just :class:`PhysicalData`.
 
         It must expose ``extent``, ``grid_size``, ``rows``, ``cols``, ``boundary_polys`` and
@@ -70,6 +77,10 @@ class LayoutView(QWidget):
         ``external_controls`` leaves the controls row unparented so a side panel can adopt
         the min/max and Fit widgets; the attributes stay here either way, so nothing that
         pokes at ``layer.min_spin`` has to care.
+
+        ``defer_refresh`` skips the constructor render/fit so a side panel can select the
+        real map first and the view draws it once instead of drawing a default and then
+        replacing it.
         """
         super().__init__(parent)
         self._physical = physical
@@ -85,6 +96,12 @@ class LayoutView(QWidget):
         self._hi = 1.0
         self._ranges = {}  # kind -> (lo, hi) the user last saw for that heat map
         self._last_scene_pt = None
+        self._hover_last_cell = None
+        self._hover_pending_text = None
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(_HOVER_TEXT_INTERVAL_MS)
+        self._hover_timer.timeout.connect(self._flush_hover)
 
         self._build_controls()
         self._selectable = selectable
@@ -109,20 +126,32 @@ class LayoutView(QWidget):
         self._ruler_key.activated.connect(self.ruler_btn.toggle)
         scene = self._view.scene()
         self._pix_item = QGraphicsPixmapItem()
+        # The mask pixmap is up to ~90M pixels on a real design; the default
+        # MaskShape hit-test walks its alpha mask on every mouse event.
+        self._pix_item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
         scene.addItem(self._pix_item)
         self._shadow_pixmap_cache = None
+        self._last_shadow_pixmap = None
+        self._shadow_shown = False
+        self._shadow_token = 0
+        self._shadow_ready_token = None
+        self._heat_pixmap_cache = OrderedDict()
         self._highlights = []            # [(path, QColor)], depth-sorted
         self._highlight_macro_items = []
+        self._macro_items_key = None
         self._non_macro_mask = (
             ~physical._is_macro if hasattr(physical, "_is_macro") else None)
         self._macro_item = None if self._fixed_ratio else self._build_macro_item()
         self._boundary_items = []
+        self._build_boundaries()
         self._contour_items = []
         self._contour_path = None
         self._contour_token = 0
-        from .model import ContourWorker
+        from .model import ContourWorker, ShadowWorker
         self._contour_worker = ContourWorker()
         self._contour_worker.contour_ready.connect(self._on_contour_ready)
+        self._shadow_worker = ShadowWorker()
+        self._shadow_worker.shadow_ready.connect(self._on_shadow_ready)
 
         root = QVBoxLayout(self)
         if not external_controls:
@@ -132,8 +161,10 @@ class LayoutView(QWidget):
         self._build_legend()
         self._update_layout_controls()
         self._autoset_range()
-        self.refresh()
-        self._fit()
+        self._needs_initial_fit = bool(defer_refresh)
+        if not defer_refresh:
+            self.refresh()
+            self._fit()
 
     # -- controls ----------------------------------------------------------
     def _build_controls(self):
@@ -314,7 +345,11 @@ class LayoutView(QWidget):
         self._set_range(lo, hi if hi > 0 else 1.0)
 
     def _on_hover(self, scene_pt):
-        """Emit the physical coordinates + heat value for the hovered scene pt."""
+        """Emit the physical coordinates + heat value for the hovered scene pt.
+
+        Crossing into a new grid cell emits immediately (the cell readout depends on it);
+        movement within the same cell only coalesces the coordinate text on a short timer.
+        """
         self._last_scene_pt = scene_pt
         x0, y0, x1, y1 = self._physical.extent
         px = scene_pt.x()
@@ -324,15 +359,30 @@ class LayoutView(QWidget):
         iy = int((py - y0) // g)
         if 0 <= ix < self._physical.cols and 0 <= iy < self._physical.rows:
             if self._kind == "layout":
-                self.hover_changed.emit(f"x={px:.2f}  y={py:.2f}")
+                text = f"x={px:.2f}  y={py:.2f}"
             else:
                 val = self._physical.heat(self._kind)[iy, ix]
-                self.hover_changed.emit(
-                    f"x={px:.2f}  y={py:.2f}   {self._kind}[{iy},{ix}] = {val:.3f}")
+                text = f"x={px:.2f}  y={py:.2f}   {self._kind}[{iy},{ix}] = {val:.3f}"
+        else:
+            ix, iy = -1, -1
+            text = f"x={px:.2f}  y={py:.2f}"
+        cell = (ix, iy)
+        if cell != self._hover_last_cell:
+            self._hover_last_cell = cell
+            self._hover_timer.stop()
+            self._hover_pending_text = None
+            self.hover_changed.emit(text)
             self.cell_hovered.emit(ix, iy)
         else:
-            self.hover_changed.emit(f"x={px:.2f}  y={py:.2f}")
-            self.cell_hovered.emit(-1, -1)
+            self._hover_pending_text = text
+            if not self._hover_timer.isActive():
+                self._hover_timer.start()
+
+    def _flush_hover(self):
+        text = self._hover_pending_text
+        self._hover_pending_text = None
+        if text is not None:
+            self.hover_changed.emit(text)
 
     # -- layout map --------------------------------------------------------
     def _path_for_boxes(self, boxes):
@@ -373,25 +423,44 @@ class LayoutView(QWidget):
 
         Deeper paths are painted last so a nested highlight wins over its parent.
         An equal configuration is a no-op, which keeps the cached pixmap object.
+        The composite itself runs on a background worker; the previous map stays up
+        until the new one is ready.
         """
         new = [(str(path), QColor(color)) for path, color in highlights]
         new.sort(key=lambda item: item[0].count("/"))
         if new == self._highlights:
             return
         self._highlights = new
-        self._rebuild_highlight_macro_items()
+        self._shadow_token += 1
         self._shadow_pixmap_cache = None
+        self._shadow_ready_token = None
+        self._macro_items_key = None
         if self._kind == "layout":
+            self._ensure_highlight_macro_items()
             self.refresh()
+        else:
+            self._clear_highlight_macro_items()
 
-    def _rebuild_highlight_macro_items(self):
-        """One overlay per highlighted hierarchy that contains hard macros."""
+    def _clear_highlight_macro_items(self):
         scene = self._view.scene()
         for item in self._highlight_macro_items:
             scene.removeItem(item)
         self._highlight_macro_items = []
+
+    def _ensure_highlight_macro_items(self):
+        """One overlay per highlighted hierarchy that contains hard macros.
+
+        Built only while the Layout map is shown; a highlight edited over a heat map
+        waits until the map is switched back.
+        """
+        key = tuple((path, color.rgb()) for path, color in self._highlights)
+        if key == self._macro_items_key:
+            return
+        self._macro_items_key = key
+        self._clear_highlight_macro_items()
         if self._non_macro_mask is None:
             return
+        scene = self._view.scene()
         for path, color in self._highlights:
             sl = self._physical._slice_for(path)
             boxes = self._physical._geom[sl][self._physical._is_macro[sl]]
@@ -411,24 +480,63 @@ class LayoutView(QWidget):
             scene.addItem(item)
             self._highlight_macro_items.append(item)
 
+    def _highlight_layers(self):
+        layers = []
+        for path, color in self._highlights:
+            sl = self._physical._slice_for(path)
+            layers.append((sl.start, sl.stop, int(color.rgb()) | 0xFF000000))
+        return layers
+
     def _shadow_pixmap(self):
-        if self._shadow_pixmap_cache is None:
-            mask = self._physical._layout_mask
-            if self._highlights:
-                layers = []
-                for path, color in self._highlights:
-                    sl = self._physical._slice_for(path)
-                    layers.append((sl.start, sl.stop, int(color.rgb()) | 0xFF000000))
-                argb = composite_shadow(
-                    mask, self._physical._geom, self._non_macro_mask,
-                    self._physical.extent, self._physical._layout_pixel, layers)
-            else:
-                argb = shadow_argb(mask)
-            height, width = mask.shape
-            img = QImage(argb.data, width, height, width * 4,
-                         QImage.Format_ARGB32).mirrored(False, True)
-            self._shadow_pixmap_cache = QPixmap.fromImage(img)
-        return self._shadow_pixmap_cache
+        """Synchronous shadow pixmap for the current highlights (cached)."""
+        if (self._shadow_ready_token == self._shadow_token
+                and self._shadow_pixmap_cache is not None):
+            return self._shadow_pixmap_cache
+        mask = self._physical._layout_mask
+        if self._highlights:
+            argb = composite_shadow(
+                mask, self._physical._geom, self._non_macro_mask,
+                self._physical.extent, self._physical._layout_pixel,
+                self._highlight_layers())
+        else:
+            argb = shadow_argb(mask)
+        height, width = mask.shape
+        img = QImage(argb.data, width, height, width * 4,
+                     QImage.Format_ARGB32).mirrored(False, True)
+        pixmap = QPixmap.fromImage(img)
+        self._shadow_pixmap_cache = pixmap
+        self._shadow_ready_token = self._shadow_token
+        return pixmap
+
+    def _layout_pixmap(self):
+        """The pixmap to show for the Layout map, scheduling work when it is not ready."""
+        if (self._shadow_ready_token == self._shadow_token
+                and self._shadow_pixmap_cache is not None):
+            return self._shadow_pixmap_cache
+        if not self._shadow_shown:
+            return self._shadow_pixmap()
+        self._request_shadow()
+        return self._last_shadow_pixmap
+
+    def _request_shadow(self):
+        if self._shadow_worker.is_current(self._shadow_token):
+            return
+        self._shadow_worker.request(self._physical, self._non_macro_mask,
+                                    self._highlight_layers(), self._shadow_token)
+
+    def _on_shadow_ready(self, token, width, height, argb):
+        """Install a background composite unless a newer highlight superseded it."""
+        if token != self._shadow_token or self._shadow_pixmap_cache is not None:
+            return
+        img = QImage(argb.data, width, height, width * 4,
+                     QImage.Format_ARGB32).mirrored(False, True)
+        pixmap = QPixmap.fromImage(img)
+        self._shadow_pixmap_cache = pixmap
+        self._shadow_ready_token = token
+        if self._kind == "layout":
+            self._pix_item.setPixmap(pixmap)
+            self._shadow_shown = True
+            self._last_shadow_pixmap = pixmap
 
     def _update_layout_controls(self):
         numeric = self._kind != "layout"
@@ -527,10 +635,8 @@ class LayoutView(QWidget):
         x0, y0, _x1, y1 = self._physical.extent
         return QPointF(x, y0 + y1 - y)
 
-    def _rebuild_boundaries(self):
-        for it in self._boundary_items:
-            self._view.scene().removeItem(it)
-        self._boundary_items = []
+    def _build_boundaries(self):
+        """One polygon item per block boundary, built once (the geometry never changes)."""
         top = getattr(self._physical, "top_name", None)
         for name, pts in self._physical.boundary_polys:
             poly = QPolygonF([self._flip_y(x, y) for (x, y) in pts])
@@ -542,6 +648,7 @@ class LayoutView(QWidget):
                              else QColor(0x5A, 0x6A, 0x7A), 0))
             item.setBrush(QBrush(Qt.NoBrush))
             item.setZValue(10)
+            item.setAcceptedMouseButtons(Qt.NoButton)
             self._view.scene().addItem(item)
             self._boundary_items.append(item)
 
@@ -576,14 +683,22 @@ class LayoutView(QWidget):
         """Draw the computed contour unless a newer selection superseded it."""
         if token != self._contour_token or path != self._contour_path:
             return  # stale result from an older click
+        path_geom = QPainterPath()
         for loop in loops:
-            poly = QPolygonF([self._flip_y(x, y) for (x, y) in loop])
-            item = QGraphicsPolygonItem(poly)
+            pts = [self._flip_y(x, y) for (x, y) in loop]
+            if not pts:
+                continue
+            path_geom.moveTo(pts[0])
+            for pt in pts[1:]:
+                path_geom.lineTo(pt)
+        if not path_geom.isEmpty():
+            item = QGraphicsPathItem(path_geom)
             pen = QPen(QColor(0xFF, 0xD4, 0x00), 2)
             pen.setStyle(Qt.DashLine)
             item.setPen(pen)
             item.setBrush(QBrush(Qt.NoBrush))
             item.setZValue(20)  # above boundary outlines (z=10)
+            item.setAcceptedMouseButtons(Qt.NoButton)
             self._view.scene().addItem(item)
             self._contour_items.append(item)
         self.status_message.emit(f"Contour: {path}")
@@ -602,7 +717,12 @@ class LayoutView(QWidget):
     def refresh(self):
         x0, y0, x1, y1 = self._physical.extent
         if self._kind == "layout":
-            self._pix_item.setPixmap(self._shadow_pixmap())
+            self._ensure_highlight_macro_items()
+            pixmap = self._layout_pixmap()
+            if pixmap is not None:
+                self._pix_item.setPixmap(pixmap)
+                self._shadow_shown = True
+                self._last_shadow_pixmap = pixmap
             self._pix_item.setPos(QPointF(x0, y0))
             self._pix_item.setOffset(QPointF(0, 0))
             self._pix_item.setScale(self._physical._layout_pixel)
@@ -612,9 +732,18 @@ class LayoutView(QWidget):
             for item in self._highlight_macro_items:
                 item.setVisible(True)
         else:
-            arr = self._physical.heat(self._kind)
-            img = grid_to_image(arr, self._lo, self._hi).mirrored(False, True)
-            self._pix_item.setPixmap(QPixmap.fromImage(img))
+            cache_key = (self._kind, self._lo, self._hi)
+            pixmap = self._heat_pixmap_cache.get(cache_key)
+            if pixmap is None:
+                arr = self._physical.heat(self._kind)
+                img = grid_to_image(arr, self._lo, self._hi).mirrored(False, True)
+                pixmap = QPixmap.fromImage(img)
+                self._heat_pixmap_cache[cache_key] = pixmap
+                while len(self._heat_pixmap_cache) > _HEAT_PIXMAP_CACHE_MAX:
+                    self._heat_pixmap_cache.popitem(last=False)
+            else:
+                self._heat_pixmap_cache.move_to_end(cache_key)
+            self._pix_item.setPixmap(pixmap)
             self._pix_item.setPos(QPointF(x0, y0))
             self._pix_item.setOffset(QPointF(0, 0))
             self._pix_item.setScale(self._physical.grid_size)
@@ -623,8 +752,10 @@ class LayoutView(QWidget):
                 self._macro_item.setVisible(False)
             for item in self._highlight_macro_items:
                 item.setVisible(False)
-        self._rebuild_boundaries()
         self._view.updateBoundingRect(self._map_scene_rect())
+        if self._needs_initial_fit:
+            self._needs_initial_fit = False
+            self._fit()
 
     def _fit(self):
         self._view.updateBoundingRect(self._map_scene_rect())

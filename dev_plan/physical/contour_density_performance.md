@@ -109,6 +109,10 @@ compute.
   startup pipeline.
 - Shapely 2 migration.
 
+Note (2026-12-14): metric-column caching and the duplicate physical input load are now
+addressed by the cross-mode review in `../performance/mode_performance_review.md`; the
+other excluded items remain out of scope.
+
 ---
 
 # As built (2026-10-19)

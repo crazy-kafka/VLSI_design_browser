@@ -4,13 +4,13 @@ import logging
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
-    QAction, QCheckBox, QComboBox, QDockWidget, QLabel, QLineEdit, QMainWindow,
-    QMenu, QShortcut, QSpinBox, QSplitter, QStackedWidget, QToolBar, QToolButton,
+    QAction, QActionGroup, QCheckBox, QComboBox, QDockWidget, QLabel, QLineEdit,
+    QMainWindow, QMenu, QShortcut, QSpinBox, QSplitter, QStackedWidget, QToolBar,
+    QToolButton,
 )
 
 from . import config, schema
 from .model import view_for_single
-from .region import RegionData
 from .ui_compare import CompareWidget
 from .ui_highlight import HighlightPanel, canonical_path
 from .ui_layout import LayoutView
@@ -56,12 +56,17 @@ class MainWindow(QMainWindow):
         self._region_tree = None
         self._region = None
         self._region_include_macros = None
+        self._region_worker = None
+        self._region_token = 0
         self._escape = None
         self._hidden_metrics = set()
-        if design1 is not None and not getattr(design1, "has_power", False):
-            # No power data was read: keep the columns out of the way, but the Metrics
-            # menu can still bring them back.
-            self._hidden_metrics.update(schema.POWER_METRIC_KEYS)
+        self._metric_group = "common"
+        self._metric_group_enabled = bool(
+            (design1 is not None and getattr(design1, "has_power", False))
+            or (design2 is not None and getattr(design2, "has_power", False)))
+        self.metric_group_button = None
+        self.metric_group_menu = None
+        self._metric_group_actions = {}
         self.metrics_button = None
         self.metrics_menu = None
         self._metrics_menu_include_macros = None
@@ -73,7 +78,8 @@ class MainWindow(QMainWindow):
         self._stack.addWidget(self._compare)
 
         if metal is not None:
-            self._layout = LayoutView(metal, external_controls=True, selectable=False)
+            self._layout = LayoutView(metal, external_controls=True, selectable=False,
+                                      defer_refresh=True)
             self._panel = MetalPanel(metal, self._layout)
             # The readout is its own pane on the other side of the map: in one column the
             # layer list and the cell detail competed for the same height, and whichever lost
@@ -128,10 +134,12 @@ class MainWindow(QMainWindow):
             self.statusBar().addPermanentWidget(self._hover_label)
             self._layout.hover_changed.connect(self._hover_label.setText)
             self._layout.status_message.connect(self._on_physical_status)
-            from .model import density_column
+            from .model import RegionWorker, density_column
             self._density = density_column(physical)
             self._density.series.ready.connect(self._on_density_ready)
             self._density.series.status.connect(self._on_density_status)
+            self._region_worker = RegionWorker()
+            self._region_worker.region_ready.connect(self._on_region_ready)
 
             self._highlight_panel = HighlightPanel(physical.top_name, self)
             self._highlight_dock = QDockWidget("Hierarchy Highlight", self)
@@ -148,13 +156,6 @@ class MainWindow(QMainWindow):
         if self._layout is not None:
             self._escape = QShortcut(QKeySequence(Qt.Key_Escape), self)
             self._escape.activated.connect(self._on_escape)
-
-        # Apply the default-hidden power columns to both trees before the first settings
-        # pass, so the initial menu check state and the tables agree.
-        for key in self._hidden_metrics:
-            self._tree.set_metric_hidden(key)
-            if self._region_tree is not None:
-                self._region_tree.set_metric_hidden(key)
 
         self._tree.sort_changed.connect(self._on_sort_changed)
         self._tree.node_clicked.connect(self._on_node_clicked)
@@ -206,6 +207,9 @@ class MainWindow(QMainWindow):
         self.macro_check.stateChanged.connect(self._apply_settings)
         tb.addWidget(self.macro_check)
 
+        tb.addSeparator()
+        self._build_metric_group_control(tb)
+
         # Compare mode has three differently shaped trees (V1/V2/Δ); the metric
         # switch is for the single-design tree and its selected-region tree.
         if self._design2 is None:
@@ -227,6 +231,62 @@ class MainWindow(QMainWindow):
             self.highlight_action = self._highlight_dock.toggleViewAction()
             self.highlight_action.setText("Highlight")
             tb.addAction(self.highlight_action)
+
+    def _build_metric_group_control(self, tb):
+        """Common/Power metric-group button; disabled when the design has no power."""
+        self.metric_group_button = QToolButton()
+        self.metric_group_button.setObjectName("metric_group_button")
+        self.metric_group_button.setPopupMode(QToolButton.InstantPopup)
+        self.metric_group_menu = QMenu(self.metric_group_button)
+        actions = QActionGroup(self)
+        actions.setExclusive(True)
+        for key, text in (("common", "Common metrics"), ("power", "Power metrics")):
+            action = self.metric_group_menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(key == self._metric_group)
+            action.triggered.connect(
+                lambda checked=False, k=key: self._on_metric_group(k))
+            actions.addAction(action)
+            self._metric_group_actions[key] = action
+        self.metric_group_button.setMenu(self.metric_group_menu)
+        if self._metric_group_enabled:
+            self.metric_group_button.setToolTip(
+                "Switch hierarchy tree metrics between common and power metrics")
+        else:
+            self.metric_group_button.setEnabled(False)
+            self.metric_group_button.setToolTip("No power data in this design")
+            for action in self._metric_group_actions.values():
+                action.setEnabled(False)
+        self._update_metric_group_button()
+        tb.addWidget(self.metric_group_button)
+
+    def _update_metric_group_button(self):
+        if self.metric_group_button is None:
+            return
+        label = "Power" if self._metric_group == "power" else "Common"
+        self.metric_group_button.setText(f"Metrics: {label}")
+        for key, action in self._metric_group_actions.items():
+            action.setChecked(key == self._metric_group)
+
+    def _on_metric_group(self, group: str):
+        if group not in schema.METRIC_GROUPS:
+            return
+        if group != "common" and not self._metric_group_enabled:
+            self._update_metric_group_button()
+            return
+        if group == self._metric_group:
+            return
+        self._metric_group = group
+        self._update_metric_group_button()
+        self._apply_settings()
+        if self._region is not None and self._region_panel is not None:
+            include_macros = self.macro_check.isChecked()
+            self._region_include_macros = include_macros
+            self._region_panel.show_region(
+                self._region, include_macros, reset_expansion=False,
+                group=self._metric_group)
+        if self.metrics_menu is not None:
+            self._rebuild_metrics_menu()
 
     def _build_metal_toolbar(self):
         """Metal mode's toolbar: the map's value range and ruler controls, no hierarchy.
@@ -286,32 +346,33 @@ class MainWindow(QMainWindow):
             # would reconstruct every expanded row twice.
             self._tree.set_threshold(threshold, rebuild=False)
             if self._design1 is not None:
-                view = view_for_single(self._design1, include_macros)
-                if self._density is not None:
+                view = view_for_single(self._design1, include_macros,
+                                       self._metric_group)
+                if self._density is not None and self._metric_group == "common":
                     view.columns.append(self._density)  # shared cache across rebuilds
                 self._tree.set_view(view)
         else:
-            self._compare.configure(threshold, include_macros)
+            self._compare.configure(threshold, include_macros, self._metric_group)
 
         if (self._region is not None
                 and include_macros != self._region_include_macros):
             self._region_include_macros = include_macros
-            self._region_panel.show_region(self._region, include_macros,
-                                           reset_expansion=False)
+            self._region_panel.show_region(
+                self._region, include_macros, reset_expansion=False,
+                group=self._metric_group)
 
         if (self.metrics_menu is not None
                 and include_macros != self._metrics_menu_include_macros):
             self._rebuild_metrics_menu()
 
     def _rebuild_metrics_menu(self):
-        """Rebuild the Metrics menu for the current macro/density columns."""
+        """Rebuild the Metrics menu for the active metric group and macro/density columns."""
         if self.metrics_menu is None:
             return
         include_macros = self.macro_check.isChecked()
-        entries = [(m.key, m.label) for m in schema.STD_METRICS]
-        if include_macros:
-            entries += [(m.key, m.label) for m in schema.MACRO_METRICS]
-        if self._physical is not None:
+        entries = [(m.key, m.label)
+                   for m in schema.metrics_for(include_macros, self._metric_group)]
+        if self._physical is not None and self._metric_group == "common":
             entries.append(("density", "Density%"))
 
         self.metrics_menu.clear()
@@ -381,17 +442,29 @@ class MainWindow(QMainWindow):
         """A tile selection was made in the heat map (or cleared)."""
         if self._region_panel is None:
             return
+        self._region_token += 1
         if selection is None:
+            if self._region_worker is not None:
+                self._region_worker.invalidate()
             self._region = None
             self._region_include_macros = None
             self._region_panel.clear()
             return
         if self._physical is None or self._design1 is None:
             return
+        self._region = None
+        self._region_worker.request(self._physical, self._design1, selection,
+                                    self._region_token)
+
+    def _on_region_ready(self, token, region):
+        """A background region build finished; show it unless a newer one superseded it."""
+        if token != self._region_token or self._region_panel is None:
+            return
         include_macros = self.macro_check.isChecked()
-        self._region = RegionData(self._physical, self._design1, selection)
+        self._region = region
         self._region_include_macros = include_macros
-        self._region_panel.show_region(self._region, include_macros)
+        self._region_panel.show_region(region, include_macros,
+                                       group=self._metric_group)
 
     def _on_density_ready(self, path: str, value: float):
         """A background density computation finished -> refresh that tree row."""
@@ -411,8 +484,9 @@ class MainWindow(QMainWindow):
         if self._design1 is None:
             return
         include_macros = self.macro_check.isChecked()
-        v1 = view_for_single(self._design1, include_macros)
-        v2 = view_for_single(self._design2, include_macros) if self._design2 is not None else None
+        v1 = view_for_single(self._design1, include_macros, self._metric_group)
+        v2 = (view_for_single(self._design2, include_macros, self._metric_group)
+              if self._design2 is not None else None)
         dlg = SearchDialog(v1, v2, self.search_edit.text().strip(),
                            self.mode_combo.currentText().lower(), self)
         dlg.selected.connect(self._jump_to)

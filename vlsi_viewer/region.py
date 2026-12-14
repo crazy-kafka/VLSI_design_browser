@@ -102,6 +102,14 @@ class RegionData:
 
         self._stats_cache = {}
         self._metric_cache = {}
+        root_rows = design.hier.reindex(design.roots)
+        dyn_total = float(root_rows["dynamic_power"].fillna(0.0).sum())
+        lk_total = float(root_rows["leakage_power"].fillna(0.0).sum())
+        self._design_totals = {
+            "dynamic_power": dyn_total,
+            "leakage_power": lk_total,
+            "total_power": dyn_total + lk_total,
+        }
 
     @property
     def roots(self):
@@ -156,6 +164,7 @@ class RegionData:
         drive = attrs["drive_size"][codes]
         is_bi = attrs["is_bi"][codes]
         is_pulse = attrs["is_pulse"][codes]
+        is_register = attrs["is_register"][codes]
         is_clock = attrs["is_clock"][codes]
         is_icg = attrs["is_icg"][codes]
         reg_bits = attrs["reg_bits"][codes]
@@ -169,6 +178,15 @@ class RegionData:
         # already excluded from _idx), matching the leakage/dynamic heat maps.
         leak = self._physical._leak[idx].astype(np.float64)
         dyn = self._physical._dyn[idx].astype(np.float64)
+        # Same macro -> clock -> seq -> comb partition as metrics._flatten.
+        macro_box = macro
+        clock_box = is_clock & ~macro_box
+        seq_box = (is_register | is_pulse) & ~macro_box & ~clock_box
+        comb_box = ~(macro_box | clock_box | seq_box)
+
+        def _weighted(values, mask):
+            return float(np.sum(np.where(mask, values, 0.0) * frac))
+
         out = {
             "count": int(std.sum()),
             "area": float(np.sum(std_area * std_frac)),
@@ -188,6 +206,14 @@ class RegionData:
             # Data-path B/I power: clock cells are excluded, as in the tree metric/map.
             "bi_dynamic_power": float(
                 np.sum(np.where(is_bi & ~is_clock, dyn, 0.0) * frac)),
+            "comb_dynamic_power": _weighted(dyn, comb_box),
+            "seq_dynamic_power": _weighted(dyn, seq_box),
+            "clock_dynamic_power": _weighted(dyn, clock_box),
+            "macro_dynamic_power": _weighted(dyn, macro_box),
+            "comb_leakage_power": _weighted(leak, comb_box),
+            "seq_leakage_power": _weighted(leak, seq_box),
+            "clock_leakage_power": _weighted(leak, clock_box),
+            "macro_leakage_power": _weighted(leak, macro_box),
         }
         self._stats_cache[path] = out
         return out
@@ -204,6 +230,7 @@ class RegionData:
                 self._metric_cache[path] = {}
             else:
                 frame = pd.DataFrame([raw], columns=RAW_COLS)
+                frame.attrs["design_totals"] = self._design_totals
                 self._metric_cache[path] = {
                     m.key: m.compute(frame).iloc[0] for m in schema.METRICS}
         return self._metric_cache[path]
@@ -223,6 +250,7 @@ class RegionData:
         if not rows:
             return
         frame = pd.DataFrame.from_dict(rows, orient="index", columns=RAW_COLS)
+        frame.attrs["design_totals"] = self._design_totals
         for m in schema.METRICS:
             values = m.compute(frame)
             for path in rows:

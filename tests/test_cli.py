@@ -483,3 +483,150 @@ def test_a_missing_json_file_is_a_cli_error(capsys, tmp_path):
             "--json", str(tmp_path / "nope.json"), "--out", str(tmp_path)]
     assert main(argv) == 1
     assert "error: instance json" in capsys.readouterr().err
+
+# -- physical mode loads its inputs once ---------------------------------------------
+
+class _FakeApp:
+    def __init__(self, *_args, **_kwargs):
+        pass
+
+    def exec_(self):
+        return 0
+
+
+class _FakeWindow:
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+    def show(self):
+        pass
+
+
+def _fake_qt(monkeypatch):
+    from PyQt5 import QtWidgets
+    from vlsi_viewer import theme, ui_main
+
+    monkeypatch.setattr(QtWidgets, "QApplication", _FakeApp)
+    monkeypatch.setattr(theme, "apply_theme", lambda app: None)
+    monkeypatch.setattr(ui_main, "MainWindow", _FakeWindow)
+
+
+def test_physical_cli_loads_json_inputs_once(tmp_path, monkeypatch):
+    from vlsi_viewer import cli as cli_mod
+    from vlsi_viewer import metrics as metrics_mod
+
+    cell = tmp_path / "cell.json"
+    cell.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    top = tmp_path / "top.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP",
+        "boundary": [(0, 0), (20, 20)],
+        "instances": {"c": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+    }))
+    calls = []
+    orig_block = metrics_mod.load_block
+    orig_cells = metrics_mod.load_cell_info
+    monkeypatch.setattr(metrics_mod, "load_block",
+                        lambda src: calls.append("block") or orig_block(src))
+    monkeypatch.setattr(metrics_mod, "load_cell_info",
+                        lambda src: calls.append("cell") or orig_cells(src))
+    _fake_qt(monkeypatch)
+
+    rc = cli_mod.main(["json", "--cell_info", str(cell), "--block_info", str(top),
+                       "--physical_mode"])
+    assert rc == 0
+    assert calls == ["block", "cell"]
+
+
+def test_physical_cli_loads_in_memory_inputs_once(monkeypatch):
+    from vlsi_viewer import cli as cli_mod
+    from vlsi_viewer import metrics as metrics_mod
+
+    cells = {"C1": {"area": 4, "size_x": 2, "size_y": 2}}
+    block = {"top_name": "TOP", "boundary": [[0, 0], [20, 20]],
+             "instances": {"c": {"cell_name": "C1", "location_x": 0, "location_y": 0}}}
+    monkeypatch.setattr(cli_mod, "resolve_inputs",
+                        lambda args: (cells, [block], None, None))
+    calls = []
+    orig_block = metrics_mod.load_block
+    orig_cells = metrics_mod.load_cell_info
+    monkeypatch.setattr(metrics_mod, "load_block",
+                        lambda src: calls.append("block") or orig_block(src))
+    monkeypatch.setattr(metrics_mod, "load_cell_info",
+                        lambda src: calls.append("cell") or orig_cells(src))
+    _fake_qt(monkeypatch)
+
+    rc = cli_mod.main(["json", "--cell_info", "cell.json", "--block_info", "block.json",
+                       "--physical_mode"])
+    assert rc == 0
+    assert calls == ["block", "cell"]
+
+
+def test_compare_reuses_the_cell_table_between_designs(tmp_path, monkeypatch):
+    from vlsi_viewer import cli as cli_mod
+    from vlsi_viewer import metrics as metrics_mod
+
+    cell = tmp_path / "cell.json"
+    cell.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    b1 = tmp_path / "b1.json"
+    b1.write_text(json.dumps({
+        "top_name": "TOP",
+        "instances": {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+    }))
+    b2 = tmp_path / "b2.json"
+    b2.write_text(json.dumps({
+        "top_name": "TOP",
+        "instances": {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+    }))
+    calls = []
+    orig_cells = metrics_mod.load_cell_info
+    monkeypatch.setattr(metrics_mod, "load_cell_info",
+                        lambda src: calls.append("cell") or orig_cells(src))
+    _fake_qt(monkeypatch)
+
+    rc = cli_mod.main(["json", "--cell_info", str(cell), "--block_info", str(b1),
+                       "--compare_block_info", str(b2),
+                       "--cache-dir", str(tmp_path / "cache")])
+    assert rc == 0
+    assert calls == ["cell"]
+
+# -- lazy imports --------------------------------------------------------------------
+
+def test_package_help_and_metal_avoid_heavy_imports():
+    import os
+    import subprocess
+    import sys
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def run(code):
+        return subprocess.check_output([sys.executable, "-c", code],
+                                       text=True, cwd=repo).strip().splitlines()[-1]
+
+    assert run("import sys, vlsi_viewer; print('pandas' in sys.modules, "
+               "'shapely' in sys.modules)") == "False False"
+    assert run(
+        "import contextlib, io, sys\n"
+        "from vlsi_viewer import cli\n"
+        "with contextlib.redirect_stdout(io.StringIO()):\n"
+        "    try:\n"
+        "        cli.main(['--help'])\n"
+        "    except SystemExit:\n"
+        "        pass\n"
+        "print('pandas' in sys.modules, 'shapely' in sys.modules)\n"
+    ) == "False False"
+    assert run("import sys, vlsi_viewer.metal; print('pandas' in sys.modules, "
+               "'shapely' in sys.modules)") == "False False"
+
+
+def test_package_exports_still_resolve():
+    import vlsi_viewer
+    from vlsi_viewer import (DesignData, MACRO_METRICS, METRICS, MetricSpec,
+                             STD_METRICS, build_design, load_or_build)
+
+    assert callable(build_design) and callable(load_or_build)
+    assert DesignData is not None and MetricSpec is not None
+    assert len(METRICS) == len(STD_METRICS) + len(MACRO_METRICS)
+    with pytest.raises(AttributeError):
+        getattr(vlsi_viewer, "no_such_export")

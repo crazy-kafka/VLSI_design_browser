@@ -41,3 +41,23 @@ Follow-up to the layout map / hierarchy highlight work.
   **893 passed**.
 - `docs/physical.png` regenerated with the grey silhouette. `docs/metal.png` changed only from
   unrelated capture drift and was reverted.
+
+## Hit-test performance fix (2026-12-14)
+
+On a real 2600×1800 design (~10M instances) the right-drag zoom box appeared with a short lag.
+Root cause: `GenericGraphicsView` forwarded every press/move/release to the `QGraphicsScene`, which
+hit-tests scene items. The layout `QGraphicsPixmapItem` used its default `MaskShape` (cost scales
+with the ~90M-pixel mask), and the macro `QGraphicsPathItem` tests its whole path (~29 ms for 17k
+rects even with `acceptedMouseButtons = NoButton`). The box was created/updated after that dispatch.
+
+Measured (offscreen): `scene.items()` on a 2500×1650 mask took 27 ms with `MaskShape` vs ~0 ms with
+`BoundingRectShape`; a 17k-rect path took ~29 ms; a heavy-scene `GenericGraphicsView` press is now
+~0.2 ms.
+
+Fix:
+- `LayoutView` sets `_pix_item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)`.
+- `GenericGraphicsView` treats the scene as display-only: mouse press/move/release, wheel, double-click
+  and context-menu events are handled without forwarding to the scene; `mousePressEvent` sets focus
+  and accepts the event. The zoom box is created on press and updated on move directly.
+- Added tests for the pixmap shape mode and for mouse events not reaching scene items; full suite
+  922 passed.

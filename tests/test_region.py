@@ -214,9 +214,14 @@ def test_region_view_columns_follow_schema_metrics(tmp_path):
     design, physical = _design_and_physical(tmp_path)
     region = RegionData(physical, design, _select(0, 0, 3, 3))
     view = view_for_region(region)
-    assert [c.label for c in view.columns] == [m.label for m in schema.STD_METRICS]
+    assert [c.label for c in view.columns] == \
+        [m.label for m in schema.metrics_for(False, "common")]
     with_macros = view_for_region(region, include_macros=True)
-    assert [c.label for c in with_macros.columns] == [m.label for m in schema.METRICS]
+    assert [c.label for c in with_macros.columns] == \
+        [m.label for m in schema.metrics_for(True, "common")]
+    power = view_for_region(region, group="power")
+    assert [c.label for c in power.columns] == \
+        [m.label for m in schema.metrics_for(False, "power")]
 
 
 def test_region_view_filters_roots_children_and_series(tmp_path):
@@ -258,3 +263,28 @@ def test_region_zero_area_box_does_not_divide_by_zero(tmp_path):
     got = region.stats("TOP")
     assert got["count"] == 1
     assert got["area"] == pytest.approx(0.0)
+
+def test_region_power_split_and_ratios_use_design_total(tmp_path):
+    design, physical = _design_and_physical(tmp_path)
+    full = RegionSelection(rect=(-10.0, -10.0, 30.0, 30.0),
+                           col0=0, row0=0, col1=4, row1=4)
+    region = RegionData(physical, design, full)
+    got = region.stats("TOP")
+    # TOP: edge C1 (comb) 6/5; SUB placed twice: a C1 (comb) 2/1 and b C2 (seq) 4/3
+    # each; m M1 (macro) 8/7.
+    assert got["comb_dynamic_power"] == pytest.approx(10.0)
+    assert got["comb_leakage_power"] == pytest.approx(7.0)
+    assert got["seq_dynamic_power"] == pytest.approx(8.0)
+    assert got["seq_leakage_power"] == pytest.approx(6.0)
+    assert got["clock_dynamic_power"] == pytest.approx(0.0)
+    assert got["macro_dynamic_power"] == pytest.approx(8.0)
+    assert got["macro_leakage_power"] == pytest.approx(7.0)
+
+    partial = RegionData(physical, design, _select(0, 0, 3, 3))
+    mv = partial.metric_values("TOP")
+    # Selection overlaps u1/a fully (2/1) and u1/b half (2/1.5): dyn 4, lk 2.5.
+    # Ratios stay shares of the full design total (dyn 26, lk 20, total 46).
+    assert mv["dyn_ratio"] == pytest.approx(4.0 / 26.0)
+    assert mv["lk_ratio"] == pytest.approx(2.5 / 20.0)
+    assert mv["total_ratio"] == pytest.approx(6.5 / 46.0)
+    assert mv["total_power"] == pytest.approx(6.5)
