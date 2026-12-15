@@ -341,6 +341,112 @@ def test_def_instance_info():
         assert entry["location_x"] >= 0.0 and entry["location_y"] >= 0.0
 
 
+def _reference_component_fields(line):
+    """The fields the reference regex reads from one component line, or None."""
+    from vlsi_viewer.parsers.DEF.compiledRe import CompiledRe
+
+    match = CompiledRe.re_component.search(line)
+    if not match:
+        return None
+    fields = match.groupdict()
+    if fields["pstatus"] == "UNPLACED":
+        x, y, orient = 0, 0, "N"
+    else:
+        if fields["x"] is None:
+            return "would-raise"
+        x, y, orient = int(fields["x"]), int(fields["y"]), fields["orient"]
+    return (fields["compName"], fields["modelName"], fields["source"],
+            fields["pstatus"], x, y, orient)
+
+
+def test_fast_component_parser_agrees_with_the_reference_regex():
+    """The split fast path may only return what the regex would have returned.
+
+    Every component line in the committed samples is checked, including the indented
+    OpenROAD/Nangate45 form; unusual lines must fall back (return None) so the regex keeps
+    its exact behaviour.
+    """
+    from vlsi_viewer.parsers.DEF.defParser import parse_component_line
+    from vlsi_viewer.parsers.DEF.compiledRe import CompiledRe
+
+    paths = [f"{SAMPLE}/core.def", "sample_data/metal/sub.def",
+             "sample_data/real/nangate45/gcd_nangate45.def"]
+    checked = 0
+    for path in paths:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.lstrip().startswith("- "):
+                    continue
+                reference = _reference_component_fields(line)
+                if reference is None or reference == "would-raise":
+                    continue
+                fast = parse_component_line(line)
+                if fast is not None:
+                    assert fast == reference, line
+                    checked += 1
+                else:
+                    # A canonical sample line should take the fast path; anything that
+                    # cannot must be genuinely unusual (see the variants below).
+                    assert "  " in line or "\t" in line or " + " not in line, line
+    assert checked > 10_000
+
+    # Variants the fast path must decline so the regex remains the authority.
+    unusual = [
+        "-  u1 C1 + PLACED ( 100 200 ) N ;\n",          # double space after '-'
+        "- u1 C1 + FIXED (  100 200 ) N ;\n",          # padded coords
+        "- u1 C1 + PLACED ( 100 200 ) NX ;\n",         # regex reads orient prefix
+        "- u1 C1 + SOURCE DIST+ PLACED ( 100 200 ) N ;\n",
+        "  - u1 C1 + PLACED ( 100 200 ) N ;\n",
+        "- u1 C1 + UNPLACED ;\n",
+    ]
+    for line in unusual:
+        fast = parse_component_line(line)
+        if fast is not None:
+            assert fast == _reference_component_fields(line), line
+
+    # The unusual whitespace forms fall back rather than being parsed differently.
+    assert parse_component_line("-  u1 C1 + PLACED ( 100 200 ) N ;\n") is None
+    assert parse_component_line("- u1 C1 + FIXED (  100 200 ) N ;\n") is None
+
+
+def test_component_sink_avoids_storing_components():
+    """A sink receives every accepted component and no DefComponent objects are kept."""
+    from vlsi_viewer.parsers import DefParser
+
+    seen = []
+    parser = DefParser(f"{SAMPLE}/core.def",
+                       component_sink=lambda *args: seen.append(args))
+    assert parser.getAllComponents() == []
+    assert len(seen) == 4822
+    plain = DefParser(f"{SAMPLE}/core.def")
+    expected = [tuple((c.comp_name, c.model_name, c.source, c.pstatus,
+                       c.pos_x, c.pos_y, c.orient))
+                for c in plain.getAllComponents()]
+    assert [entry[:7] for entry in seen] == expected
+    # The eighth field is the database unit read from UNITS.
+    assert {entry[7] for entry in seen} == {1000}
+
+
+def test_skip_components_still_parses_the_same_nets(tmp_path):
+    """The fast COMPONENTS skip must not change what the wiring pass reads."""
+    from vlsi_viewer.parsers import DefParser
+
+    text = DEF_HEAD.format(dbu=1000, n=2, body=(
+        "- u1 C1 + PLACED ( 100 0 ) N ;\n"
+        "- u2 C2 + PLACED ( 200 0 ) N ;\n"))
+    text = text.replace("END DESIGN", (
+        "NETS 1 ;\n"
+        "- n1 ( u1 A ) ( u2 A ) ;\n"
+        "END NETS\n"
+        "END DESIGN"))
+    path = _write(tmp_path, "skip.def", text)
+    normal = DefParser(path, parse_net=True, parse_specialnet=True)
+    skipped = DefParser(path, parse_net=True, parse_specialnet=True, skip_comp=True)
+    assert skipped.getAllComponents() == []
+    assert [(n.net_name, n.connect_pins) for n in skipped.getAllNets()] == \
+           [(n.net_name, n.connect_pins) for n in normal.getAllNets()]
+
+
 def test_def_coordinates_are_divided_by_db_unit(tmp_path):
     """A DEF at 2000 DB units per micron must not be scaled as if it were 1000."""
     body = "- u1 C1 + PLACED ( 1000 2000 ) N ;\n"

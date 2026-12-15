@@ -42,6 +42,70 @@ def _apply_spec(attrs, spec):
     return _coerce(attrs[spec.name], spec.type)
 
 
+def _instance_columns(instances):
+    """Build the instance columns directly -> ``(columns, has_power)``.
+
+    The per-row form called `_apply_spec` (and therefore `_coerce`) once per instance per
+    attribute and then let pandas transpose the row dicts. Here each column is built once,
+    skipping both the row dicts and the helper call for values already of the attribute's
+    type; values of any other type still go through `_coerce`, so the accepted inputs and
+    results are the same. ``has_power`` follows the raw values, where absence is still
+    distinguishable from a supplied 0.0.
+    """
+    keys = set()
+    for attrs in instances.values():
+        if isinstance(attrs, dict):
+            keys.update(attrs)
+    columns = {"leaf_instance_name": list(instances)}
+    attrs_values = instances.values()
+    has_power = False
+    for spec in schema.INSTANCE_ATTRS:
+        name = spec.name
+        if name not in keys:
+            continue                     # filled from the scalar default by the caller
+        default = spec.default
+        kind = spec.type
+        track_power = name in ("leakage_power", "dynamic_power")
+        values = []
+        append = values.append
+        if kind == "float":
+            for attrs in attrs_values:
+                if isinstance(attrs, dict):
+                    value = attrs.get(name)
+                    if value is not None:
+                        if track_power:
+                            has_power = True
+                        append(value if type(value) is float else _coerce(value, "float"))
+                        continue
+                append(default)
+        elif kind == "bool":
+            for attrs in attrs_values:
+                if isinstance(attrs, dict):
+                    value = attrs.get(name)
+                    if value is not None:
+                        append(value if type(value) is bool else _coerce(value, "bool"))
+                        continue
+                append(default)
+        elif kind == "int":
+            for attrs in attrs_values:
+                if isinstance(attrs, dict):
+                    value = attrs.get(name)
+                    if value is not None:
+                        append(value if type(value) is int else _coerce(value, "int"))
+                        continue
+                append(default)
+        else:
+            for attrs in attrs_values:
+                if isinstance(attrs, dict):
+                    value = attrs.get(name)
+                    if value is not None:
+                        append(value if type(value) is str else _coerce(value, "str"))
+                        continue
+                append(default)
+        columns[name] = values
+    return columns, has_power
+
+
 def _cast(df, specs):
     for spec in specs:
         if spec.name in df.columns:
@@ -111,19 +175,7 @@ def _block_from_data(data, label):
     if not isinstance(instances, dict):
         raise ValueError(f"'instances' must be a dict in {label}")
 
-    records = []
-    has_power = False
-    for leaf_name, attrs in instances.items():
-        # Power presence is only visible here: below, a missing attribute becomes its
-        # 0.0 default and is indistinguishable from a value somebody supplied.
-        if isinstance(attrs, dict) and (
-                attrs.get("leakage_power") is not None
-                or attrs.get("dynamic_power") is not None):
-            has_power = True
-        row = {"leaf_instance_name": leaf_name}
-        for spec in schema.INSTANCE_ATTRS:
-            row[spec.name] = _apply_spec(attrs, spec)
-        records.append(row)
+    columns, has_power = _instance_columns(instances)
 
     # Placement values written by the power fill (or authored in the file): power attrs for
     # one placement of a block, keyed by the absolute hierarchy path. Normalize to floats
@@ -142,7 +194,15 @@ def _block_from_data(data, label):
             power_overrides[str(path)] = values
     has_power = has_power or bool(power_overrides)
 
-    df = pd.DataFrame(records, columns=["leaf_instance_name"] + [s.name for s in schema.INSTANCE_ATTRS])
+    names = ["leaf_instance_name"] + [s.name for s in schema.INSTANCE_ATTRS]
+    if instances:
+        df = pd.DataFrame(columns)
+        for spec in schema.INSTANCE_ATTRS:
+            if spec.name not in columns:
+                df[spec.name] = spec.default
+        df = df[names]
+    else:
+        df = pd.DataFrame(columns=names)
     _cast(df, schema.INSTANCE_ATTRS)
     df.attrs["has_power"] = has_power
     df.attrs["power_overrides"] = power_overrides

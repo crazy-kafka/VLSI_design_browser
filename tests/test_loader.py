@@ -4,6 +4,7 @@ import os
 import pandas as pd
 import pytest
 
+from vlsi_viewer import schema
 from vlsi_viewer.loader import load_block, load_cell_info
 
 
@@ -117,3 +118,41 @@ def test_load_block_records_whether_power_was_supplied(tmp_path):
     assert attrs({"a": {"cell_name": "C", "dynamic_power": 1.5}})["has_power"]
     assert not attrs({"a": {"cell_name": "C"}})["has_power"]
     assert not attrs({"a": {"cell_name": "C", "leakage_power": None}})["has_power"]
+
+
+def test_load_block_column_path_keeps_coercion_and_empty_table(tmp_path):
+    """The column builder must match `_apply_spec` for odd values and an empty block."""
+    path = tmp_path / "mixed.json"
+    path.write_text(json.dumps({
+        "top_name": "T",
+        "instances": {
+            "a": {"cell_name": "C1", "is_physical_only": "false",
+                  "leakage_power": "0", "location_x": "2.5", "orient": 7},
+            "b": {"cell_name": "C2", "is_physical_only": "1",
+                  "dynamic_power": 0.0, "location_x": 3},
+            "c": None,
+            "d": {"cell_name": "C4", "leakage_power": None},
+        },
+    }))
+    df = load_block(str(path))[1]
+    assert list(df["leaf_instance_name"]) == ["a", "b", "c", "d"]
+    assert list(df["is_physical_only"]) == [False, True, False, False]
+    assert list(df["location_x"]) == [2.5, 3.0, 0.0, 0.0]
+    assert list(df["orient"]) == ["7", "", "", ""]
+    assert list(df["leakage_power"]) == [0.0, 0.0, 0.0, 0.0]
+    assert df["is_physical_only"].dtype == bool
+    assert df["location_x"].dtype.kind == "f"
+    assert df["leakage_power"].dtype.kind == "f"
+    assert df.attrs["has_power"] is True
+
+    empty = tmp_path / "empty.json"
+    empty.write_text(json.dumps({"top_name": "T", "instances": {}}))
+    name, edf, boundary = load_block(str(empty))
+    assert name == "T" and len(edf) == 0 and boundary is None
+    assert list(edf.columns) == ["leaf_instance_name"] + \
+        [spec.name for spec in schema.INSTANCE_ATTRS]
+    assert edf["is_physical_only"].dtype == bool
+    assert edf["location_x"].dtype.kind == "f"
+    assert str(edf["cell_name"].dtype) == "object"
+    assert not edf.attrs["has_power"]
+

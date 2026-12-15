@@ -111,7 +111,8 @@ deferred and listed at the end.
 
 ### Deferred data-path findings (not fixed in this pass)
 
-- `loader.py` per-instance Python row/attr coercion (vectorize column-wise).
+- `loader.py` per-instance Python row/attr coercion (vectorize column-wise). — done in
+  [def_parsing_review.md](def_parsing_review.md) along with the DEF component fast path.
 - `physical.walk` builds 11 Python lists + `argsort` of an object path array (10M
   instances: time/memory); `HierarchyAssembler._child_frames` rescans every block's full
   table via `itertuples` per placement and recomputes `boundary_bounds` /

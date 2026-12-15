@@ -217,7 +217,7 @@ def _read_head(path, limit: int = 65536) -> str:
         return ""
 
 
-def _is_filler_instance(comp, cells=None) -> bool:
+def _is_filler(comp_name, model_name, source, cells=None) -> bool:
     """Whether a DEF component is filler and must be dropped.
 
     Two rules: (1) the LEF master starts with ``FILL``; (2) the instance's own leaf
@@ -229,13 +229,18 @@ def _is_filler_instance(comp, cells=None) -> bool:
     in for the flag, so callers that have no cell table (``metal.py``) still apply rule 2
     to DCAP/TAP/... masters.
     """
-    model = str(comp.model_name)
-    if model.upper().startswith(FILL_PREFIX):
+    model = model_name if type(model_name) is str else str(model_name)
+    if model and (model[0] == "F" or model[0] == "f") and \
+            model[:len(FILL_PREFIX)].upper() == FILL_PREFIX:
         return True
-    leaf = str(comp.comp_name).rsplit("/", 1)[-1]
-    if not leaf.upper().startswith(FILL_PREFIX):
+    name = comp_name if type(comp_name) is str else str(comp_name)
+    cut = name.rfind("/")
+    leaf = name[cut + 1:] if cut >= 0 else name
+    if not leaf or (leaf[0] != "F" and leaf[0] != "f"):
         return False
-    if (comp.source or "").upper() == "DIST":
+    if leaf[:len(FILL_PREFIX)].upper() != FILL_PREFIX:
+        return False
+    if (source or "").upper() == "DIST":
         return True
     attrs = (cells or {}).get(model)
     if attrs is None:
@@ -253,14 +258,34 @@ def instance_info_from_def(def_path, top=None, cells=None) -> dict:
     ``cells`` is the ``cell_info_from_lef`` table. Only its ``is_physical_only`` flag is
     read, to decide whether a ``FILL*`` instance is physical-only filler; when it is
     omitted the cell-name heuristic stands in for the flag, so callers without a LEF
-    table keep working. See ``_is_filler_instance`` for the two drop rules.
+    table keep working. See ``_is_filler`` for the two drop rules.
 
     DEF carries no power data, so ``leakage_power``/``dynamic_power`` are left out and
     the loader defaults them to 0.0 - the leakage and dynamic heat maps come out empty.
     """
     from .DEF import DefParser
 
-    parser = DefParser(def_path)
+    instances = {}
+    counts = [0, 0, 0]          # parsed components, dropped filler, skipped unplaced
+
+    def sink(comp_name, model_name, source, pstatus, x, y, orient, db_unit):
+        counts[0] += 1
+        if _is_filler(comp_name, model_name, source, cells):
+            counts[1] += 1
+            return
+        if pstatus == "UNPLACED":
+            # Kept at (0, 0) by the parser, which would pile every unplaced instance
+            # onto the die origin in physical mode.
+            counts[2] += 1
+            return
+        instances[comp_name] = {
+            "cell_name": str(model_name),
+            "location_x": x / db_unit,
+            "location_y": y / db_unit,
+            "orient": orient,
+        }
+
+    parser = DefParser(def_path, component_sink=sink)
     db_unit = parser.dbUnit()
     head = _read_head(def_path)
     if not re.search(r"UNITS\s+DISTANCE\s+MICRONS", head):
@@ -268,37 +293,18 @@ def instance_info_from_def(def_path, top=None, cells=None) -> dict:
                        "units per micron, which may scale the design incorrectly",
                        def_path, db_unit)
 
-    components = parser.getAllComponents()
+    parsed, dropped_fill, unplaced = counts
     declared = re.search(r"COMPONENTS\s+(\d+)\s*;", head)
-    if declared and int(declared.group(1)) != len(components):
+    if declared and int(declared.group(1)) != parsed:
         # DefParser reads one line at a time, so a component statement wrapped over
         # several lines is dropped silently.
         logger.warning("%s declares %s components but %d were parsed; wrapped "
                        "component statements may have been skipped",
-                       def_path, declared.group(1), len(components))
+                       def_path, declared.group(1), parsed)
 
     name = top or parser.designName or ""
     if not name:
         raise ValueError(f"DEF {def_path} has no DESIGN name; pass --top")
-
-    instances = {}
-    dropped_fill = unplaced = 0
-    for comp in components:
-        if _is_filler_instance(comp, cells):
-            dropped_fill += 1
-            continue
-        model = str(comp.model_name)
-        if str(comp.pstatus).upper() == "UNPLACED":
-            # Kept at (0, 0) by the parser, which would pile every unplaced instance
-            # onto the die origin in physical mode.
-            unplaced += 1
-            continue
-        instances[comp.comp_name] = {
-            "cell_name": model,
-            "location_x": comp.pos_x / db_unit,
-            "location_y": comp.pos_y / db_unit,
-            "orient": comp.orient,
-        }
 
     boundary = [[x / db_unit, y / db_unit] for x, y in parser.shape()]
     logger.info("def: %s -> %d instance(s) (dropped %d filler, skipped %d unplaced), "

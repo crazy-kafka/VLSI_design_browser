@@ -134,6 +134,7 @@ under `metal/`.
 | [pooled_cancel.md](performance/pooled_cancel.md) | Cross-process cancel/^C for `--jobs`; fixes `thread_error.md` (Phase 19). | historical |
 | [pooled_reader_stride.md](performance/pooled_reader_stride.md) | Workers read only their stride; the final `--jobs` blocker (Phase 21). | historical |
 | [mode_performance_review.md](performance/mode_performance_review.md) | Cross-mode performance review and hot-path fix plan (UI, startup, metrics). | current |
+| [def_parsing_review.md](performance/def_parsing_review.md) | DEF component parsing review across modes; fast shared parse/convert/load pipeline. | current |
 
 ## Sample data (`samples/`)
 

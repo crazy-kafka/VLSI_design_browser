@@ -41,6 +41,69 @@ def _with_lookahead(forms: Iterable) -> Iterable:
 _SECTION_PROGRESS = {"NETS": ("n_nets", "declared_nets"),
                      "SPECIALNETS": ("n_special_nets", "declared_special_nets")}
 
+_COMPONENT_PSTATUS = frozenset(("FIXED", "COVER", "PLACED", "UNPLACED"))
+_COMPONENT_SOURCES = frozenset(("NETLIST", "DIST", "USER", "TIMING"))
+_COMPONENT_ORIENTS = frozenset(("N", "S", "W", "E", "FN", "FS", "FW", "FE"))
+
+
+def parse_component_line(line: str):
+    """Fast fields for a canonical DEF component line, or ``None`` to use the regex.
+
+    Handles only the common single-space form the reference regex accepts unchanged:
+
+    ``- name model [+ SOURCE type] + FIXED|COVER|PLACED ( x y ) orient``
+    ``- name model [+ SOURCE type] + UNPLACED``
+
+    Everything else (padded whitespace, extra clauses, unusual placement forms, lines that
+    embed a component) returns ``None`` so :data:`CompiledRe.re_component` stays the
+    authority for what is accepted. The return value is
+    ``(comp_name, model_name, source, pstatus, x, y, orient)``, with the same defaults the
+    parser applies to ``UNPLACED``; coordinates are database units (not yet scaled).
+    """
+    text = line.lstrip()
+    if not text.startswith("- ") or "  " in text or "\t" in text:
+        return None
+    tokens = text.split()
+    count = len(tokens)
+    if count < 5 or tokens[3] != "+":
+        return None
+    idx = 4
+    source = None
+    if tokens[idx] == "SOURCE":
+        idx += 1
+        if idx >= count or tokens[idx] not in _COMPONENT_SOURCES:
+            return None
+        source = tokens[idx]
+        idx += 1
+        if idx >= count or tokens[idx] != "+":
+            return None
+        idx += 1
+    if idx >= count:
+        return None
+    pstatus = tokens[idx]
+    if pstatus not in _COMPONENT_PSTATUS:
+        return None
+    if pstatus == "UNPLACED":
+        return tokens[1], tokens[2], source, pstatus, 0, 0, "N"
+    idx += 1
+    if idx + 4 >= count:
+        return None
+    if tokens[idx] != "(" or tokens[idx + 3] != ")":
+        return None
+    tx, ty = tokens[idx + 1], tokens[idx + 2]
+    try:
+        x = int(tx)
+        y = int(ty)
+    except ValueError:
+        return None
+    # `int()` accepts '+' and '_' where the reference regex (`-?\d+`) does not.
+    if tx[0] == "+" or ty[0] == "+" or "_" in tx or "_" in ty:
+        return None
+    orient = tokens[idx + 4]
+    if orient not in _COMPONENT_ORIENTS:
+        return None
+    return tokens[1], tokens[2], source, pstatus, x, y, orient
+
 
 class DefParser:
 
@@ -53,7 +116,7 @@ class DefParser:
     IGNORE_FILLER = False
     IGNORE_COVER = False
 
-    def __init__(self, def_file: AnyStr, skip_comp=False, parse_pin=False, batch_mode=False, parse_net=False, parse_blockage=False, parse_specialnet=False, parse_ndr=True, sink=None, cancel=None, lines=None, puts=None):
+    def __init__(self, def_file: AnyStr, skip_comp=False, parse_pin=False, batch_mode=False, parse_net=False, parse_blockage=False, parse_specialnet=False, parse_ndr=True, sink=None, cancel=None, lines=None, puts=None, component_sink=None):
         # Every progress line the parser writes goes through `puts`, so a caller that has to tell
         # its lines apart from another process's - the pooled metal path, where eight workers
         # share one stdout - supplies its own. Without one this is what it has always been.
@@ -71,6 +134,11 @@ class DefParser:
         # so a design with 10^8 wire segments never has to fit in memory. Without a sink
         # the nets accumulate in `self.__nets`, which is what the existing callers expect.
         self.sink = sink
+        # When set, each accepted component is handed to `component_sink` as
+        # `(comp_name, model_name, source, pstatus, x, y, orient, db_unit)` and no
+        # DefComponent is allocated or stored. Without one the parser keeps its existing
+        # component table for `getAllComponents()`/`getComponent()`.
+        self.component_sink = component_sink
 
         # Called once per heartbeat; returning True abandons the parse (see `__count_line`).
         # A callable rather than a flag so the caller keeps ownership of the policy - and a
@@ -165,8 +233,6 @@ class DefParser:
             'SPECIALNETS': self.__extractSpecialNets,
             'NETS': self.__extractNets
         }
-        if self.skip_comp:
-            del func_dict['COMPONENTS']
         if self.parse_pin is False:
             del func_dict['PINS']
         if self.parse_blockage is False:
@@ -177,6 +243,14 @@ class DefParser:
             del func_dict['NETS']
         if self.parse_ndr is False:
             del func_dict['NONDEFAULTRULES']
+        if self.skip_comp:
+            # Only worth keeping as a fast skipper when a later section is still read; when
+            # COMPONENTS would be the last section, dropping it preserves the old early stop.
+            if any(key in func_dict for key in
+                   ('PINS', 'BLOCKAGES', 'SPECIALNETS', 'NETS')):
+                func_dict['COMPONENTS'] = self.__skipComponents
+            else:
+                del func_dict['COMPONENTS']
         last_type = list(func_dict.keys())[-1]
         while True:
             line = self.fetchLine_method()
@@ -266,41 +340,59 @@ class DefParser:
                 int(match_dict['step']), mask, num_tracks))
 
     def __extractComponents(self, line: AnyStr):
+        fetch = self.fetchLine_method
+        parse = parse_component_line
+        accept = self.__acceptComponent
         while True:
-            if not line or CompiledRe.re_end_component.search(line):
+            if not line or 'END COMPONENTS' in line:
                 break
             if self.skip_comp is False:
-                match = CompiledRe.re_component.search(line)
-                if match:
-                    match_dict = match.groupdict()
-                    if match_dict['pstatus'] == 'UNPLACED':
-                        match_dict['x'] = 0
-                        match_dict['y'] = 0
-                        match_dict['orient'] = 'N'
-                    else:
-                        match_dict['x'] = int(match_dict['x'])
-                        match_dict['y'] = int(match_dict['y'])
-                    component = DefComponent(
-                        comp_name=match_dict['compName'],
-                        model_name=match_dict['modelName'],
-                        source=match_dict['source'],
-                        pstatus=match_dict['pstatus'],
-                        x=match_dict['x'],
-                        y=match_dict['y'],
-                        orient=match_dict['orient']
-                    )
-                    if self.__compFilter(component):
-                        self.__components[component.comp_name] = component
+                fields = parse(line)
+                if fields is None:
+                    match = CompiledRe.re_component.search(line)
+                    if match:
+                        match_dict = match.groupdict()
+                        if match_dict['pstatus'] == 'UNPLACED':
+                            match_dict['x'] = 0
+                            match_dict['y'] = 0
+                            match_dict['orient'] = 'N'
+                        else:
+                            match_dict['x'] = int(match_dict['x'])
+                            match_dict['y'] = int(match_dict['y'])
+                        fields = (match_dict['compName'], match_dict['modelName'],
+                                  match_dict['source'], match_dict['pstatus'],
+                                  match_dict['x'], match_dict['y'],
+                                  match_dict['orient'])
+                if fields is not None:
+                    accept(*fields)
+            line = fetch()
+
+    def __acceptComponent(self, comp_name, model_name, source, pstatus, x, y, orient):
+        if (self.IGNORE_PHY or self.IGNORE_FILLER) and \
+                not self.__compFilter(model_name, source, pstatus):
+            return
+        if self.component_sink is not None:
+            self.component_sink(comp_name, model_name, source, pstatus,
+                                x, y, orient, self.__db_unit)
+            return
+        self.__components[comp_name] = DefComponent(
+            comp_name=comp_name, model_name=model_name, source=source,
+            pstatus=pstatus, x=x, y=y, orient=orient)
+
+    def __skipComponents(self, line: AnyStr):
+        """Consume COMPONENTS without matching/dispatching each line (metal pass 2)."""
+        while True:
+            if not line or 'END COMPONENTS' in line:
+                break
             line = self.fetchLine_method()
 
-    def __compFilter(self, comp: DefComponent) -> bool:
+    def __compFilter(self, model_name, source, pstatus) -> bool:
         flag = True
-        model = comp.model_name
-        if self.IGNORE_PHY is True and comp.source == 'DIST':
+        if self.IGNORE_PHY is True and source == 'DIST':
             flag = False
-        if self.IGNORE_FILLER is True and (model.startswith('FILL') or model.startswith('DCAP') or model.startswith('GDCAP')):
+        if self.IGNORE_FILLER is True and (model_name.startswith('FILL') or model_name.startswith('DCAP') or model_name.startswith('GDCAP')):
             flag = False
-        if self.IGNORE_PHY is True and comp.pstatus == 'COVER':
+        if self.IGNORE_PHY is True and pstatus == 'COVER':
             flag = False
         return flag
 
