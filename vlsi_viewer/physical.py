@@ -6,6 +6,7 @@ of N/S/W/E/FN/FS/FW/FE. Nested sub-block instances are composed through their
 placement frame using :mod:`vlsi_viewer.coordinateProcess`.
 """
 import contextlib
+import json
 import logging
 import threading
 import time
@@ -13,7 +14,7 @@ from collections import OrderedDict
 
 import numpy as np
 
-from . import config, raster_contour, schema
+from . import config, instance_groups as ig, raster_contour, schema
 from .assembly import (HierarchyAssembler, _ORIENT_MATRIX, boundary_bounds,
                        placement_origin)
 from .coordinateProcess import CoordinateProcess, Orient
@@ -64,8 +65,8 @@ class PhysicalData:
         # (N,) bool. These boxes exist only for the density grid, so every other
         # surface (contour, Density%, power maps) masks them out.
         self._is_phys_only = is_phys_only
-        self._leak = leak                      # (N,) float32
-        self._dyn = dyn                        # (N,) float32
+        self._leak = leak                      # (N,) float64 (exact for matching)
+        self._dyn = dyn                        # (N,) float64 (exact for matching)
         self._leaf_paths = leaf_paths          # (N,) object array, sorted lexicographically
         self.contour_gap = contour_gap
         self.contour_backend = contour_backend  # "pixel" | "exact" | "none"
@@ -107,6 +108,9 @@ class PhysicalData:
         # needs them to reproduce the hierarchy metrics from the box slices.
         self._cell_codes = None
         self._cell_attrs = None
+        # Instance-group matching over boxes (highlight): built lazily.
+        self._group_view = None
+        self._group_mask_cache = {}
 
     @property
     def has_pins(self) -> bool:
@@ -162,6 +166,33 @@ class PhysicalData:
         they must not reach the contour or the Density% metric.
         """
         return np.array(self._boxes_for_slice(self._slice_for(path)), copy=True)
+
+    def _group_instance_view(self):
+        """Box-level InstanceView used by the shared instance-group matcher."""
+        if self._group_view is None:
+            if self._cell_codes is None or self._cell_attrs is None:
+                raise RuntimeError(
+                    "PhysicalData has no cell metadata; rebuild with build_physical")
+            from .instance_groups import InstanceView
+            self._group_view = InstanceView(
+                self._leaf_paths, self._cell_codes, self._cell_attrs,
+                self._dyn.astype(np.float64), self._leak.astype(np.float64),
+                ~self._is_phys_only)
+        return self._group_view
+
+    def group_mask(self, group):
+        """Boolean mask over boxes: members of ``group`` that are logic instances.
+
+        Cached by the group's match predicate, so editing a group (or using a
+        different group with the same match) never reuses a stale population.
+        """
+        key = json.dumps(list(group.match), sort_keys=True, separators=(",", ":"))
+        cached = self._group_mask_cache.get(key)
+        if cached is None:
+            from .instance_groups import match_mask
+            cached = match_mask(group, self._group_instance_view())
+            self._group_mask_cache[key] = cached
+        return cached
 
     @contextlib.contextmanager
     def _product_lock(self, key):
@@ -420,13 +451,13 @@ def _pin_offsets(sizes_x, sizes_y):
 def _cell_attr_arrays(cells):
     """Cell attributes indexed by the same code as ``PhysicalData._cell_codes``.
 
-    ``metrics._flatten`` reads the library's ``area``, register bits and cell-class
-    flags for each counted leaf; the region tree carries the same facts as small
-    arrays so a selected box can be aggregated without retaining a second leaf frame.
+    Carries every matchable group attribute (plus the legacy compact keys used by
+    earlier region code) as small arrays, so a selected box can be evaluated by
+    the shared instance-group matcher without retaining a leaf table.
     """
     reg_bits = np.where(cells["is_register_cell"].to_numpy(dtype=bool),
                         cells["register_bit_count"].to_numpy(dtype=np.float64), 0.0)
-    return {
+    out = {
         "area": cells["area"].to_numpy(dtype=np.float64),
         "reg_bits": reg_bits,
         "mb_bits": np.where(reg_bits > 1, reg_bits, 0.0),
@@ -438,6 +469,19 @@ def _cell_attr_arrays(cells):
         "is_clock": cells["is_clock_cell"].to_numpy(dtype=bool),
         "is_icg": cells["is_integrated_clock_gating_cell"].to_numpy(dtype=bool),
     }
+    for spec in ig.GROUP_ATTRS.values():
+        if spec.name in ("instance_name", "cell_name",
+                         "dynamic_power", "leakage_power"):
+            continue
+        col = cells[spec.name]
+        if spec.dtype == "bool":
+            out[spec.name] = col.to_numpy(dtype=bool)
+        elif spec.dtype == "int":
+            out[spec.name] = col.to_numpy(dtype=np.int64)
+        else:
+            out[spec.name] = col.to_numpy(dtype=np.float64)
+    out["cell_name"] = cells.index.to_numpy(dtype=object)
+    return out
 
 
 def _pin_table(cells, pins):
@@ -715,8 +759,8 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
 
     # Compact arrays, sorted by leaf path so each hierarchy's boxes are a slice.
     geom = np.column_stack([_xs0, _ys0, _xs1, _ys1]).astype(np.float32)
-    leak = np.asarray(_leaks, dtype=np.float32)
-    dyn = np.asarray(_dyns, dtype=np.float32)
+    leak = np.asarray(_leaks, dtype=np.float64)
+    dyn = np.asarray(_dyns, dtype=np.float64)
     is_ulvt = np.asarray(_ulvts, dtype=bool)
     is_macro = np.asarray(_macros, dtype=bool)
     is_bi = np.asarray(_bis, dtype=bool)

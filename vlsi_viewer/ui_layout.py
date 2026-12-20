@@ -1,4 +1,5 @@
 """Layout view: 2-D heat map + boundary outlines, driven by GenericGraphicsView."""
+import json
 from collections import OrderedDict
 
 from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
@@ -137,6 +138,7 @@ class LayoutView(QWidget):
         self._shadow_ready_token = None
         self._heat_pixmap_cache = OrderedDict()
         self._highlights = []            # [(path, QColor)], depth-sorted
+        self._group_highlights = []      # [(InstanceGroupDef, QColor)], list order
         self._highlight_macro_items = []
         self._macro_items_key = None
         self._non_macro_mask = (
@@ -418,19 +420,22 @@ class LayoutView(QWidget):
         self._view.scene().addItem(item)
         return item
 
-    def set_highlights(self, highlights):
-        """Recolour the given ``(path, QColor)`` hierarchies in the Layout map.
+    def set_highlights(self, highlights, group_highlights=()):
+        """Recolour hierarchies and instance groups in the Layout map.
 
-        Deeper paths are painted last so a nested highlight wins over its parent.
-        An equal configuration is a no-op, which keeps the cached pixmap object.
-        The composite itself runs on a background worker; the previous map stays up
-        until the new one is ready.
+        ``highlights`` are ``(path, QColor)`` hierarchies, deeper paths painted
+        last so a nested highlight wins. ``group_highlights`` are
+        ``(InstanceGroupDef, QColor)`` pairs painted after the hierarchy
+        highlights in list order (later wins). An equal configuration is a
+        no-op, which keeps the cached pixmap object.
         """
         new = [(str(path), QColor(color)) for path, color in highlights]
         new.sort(key=lambda item: item[0].count("/"))
-        if new == self._highlights:
+        new_groups = [(group, QColor(color)) for group, color in group_highlights]
+        if new == self._highlights and new_groups == self._group_highlights:
             return
         self._highlights = new
+        self._group_highlights = new_groups
         self._shadow_token += 1
         self._shadow_pixmap_cache = None
         self._shadow_ready_token = None
@@ -448,12 +453,19 @@ class LayoutView(QWidget):
         self._highlight_macro_items = []
 
     def _ensure_highlight_macro_items(self):
-        """One overlay per highlighted hierarchy that contains hard macros.
+        """One overlay per highlighted hierarchy/group that contains hard macros.
 
         Built only while the Layout map is shown; a highlight edited over a heat map
-        waits until the map is switched back.
+        waits until the map is switched back. Group selections append after the
+        hierarchy overlays so the same ordering as the standard-cell layers holds.
         """
-        key = tuple((path, color.rgb()) for path, color in self._highlights)
+        key = (
+            tuple((path, color.rgb()) for path, color in self._highlights),
+            tuple((group.name,
+                   json.dumps(list(group.match), sort_keys=True, separators=(",", ":")),
+                   color.rgb())
+                  for group, color in self._group_highlights),
+        )
         if key == self._macro_items_key:
             return
         self._macro_items_key = key
@@ -461,12 +473,11 @@ class LayoutView(QWidget):
         if self._non_macro_mask is None:
             return
         scene = self._view.scene()
-        for path, color in self._highlights:
-            sl = self._physical._slice_for(path)
-            boxes = self._physical._geom[sl][self._physical._is_macro[sl]]
+
+        def add_overlay(boxes, color):
             path_geom = self._path_for_boxes(boxes)
             if path_geom is None:
-                continue
+                return
             item = QGraphicsPathItem(path_geom)
             brush = QColor(color)
             brush.setAlpha(235)
@@ -480,11 +491,23 @@ class LayoutView(QWidget):
             scene.addItem(item)
             self._highlight_macro_items.append(item)
 
+        for path, color in self._highlights:
+            sl = self._physical._slice_for(path)
+            add_overlay(self._physical._geom[sl][self._physical._is_macro[sl]], color)
+        for group, color in self._group_highlights:
+            mask = self._physical.group_mask(group) & self._physical._is_macro
+            if mask.any():
+                add_overlay(self._physical._geom[mask], color)
+
     def _highlight_layers(self):
         layers = []
         for path, color in self._highlights:
             sl = self._physical._slice_for(path)
             layers.append((sl.start, sl.stop, int(color.rgb()) | 0xFF000000))
+        for group, color in self._group_highlights:
+            mask = self._physical.group_mask(group)
+            if mask.any():
+                layers.append((mask, int(color.rgb()) | 0xFF000000))
         return layers
 
     def _shadow_pixmap(self):
@@ -493,7 +516,7 @@ class LayoutView(QWidget):
                 and self._shadow_pixmap_cache is not None):
             return self._shadow_pixmap_cache
         mask = self._physical._layout_mask
-        if self._highlights:
+        if self._highlights or self._group_highlights:
             argb = composite_shadow(
                 mask, self._physical._geom, self._non_macro_mask,
                 self._physical.extent, self._physical._layout_pixel,

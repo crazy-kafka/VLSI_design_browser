@@ -10,7 +10,8 @@ from PyQt5.QtWidgets import QApplication
 
 from vlsi_viewer.ui_highlight import (
     PRESET_COLORS, HighlightPanel, canonical_path, highlight_config_text,
-    parse_highlight_config, read_highlight_config, write_highlight_config,
+    parse_highlight_config, parse_highlight_document, read_highlight_config,
+    read_highlight_document, write_highlight_config, write_highlight_document,
 )
 
 
@@ -213,3 +214,115 @@ def test_tree_copy_full_name_uses_the_display_name(app, design):
     menu = tree._build_context_menu("TOP/MACROA/UNIT1")
     next(a for a in menu.actions() if a.text() == "Copy full name").trigger()
     assert QApplication.clipboard().text() == "MACROA/UNIT1"
+
+
+# ---------------------------------------------------------------------------
+# Instance-group highlights
+# ---------------------------------------------------------------------------
+
+def _groups():
+    from vlsi_viewer import instance_groups as ig
+    return [
+        ig.InstanceGroupDef("B/I", ({"is_buffer": True}, {"is_inverter": True})),
+        ig.InstanceGroupDef("Macro", ({"is_macro": True},)),
+    ]
+
+
+def test_highlight_document_parses_legacy_and_nested_forms():
+    legacy = {"UNIT2": "red"}
+    hier, groups = parse_highlight_document(legacy, "TOP")
+    assert set(hier) == {"TOP/UNIT2"} and groups == {}
+
+    data = {
+        "hierarchies": {"UNIT2": "#ff0000"},
+        "instance_groups": {"B/I": "#00ff00"},
+    }
+    hier, groups = parse_highlight_document(data, "TOP")
+    assert hier["TOP/UNIT2"].name() == "#ff0000"
+    assert groups["B/I"].name() == "#00ff00"
+    assert groups["B/I"].alpha() == 255
+
+    with pytest.raises(ValueError):
+        parse_highlight_document({"instance_groups": {"B/I": "nope"}}, "TOP")
+    with pytest.raises(ValueError):
+        parse_highlight_document({"other": {}}, "TOP")
+
+
+def test_highlight_document_round_trip_and_legacy_flat_when_no_groups(tmp_path):
+    mapping = {"TOP/UNIT2": QColor("red")}
+    groups = {"B/I": QColor("#00ff00")}
+    text = highlight_config_text(mapping, groups)
+    data = json.loads(text)
+    assert data == {
+        "hierarchies": {"TOP/UNIT2": "#ff0000"},
+        "instance_groups": {"B/I": "#00ff00"},
+    }
+    path = tmp_path / "hl_groups.json"
+    write_highlight_document(path, mapping, groups)
+    got_h, got_g = read_highlight_document(path, "TOP")
+    assert got_h["TOP/UNIT2"].name() == "#ff0000"
+    assert got_g["B/I"].name() == "#00ff00"
+
+    # Without group highlights the legacy flat object is kept.
+    assert json.loads(highlight_config_text(mapping)) == {"TOP/UNIT2": "#ff0000"}
+
+
+def test_panel_group_rows_emit_checked_groups_and_preserve_state(app):
+    panel = HighlightPanel("TOP")
+    panel.set_group_defs(_groups())
+    rows = panel._group_rows
+    assert [r.check.text() for r in rows] == ["B/I", "Macro"]
+    assert all(not r.check.isChecked() for r in rows)
+    assert panel.group_highlights() == {}
+
+    emitted = []
+    panel.groups_changed.connect(emitted.append)
+    rows[0].check.setChecked(True)
+    assert list(emitted[-1]) == ["B/I"]
+    assert emitted[-1]["B/I"].name() == PRESET_COLORS[0]
+
+    # set_group_highlights is silent and only touches known group names.
+    panel.set_group_highlights({"Macro": QColor("blue"), "Unknown": QColor("red")})
+    assert list(panel.group_highlights()) == ["Macro"]
+    assert panel.group_highlights()["Macro"].name() == "#0000ff"
+
+    # Sync with changed definitions preserves checked/colour for surviving names.
+    definitions = _groups()
+    panel.set_group_defs([definitions[1],
+                          definitions[0]])
+    assert [r.check.text() for r in panel._group_rows] == ["Macro", "B/I"]
+    assert panel.group_highlights()["Macro"].name() == "#0000ff"
+    assert panel._group_rows[0].check.isChecked()
+
+    # Removing a checked group drops it from the emitted map.
+    panel.set_group_defs([definitions[0]])
+    assert list(panel.group_highlights()) == []
+    assert emitted[-1] == {}
+
+
+def test_panel_dumps_and_loads_group_highlights(app, tmp_path):
+    panel = HighlightPanel("TOP")
+    panel.highlight_path("UNIT2", QColor("red"))
+    panel.set_group_defs(_groups())
+    panel._group_rows[0].check.setChecked(True)
+    path = tmp_path / "hl.json"
+    panel.dump_to(path)
+    data = json.loads(path.read_text())
+    assert data["hierarchies"] == {"TOP/UNIT2": "#ff0000"}
+    assert data["instance_groups"] == {"B/I": panel._group_rows[0].color.name()}
+
+    other = HighlightPanel("TOP")
+    other.set_group_defs(_groups())
+    other.load_from(path)
+    assert other.highlights()["TOP/UNIT2"].name() == "#ff0000"
+    assert list(other.group_highlights()) == ["B/I"]
+    assert other.group_highlights()["B/I"].name() == data["instance_groups"]["B/I"]
+
+    # Unknown group names in the file are ignored.
+    unknown = tmp_path / "unknown.json"
+    unknown.write_text(json.dumps({
+        "hierarchies": {}, "instance_groups": {"Nope": "#0000ff"}}))
+    third = HighlightPanel("TOP")
+    third.set_group_defs(_groups())
+    third.load_from(unknown)
+    assert third.group_highlights() == {}

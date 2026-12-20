@@ -1,40 +1,23 @@
-"""Hierarchy construction, filtering, flatten aggregation, and persistence."""
+"""Hierarchy construction, group-based metric evaluation, and persistence."""
 import hashlib
+import json
 import logging
 import os
 import pickle
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 
 from . import config, schema
+from . import instance_groups as ig
+from .instance_groups import InstanceView
 from .loader import load_block, load_cell_info
 
 logger = logging.getLogger(__name__)
 
-# Raw aggregate columns computed per hierarchy node (flattened over descendants).
-RAW_COLS = [
-    "count", "area", "ulvt_area", "reg_bits", "mb_bits",
-    "d1d2_count", "bi_count", "bi_area", "pul_count", "ckb_count", "icg_count",
-    "macro_count", "macro_area", "leakage_power", "dynamic_power",
-    "bi_dynamic_power",
-    "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
-    "macro_dynamic_power", "comb_leakage_power", "seq_leakage_power",
-    "clock_leakage_power", "macro_leakage_power",
-]
-_COUNT_COLS = ["count", "d1d2_count", "bi_count", "pul_count", "ckb_count",
-               "icg_count", "macro_count"]
-_STD_COLS = ["count", "area", "ulvt_area", "reg_bits", "mb_bits",
-             "d1d2_count", "bi_count", "bi_area", "pul_count", "ckb_count", "icg_count"]
-_MACRO_COLS = ["macro_count", "macro_area"]
-_POWER_COLS = [
-    "leakage_power", "dynamic_power", "bi_dynamic_power",
-    "comb_dynamic_power", "seq_dynamic_power", "clock_dynamic_power",
-    "macro_dynamic_power", "comb_leakage_power", "seq_leakage_power",
-    "clock_leakage_power", "macro_leakage_power",
-]
-CACHE_VERSION = "5"  # bump to invalidate stale pickles when RAW_COLS / metrics change
+CACHE_VERSION = "6"  # bump to invalidate stale pickles when hierarchy/table changes
 
 
 def _parent_of(path: str) -> str:
@@ -186,7 +169,7 @@ def _build_leaves(inst: pd.DataFrame, cells: pd.DataFrame) -> pd.DataFrame:
     """Join cell attributes onto instances and derive per-leaf fields."""
     # ``is_physical_only`` exists on both sides. Rename the cell-side copy before the
     # merge: pandas would otherwise suffix both to ``..._x`` / ``..._y`` and the
-    # ``leaves["is_physical_only"]`` read in _flatten would raise KeyError.
+    # ``leaves["is_physical_only"]`` reads below would raise KeyError.
     cells = cells.rename(columns={"is_physical_only": "cell_is_physical_only"})
     leaves = inst.merge(cells, on="cell_name", how="left")
 
@@ -213,88 +196,66 @@ def _build_leaves(inst: pd.DataFrame, cells: pd.DataFrame) -> pd.DataFrame:
     return leaves
 
 
-def _flatten(leaves: pd.DataFrame) -> pd.DataFrame:
-    """Compute per-hierarchy flatten aggregates.
+# ---------------------------------------------------------------------------
+# Compact instance table and hierarchy structure
+# ---------------------------------------------------------------------------
 
-    Returns a DataFrame indexed by hierarchy path with ``RAW_COLS`` plus
-    ``parent`` and ``depth`` columns.
+@dataclass
+class InstanceTable:
+    """Leaf-level arrays + node mapping for the generic metric engine.
+
+    ``node_index`` maps every leaf to its immediate hierarchy node; the flattened
+    hierarchy value is obtained by adding direct node sums up the parent chain.
     """
-    # --- direct std-cell contributions (the "counted" set) ---
-    counted = leaves[
-        ~leaves["is_missing"] & ~leaves["is_macro"] & ~leaves["is_physical_only"]
-    ]
-    n = len(counted)
-    area = counted["area"].to_numpy(dtype="float64")
-    is_ulvt = counted["is_ULVT"].to_numpy(dtype="bool")
-    is_reg = counted["is_register_cell"].to_numpy(dtype="bool")
-    reg_bits = counted["register_bit_count"].to_numpy(dtype="float64")
-    is_bi = (counted["is_buffer"] | counted["is_inverter"]).to_numpy(dtype="bool")
-    is_d1d2 = (counted["drive_size"] <= 2).to_numpy(dtype="bool")
-    is_mb = is_reg & (reg_bits > 1)
-    is_pul = counted["is_pulse_latch"].to_numpy(dtype="bool")
-    is_ckb = is_bi & counted["is_clock_cell"].to_numpy(dtype="bool")
-    is_icg = counted["is_integrated_clock_gating_cell"].to_numpy(dtype="bool")
+    view: InstanceView
+    node_index: np.ndarray
+    node_paths: pd.Index
+    parent_index: np.ndarray
+    depth: np.ndarray
+    flatten_order: np.ndarray
+    roots: list
 
-    std = pd.DataFrame({
-        "parent_path": counted["parent_path"].to_numpy(dtype=str),
-        "count": np.ones(n, dtype="int64"),
-        "area": area,
-        "ulvt_area": np.where(is_ulvt, area, 0.0),
-        "reg_bits": np.where(is_reg, reg_bits, 0.0),
-        "mb_bits": np.where(is_mb, reg_bits, 0.0),
-        "d1d2_count": is_d1d2.astype("int64"),
-        "bi_count": is_bi.astype("int64"),
-        "bi_area": np.where(is_bi, area, 0.0),
-        "pul_count": is_pul.astype("int64"),
-        "ckb_count": is_ckb.astype("int64"),
-        "icg_count": is_icg.astype("int64"),
-    })
-    std = std.groupby("parent_path", sort=False).sum()
+    def flatten(self, values: np.ndarray) -> np.ndarray:
+        out = np.array(values, copy=True)
+        parent = self.parent_index
+        for i in self.flatten_order:
+            p = parent[i]
+            if p >= 0:
+                out[p] += out[i]
+        return out
 
-    # --- direct macro contributions ---
-    macros = leaves[leaves["is_macro"] & ~leaves["is_missing"]]
-    macro = pd.DataFrame({
-        "parent_path": macros["parent_path"].to_numpy(dtype=str),
-        "macro_count": np.ones(len(macros), dtype="int64"),
-        "macro_area": macros["area"].to_numpy(dtype="float64"),
-    })
-    macro = macro.groupby("parent_path", sort=False).sum()
 
-    # --- power contributions: every logic instance, macros included ---
-    # Physical-only and missing leaves carry no power (the heat maps mask them too).
-    powered = leaves[~leaves["is_missing"] & ~leaves["is_physical_only"]]
-    # Data-path B/I power: clock cells are excluded (their power belongs to the clock
-    # tree, which CKB Cnt reports separately). Macros carry no B/I flag, so only
-    # standard cells contribute.
-    bi = ((powered["is_buffer"] | powered["is_inverter"])
-          & ~powered["is_clock_cell"]).to_numpy(dtype=bool)
-    # Class partition for the power split: macro wins over clock, clock over seq,
-    # seq (register or pulse latch) over comb; every powered leaf lands in one bucket.
-    dyn_vals = powered["dynamic_power"].to_numpy(dtype="float64")
-    leak_vals = powered["leakage_power"].to_numpy(dtype="float64")
-    is_macro = powered["is_macro"].to_numpy(dtype=bool)
-    is_clock = powered["is_clock_cell"].to_numpy(dtype=bool) & ~is_macro
-    is_seq = ((powered["is_register_cell"] | powered["is_pulse_latch"]).to_numpy(dtype=bool)
-              & ~is_macro & ~is_clock)
-    is_comb = ~(is_macro | is_clock | is_seq)
-    power = pd.DataFrame({
-        "parent_path": powered["parent_path"].to_numpy(dtype=str),
-        "leakage_power": leak_vals,
-        "dynamic_power": dyn_vals,
-        "bi_dynamic_power": np.where(bi, dyn_vals, 0.0),
-        "comb_dynamic_power": np.where(is_comb, dyn_vals, 0.0),
-        "seq_dynamic_power": np.where(is_seq, dyn_vals, 0.0),
-        "clock_dynamic_power": np.where(is_clock, dyn_vals, 0.0),
-        "macro_dynamic_power": np.where(is_macro, dyn_vals, 0.0),
-        "comb_leakage_power": np.where(is_comb, leak_vals, 0.0),
-        "seq_leakage_power": np.where(is_seq, leak_vals, 0.0),
-        "clock_leakage_power": np.where(is_clock, leak_vals, 0.0),
-        "macro_leakage_power": np.where(is_macro, leak_vals, 0.0),
-    })
-    power = power.groupby("parent_path", sort=False).sum()
+def _cell_group_arrays(cells: pd.DataFrame):
+    """Cell-code indexed arrays for every matchable cell attribute."""
+    if "cell_name" in cells.columns:
+        names = cells["cell_name"].astype(str).to_numpy(dtype=object)
+    else:
+        names = cells.index.astype(str).to_numpy(dtype=object)
+    attrs = {"cell_name": names}
+    for spec in ig.GROUP_ATTRS.values():
+        if spec.name in ("instance_name", "cell_name", "dynamic_power", "leakage_power"):
+            continue
+        col = cells[spec.name]
+        if spec.dtype == "bool":
+            attrs[spec.name] = col.to_numpy(dtype=bool)
+        elif spec.dtype == "int":
+            attrs[spec.name] = col.to_numpy(dtype=np.int64)
+        else:
+            attrs[spec.name] = col.to_numpy(dtype=np.float64)
+    return names, attrs
 
-    # --- full hierarchy node set: all prefixes of all parent paths ---
-    nodes = set(std.index) | set(macro.index)
+
+def _build_hierarchy(leaves: pd.DataFrame):
+    """Node table + count (standard cells) without the old raw metric columns."""
+    missing = leaves["is_missing"].to_numpy(dtype=bool)
+    phys = leaves["is_physical_only"].to_numpy(dtype=bool)
+    macro = leaves["is_macro"].to_numpy(dtype=bool) if len(leaves) else np.zeros(0, bool)
+
+    # Nodes exist where any hierarchy-visible leaf lives: known, and not
+    # physical-only (macros were kept in the old node set too).
+    contributing = (~missing & (~phys | macro))
+    parents = leaves.loc[contributing, "parent_path"].astype(str)
+    nodes = set(p for p in parents if p)
     frontier = set(nodes)
     while frontier:
         nxt = set()
@@ -305,62 +266,139 @@ def _flatten(leaves: pd.DataFrame) -> pd.DataFrame:
                 nxt.add(par)
         frontier = nxt
 
-    agg = pd.DataFrame(0.0, index=pd.Index(sorted(nodes)), columns=RAW_COLS)
-    for src, cols in ((std, _STD_COLS), (macro, _MACRO_COLS), (power, _POWER_COLS)):
-        if len(src):
-            agg.loc[src.index, cols] = src[cols].values
+    index = pd.Index(sorted(nodes))
+    parent = pd.Series([_parent_of(p) for p in index], index=index, dtype=object)
+    depth = pd.Series([_depth_of(p) for p in index], index=index, dtype=np.int64)
+    parent_index = pd.Index(index).get_indexer(parent.to_numpy())
+    parent_index = np.where(parent.to_numpy() == "", -1, parent_index).astype(np.int64)
+    depth_arr = depth.to_numpy(dtype=np.int64)
+    n_nodes = len(index)
+    flatten_order = np.argsort(-depth_arr, kind="stable")
 
-    # --- flatten: accumulate deepest-first into parents ---
-    parent = pd.Series([_parent_of(p) for p in agg.index], index=agg.index)
-    depth = pd.Series([_depth_of(p) for p in agg.index], index=agg.index)
+    std_mask = ~missing & ~phys & ~macro
+    std_parents = leaves.loc[std_mask, "parent_path"].astype(str)
+    node_pos = pd.Index(index).get_indexer(std_parents.to_numpy())
+    node_index_std = node_pos
+    direct = np.bincount(node_index_std[node_index_std >= 0],
+                         minlength=n_nodes).astype(np.int64) if n_nodes else np.zeros(0, np.int64)
+    counts = np.array(direct, copy=True)
+    for i in flatten_order:
+        p = parent_index[i]
+        if p >= 0:
+            counts[p] += counts[i]
 
-    for d in range(int(depth.max()), 1, -1):
-        nodes_at_d = depth[depth == d].index
-        if len(nodes_at_d) == 0:
-            continue
-        contrib = agg.loc[nodes_at_d, RAW_COLS].copy()
-        contrib.index = parent[nodes_at_d].values
-        contrib = contrib.groupby(level=0, sort=False).sum()
-        valid = contrib.index.intersection(agg.index)
-        agg.loc[valid, RAW_COLS] += contrib.loc[valid, RAW_COLS].values
+    hier = pd.DataFrame({"parent": parent, "depth": depth, "count": counts})
+    return index, parent_index, depth_arr, flatten_order, hier
 
-    for col in _COUNT_COLS:
-        agg[col] = agg[col].round().astype("int64")
 
-    agg["parent"] = parent
-    agg["depth"] = depth
-    return agg
+def _build_instance_table(leaves: pd.DataFrame, cells: pd.DataFrame,
+                          node_paths: pd.Index, parent_index: np.ndarray,
+                          depth: np.ndarray, flatten_order: np.ndarray) -> InstanceTable:
+    names, cell_attrs = _cell_group_arrays(cells)
+    cell_index = pd.Index(names)
+    codes = cell_index.get_indexer(leaves["cell_name"].astype(str).to_numpy())
+    paths = leaves["leaf_instance_name"].astype(str).to_numpy(dtype=object)
+    dyn = leaves["dynamic_power"].to_numpy(dtype=np.float64)
+    leak = leaves["leakage_power"].to_numpy(dtype=np.float64)
+    missing = leaves["is_missing"].to_numpy(dtype=bool)
+    phys = leaves["is_physical_only"].to_numpy(dtype=bool)
+    valid = ~(missing | phys)
+    node_index = node_paths.get_indexer(
+        leaves["parent_path"].astype(str).to_numpy()).astype(np.int64)
+    roots = [node_paths[i] for i in np.flatnonzero(
+        np.array([_parent_of(p) == "" for p in node_paths], dtype=bool))]
+    view = InstanceView(paths, codes, cell_attrs, dyn, leak, valid)
+    return InstanceTable(view, node_index, node_paths, parent_index, depth,
+                         flatten_order, roots)
+
+
+def _group_fingerprint(group: ig.InstanceGroupDef) -> str:
+    return json.dumps(list(group.match), sort_keys=True, separators=(",", ":"))
 
 
 class DesignData:
     """Preprocessed design data for one version."""
 
     def __init__(self, hier, missing_cells, children, instance_paths, cell_path,
-                 has_power=False):
-        self.hier = hier              # DataFrame indexed by path (RAW_COLS+parent+depth)
+                 has_power=False, table=None):
+        self.hier = hier              # DataFrame indexed by path (parent, depth, count)
         self.missing_cells = missing_cells   # sorted list of unique cell_name str
         self.children = children      # dict: parent path -> sorted list of child paths
         self.instance_paths = instance_paths  # list of block file paths
         self.cell_path = cell_path
         self.has_power = bool(has_power)     # the input actually carried power data
+        self.instances = table        # InstanceTable (compact leaf arrays + node mapping)
         self._metric_cache = {}
+        self._group_sums_cache = {}
+        self._value_cache = {}
+        self._design_totals = None
+
+    def _reset_caches(self):
+        self._metric_cache = {}
+        self._group_sums_cache = {}
+        self._value_cache = {}
+        self._design_totals = None
 
     @property
     def roots(self):
         return self.children.get("", [])
 
-    def metric_values(self, include_macros: bool = False) -> pd.DataFrame:
-        """Return a DataFrame (index=path) of metric columns via the registry.
+    def _totals(self):
+        if self._design_totals is None:
+            self._design_totals = ig.design_power_totals(self.instances.view)
+        return self._design_totals
 
-        Cached per ``include_macros``: a threshold spin, macro toggle or Compare refresh
-        reuses the table instead of recomputing every metric. Treat the result as read-only.
+    def _flattened_group_sums(self, group: ig.InstanceGroupDef):
+        fp = _group_fingerprint(group)
+        cached = self._group_sums_cache.get(fp)
+        if cached is not None:
+            return cached
+        table = self.instances
+        if table is None:
+            raise RuntimeError("DesignData has no instance table")
+        direct = ig.group_node_sums(group, table.view, table.node_index,
+                                    len(table.node_paths))
+        cached = {key: table.flatten(values) for key, values in direct.items()}
+        self._group_sums_cache[fp] = cached
+        return cached
+
+    def metric_values_for(self, specs, config: ig.MetricConfig) -> pd.DataFrame:
+        """Node-indexed metric columns for ``specs`` under ``config``.
+
+        A group is matched at most once; all metrics referencing it reuse its
+        flattened sums. Equal ``(compute, group)`` pairs reuse the value cache.
+        """
+        specs = list(specs)
+        data = {}
+        for spec in specs:
+            group = config.group(spec.instance_group)
+            if group is None:
+                raise ValueError(
+                    f"metric {spec.label!r} references unknown instance group "
+                    f"{spec.instance_group!r}")
+            fp = _group_fingerprint(group)
+            vkey = (spec.compute, fp)
+            values = self._value_cache.get(vkey)
+            if values is None:
+                sums = self._flattened_group_sums(group)
+                values = ig.compute_values(spec.compute, sums, self._totals())
+                self._value_cache[vkey] = values
+            data[spec.key] = values
+        index = self.instances.node_paths if self.instances is not None else self.hier.index
+        return pd.DataFrame(data, index=index)
+
+    def metric_values(self, include_macros: bool = False) -> pd.DataFrame:
+        """Builtin metric table (compatibility wrapper over the generic engine).
+
+        Cached per ``include_macros``: a threshold spin, macro toggle or Compare
+        refresh reuses the table instead of recomputing every metric. Treat the
+        result as read-only.
         """
         key = bool(include_macros)
         cached = self._metric_cache.get(key)
         if cached is None:
-            metrics = schema.METRICS if key else schema.STD_METRICS
-            cached = pd.DataFrame({m.key: m.compute(self.hier) for m in metrics},
-                                  index=self.hier.index)
+            specs = schema.METRICS if key else schema.STD_METRICS
+            cached = self.metric_values_for(specs, schema.BUILTIN_CONFIG)
             self._metric_cache[key] = cached
         return cached
 
@@ -411,9 +449,11 @@ def build_design(block_paths, cell_path: str, loaded=None, cell_cache=None) -> D
     logger.info("tree: joined cell attributes -> %d leaf(s) (%.1fs)", len(leaves),
                 time.perf_counter() - t0)
     t0 = time.perf_counter()
-    hier = _flatten(leaves)
-    logger.info("tree: flattened %d hierarchy node(s) (%.1fs)", hier.shape[0],
-                time.perf_counter() - t0)
+    node_paths, parent_index, depth, flatten_order, hier = _build_hierarchy(leaves)
+    table = _build_instance_table(leaves, cells, node_paths, parent_index, depth,
+                                  flatten_order)
+    logger.info("tree: built %d hierarchy node(s) and %d leaf row(s) (%.1fs)",
+                hier.shape[0], len(leaves), time.perf_counter() - t0)
 
     missing = sorted(
         leaves.loc[leaves["is_missing"], "cell_name"].dropna().astype(str).unique().tolist()
@@ -422,12 +462,12 @@ def build_design(block_paths, cell_path: str, loaded=None, cell_cache=None) -> D
         logger.warning("Found %d instance(s) with missing cell_info (%d unique cell_name); "
                        "excluded from all metrics.", int(leaves["is_missing"].sum()), len(missing))
 
-    depth = int(hier["depth"].max()) if len(hier) else 0
+    depth_max = int(hier["depth"].max()) if len(hier) else 0
     logger.info("built hierarchy: %d node(s), max depth %d, %d leaf instance(s)",
-                hier.shape[0], depth, len(leaves))
+                hier.shape[0], depth_max, len(leaves))
 
     return DesignData(hier, missing, _children_map(hier), list(block_paths), cell_path,
-                      has_power=has_power)
+                      has_power=has_power, table=table)
 
 
 def _source_key(paths) -> str:
@@ -445,6 +485,13 @@ def _source_key(paths) -> str:
 def _cache_file(block_paths, cell_path: str, cache_dir: str) -> str:
     key = _source_key(list(block_paths) + [cell_path])
     return os.path.join(cache_dir, f"{key}.pkl")
+
+
+def _cache_is_current(data) -> bool:
+    return (hasattr(data, "instances") and data.instances is not None
+            and hasattr(data, "hier")
+            and {"parent", "depth", "count"}.issubset(data.hier.columns)
+            and hasattr(data, "_reset_caches"))
 
 
 def load_or_build(block_paths, cell_path,
@@ -469,11 +516,10 @@ def load_or_build(block_paths, cell_path,
         try:
             with open(cache_file, "rb") as f:
                 data = pickle.load(f)
-            if (not set(RAW_COLS).issubset(data.hier.columns)
-                    or not hasattr(data, "has_power")):
-                logger.warning("cached data schema is stale (missing columns or fields); "
-                               "rebuilding")
+            if not _cache_is_current(data):
+                logger.warning("cached data schema is stale; rebuilding")
             else:
+                data._reset_caches()
                 logger.info("pickle cache hit: %s", cache_file)
                 return data
         except Exception as exc:  # corrupt/stale cache -> rebuild
@@ -481,26 +527,34 @@ def load_or_build(block_paths, cell_path,
 
     data = build_design(block_paths, cell_path, cell_cache=cell_cache)
     os.makedirs(cache_dir, exist_ok=True)
+    data._reset_caches()
     with open(cache_file, "wb") as f:
         pickle.dump(data, f)
     logger.info("pickle cache written: %s", cache_file)
     return data
 
 
-def diff_table(d1, d2, include_macros: bool = False) -> pd.DataFrame:
+def diff_table(d1, d2, include_macros: bool = False, specs=None,
+               custom_config=None) -> pd.DataFrame:
     """Return per-path diff columns ``{key}_abs`` and ``{key}_rel`` for two versions.
 
     Rows are the union of both hierarchies' paths. Values missing on either
-    side become NaN (rendered as ``—``).
+    side become NaN (rendered as ``—``). ``specs`` defaults to the builtin
+    registry; pass specs + their config for a custom metric group.
     """
-    metrics = schema.METRICS if include_macros else schema.STD_METRICS
-    a = d1.metric_values(include_macros)
-    b = d2.metric_values(include_macros)
+    if specs is None:
+        specs = schema.METRICS if include_macros else schema.STD_METRICS
+        config = schema.BUILTIN_CONFIG
+    else:
+        specs = list(specs)
+        config = custom_config if custom_config is not None else schema.BUILTIN_CONFIG
+    a = d1.metric_values_for(specs, config)
+    b = d2.metric_values_for(specs, config)
     paths = a.index.union(b.index)
     a = a.reindex(paths)
     b = b.reindex(paths)
     out = {}
-    for m in metrics:
+    for m in specs:
         av = a[m.key].to_numpy(dtype="float64")
         bv = b[m.key].to_numpy(dtype="float64")
         with np.errstate(invalid="ignore", divide="ignore"):

@@ -1,15 +1,18 @@
 """Declarative schema: input attribute specs and the metric registry.
 
-Adding a new input attribute or a new metric is a one-place change here:
-- new attribute -> append one :class:`AttrSpec` to ``INSTANCE_ATTRS`` or ``CELL_ATTRS``.
-- new metric     -> append one :class:`MetricSpec` to ``METRICS`` (its compute
-  function reads raw aggregate columns produced by ``metrics.py``).
+Builtin Common/Power metrics are definitions in ``builtin_metrics.json``:
+each is an instance group (population predicate) plus one of the 12 computation
+methods in :mod:`vlsi_viewer.instance_groups`. Custom metrics use the same
+definitions supplied by the user. This module turns definitions into
+:class:`MetricSpec` display specs and owns formatting.
 """
 from dataclasses import dataclass
-from typing import Callable
+from typing import Optional
 
 import numpy as np
 import pandas as pd
+
+from . import instance_groups as ig
 
 
 @dataclass(frozen=True)
@@ -64,148 +67,83 @@ CELL_ATTRS = [
 ]
 
 
-def _ratio(num: pd.Series, den: pd.Series) -> pd.Series:
-    """Divide two series, mapping inf/NaN from 0/0 or x/0 to NaN."""
-    with np.errstate(divide="ignore", invalid="ignore"):
-        r = num / den
-    return r.replace([np.inf, -np.inf], np.nan)
-
-
-# Raw aggregate columns (produced by metrics._flatten) that metrics read from.
-def _m_area(g):    return g["area"]
-def _m_count(g):   return g["count"]
-def _m_ulvt(g):    return _ratio(g["ulvt_area"], g["area"])
-def _m_mb(g):      return _ratio(g["mb_bits"], g["reg_bits"])
-def _m_d1d2(g):    return _ratio(g["d1d2_count"], g["count"])
-def _m_bi_count(g): return g["bi_count"]
-def _m_bi_area(g): return g["bi_area"]
-def _m_bits(g):    return g["reg_bits"]
-def _m_pul(g): return g["pul_count"]
-def _m_ckb(g): return g["ckb_count"]
-def _m_icg(g): return g["icg_count"]
-def _m_leakage(g): return g["leakage_power"]
-def _m_dynamic(g): return g["dynamic_power"]
-def _m_bi_dynamic(g): return g["bi_dynamic_power"]
-def _m_total_power(g): return g["dynamic_power"] + g["leakage_power"]
-def _m_comb_dynamic(g): return g["comb_dynamic_power"]
-def _m_seq_dynamic(g): return g["seq_dynamic_power"]
-def _m_clock_dynamic(g): return g["clock_dynamic_power"]
-def _m_macro_dynamic(g): return g["macro_dynamic_power"]
-def _m_comb_leakage(g): return g["comb_leakage_power"]
-def _m_seq_leakage(g): return g["seq_leakage_power"]
-def _m_clock_leakage(g): return g["clock_leakage_power"]
-def _m_macro_leakage(g): return g["macro_leakage_power"]
-
-
-def _design_total(g, col: str) -> float:
-    """The design-wide total used by the power ratios.
-
-    Region frames are one row and carry the design totals in ``attrs["design_totals"]``;
-    the hierarchy frame carries every node, so the top-level total is the sum over rows
-    with ``parent == ""``.
-    """
-    totals = getattr(g, "attrs", {}).get("design_totals")
-    if totals is not None:
-        return float(totals.get(col, float("nan")))
-    if "parent" in g.columns:
-        roots = g[g["parent"] == ""]
-        if col == "total_power":
-            return float(roots["dynamic_power"].sum() + roots["leakage_power"].sum())
-        return float(roots[col].sum())
-    return float("nan")
-
-
-def _ratio_to_design(g, col: str) -> pd.Series:
-    """``g[col] / design total`` (share of design total; NaN when the total is 0)."""
-    total = _design_total(g, col)
-    if pd.isna(total):
-        return pd.Series(float("nan"), index=g.index)
-    numerator = (g["dynamic_power"] + g["leakage_power"]
-                 if col == "total_power" else g[col])
-    return _ratio(numerator, pd.Series(total, index=g.index))
-
-
-def _m_dyn_ratio(g): return _ratio_to_design(g, "dynamic_power")
-def _m_lk_ratio(g): return _ratio_to_design(g, "leakage_power")
-def _m_total_ratio(g): return _ratio_to_design(g, "total_power")
-def _m_macro_count(g): return g["macro_count"]
-def _m_macro_area(g):  return g["macro_area"]
-
-
 @dataclass(frozen=True)
 class MetricSpec:
-    """One metric: how it is identified, labelled, formatted, and computed."""
+    """One metric: identity, display metadata and its group + computation."""
     key: str
     label: str
     kind: str          # "count" | "area" | "percent" | "power"
-    is_macro: bool
-    compute: Callable[[pd.DataFrame], pd.Series]
-    gradient: str = None   # None | "lower_better" | "higher_better" (quality bar color)
-    group: str = "common"  # "common" | "power" (which tree metric group it belongs to)
+    is_macro: bool = False
+    group: str = "common"       # "common" | "power" | "custom"
+    gradient: Optional[str] = None   # None | "lower_better" | "higher_better"
+    compute: str = ""
+    instance_group: str = ""
+    range_key: Optional[str] = None  # key used for the gradient range
+
+    def __post_init__(self):
+        if self.range_key is None:
+            object.__setattr__(self, "range_key", self.key)
 
 
-METRICS = [
-    # Common metrics (standard cells, excluding macros and physical-only).
-    MetricSpec("area", "Area", "area", False, _m_area),
-    MetricSpec("count", "Count", "count", False, _m_count),
-    MetricSpec("ulvt_ratio", "ULVT%", "percent", False, _m_ulvt, "lower_better"),
-    MetricSpec("mb_ratio", "MB%", "percent", False, _m_mb, "higher_better"),
-    MetricSpec("d1d2_ratio", "D1D2%", "percent", False, _m_d1d2, "higher_better"),
-    MetricSpec("bits", "bit count", "count", False, _m_bits),
-    MetricSpec("ckb_count", "CKB Cnt", "count", False, _m_ckb),
-    MetricSpec("icg_count", "ICG Cnt", "count", False, _m_icg),
-    MetricSpec("pul_count", "PUL Cnt", "count", False, _m_pul),
-    MetricSpec("bi_count", "B/I Cnt", "count", False, _m_bi_count),
-    MetricSpec("bi_area", "B/I Area", "area", False, _m_bi_area),
-    MetricSpec("macro_count", "Macro Cnt", "count", True, _m_macro_count),
-    MetricSpec("macro_area", "Macro Area", "area", True, _m_macro_area),
-    # Power metrics (macros included; physical-only and missing instances excluded).
-    MetricSpec("dynamic_power", "Dynamic", "power", False, _m_dynamic, group="power"),
-    MetricSpec("leakage_power", "Leakage", "power", False, _m_leakage, group="power"),
-    MetricSpec("total_power", "Total", "power", False, _m_total_power, group="power"),
-    MetricSpec("comb_dynamic_power", "Comb Dyn", "power", False, _m_comb_dynamic,
-               group="power"),
-    MetricSpec("seq_dynamic_power", "Seq Dyn", "power", False, _m_seq_dynamic,
-               group="power"),
-    MetricSpec("clock_dynamic_power", "Clock Dyn", "power", False, _m_clock_dynamic,
-               group="power"),
-    MetricSpec("macro_dynamic_power", "Macro Dyn", "power", False, _m_macro_dynamic,
-               group="power"),
-    MetricSpec("bi_dynamic_power", "B/I Dyn", "power", False, _m_bi_dynamic,
-               group="power"),
-    MetricSpec("comb_leakage_power", "Comb Lk", "power", False, _m_comb_leakage,
-               group="power"),
-    MetricSpec("seq_leakage_power", "Seq Lk", "power", False, _m_seq_leakage,
-               group="power"),
-    MetricSpec("clock_leakage_power", "Clock Lk", "power", False, _m_clock_leakage,
-               group="power"),
-    MetricSpec("macro_leakage_power", "Macro Lk", "power", False, _m_macro_leakage,
-               group="power"),
-    MetricSpec("dyn_ratio", "Dyn Ratio", "percent", False, _m_dyn_ratio,
-               group="power"),
-    MetricSpec("lk_ratio", "Lk Ratio", "percent", False, _m_lk_ratio,
-               group="power"),
-    MetricSpec("total_ratio", "Total Ratio", "percent", False, _m_total_ratio,
-               group="power"),
-]
+def _spec_from_definition(metric: ig.MetricDef) -> MetricSpec:
+    compute = ig.COMPUTES[metric.compute]
+    range_key = compute.gradient_key if metric.metric_group == "custom" else metric.key
+    return MetricSpec(
+        key=metric.spec_key,
+        label=metric.name,
+        kind=compute.kind,
+        is_macro=(metric.show == "include_macros"),
+        group=metric.metric_group,
+        gradient=compute.gradient,
+        compute=metric.compute,
+        instance_group=metric.instance_group,
+        range_key=range_key,
+    )
 
+
+BUILTIN_CONFIG = ig.load_builtin_config()
+METRICS = [_spec_from_definition(m) for m in BUILTIN_CONFIG.metrics]
 STD_METRICS = [m for m in METRICS if not m.is_macro]
 MACRO_METRICS = [m for m in METRICS if m.is_macro]
-METRIC_GROUPS = ("common", "power")
+METRIC_GROUPS = ("common", "power", "custom")
 POWER_METRIC_KEYS = tuple(m.key for m in METRICS if m.group == "power")
 
 
-def metrics_for(include_macros: bool = False, group: str = "common"):
-    """Metric specs of one group, in registry order.
+def specs_from_config(config: ig.MetricConfig, metric_group: Optional[str] = None):
+    """Metric specs for a user config, in definition order."""
+    metrics = config.metrics
+    if metric_group is not None:
+        metrics = [m for m in metrics if m.metric_group == metric_group]
+    return [_spec_from_definition(m) for m in metrics]
 
-    Macro metrics (Macro Cnt / Macro Area) are in the common group and appear only when
-    ``include_macros``; power metrics already include macros in their sums and are always
-    listed in full.
+
+def specs_for(include_macros: bool = False, metric_group: str = "common",
+              custom_config=None):
+    """Metric specs of one group, in registry/definition order.
+
+    Builtin Common/Power specs come from ``builtin_metrics.json``; macro columns
+    (``show == "include_macros"``) appear in Common only when
+    ``include_macros``. ``custom`` specs come from ``custom_config`` and are
+    never hidden by the macro toggle.
     """
-    if group not in METRIC_GROUPS:
-        raise ValueError(f"unknown metric group {group!r}; expected one of {METRIC_GROUPS}")
+    if metric_group not in METRIC_GROUPS:
+        raise ValueError(
+            f"unknown metric group {metric_group!r}; expected one of {METRIC_GROUPS}")
+    if metric_group == "custom":
+        if custom_config is None:
+            return []
+        return specs_from_config(custom_config, "custom")
     return [m for m in METRICS
-            if m.group == group and (include_macros or not m.is_macro)]
+            if m.group == metric_group and (include_macros or not m.is_macro)]
+
+
+def metrics_for(include_macros: bool = False, group: str = "common"):
+    """Builtin-only compatibility wrapper around :func:`specs_for`."""
+    if group not in ("common", "power"):
+        raise ValueError(
+            f"unknown metric group {group!r}; expected one of {METRIC_GROUPS}")
+    return specs_for(include_macros, group)
+
 
 # Mutable gradient ranges (defaults) keyed by metric key.
 _GRADIENT_RANGES = {

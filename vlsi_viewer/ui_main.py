@@ -9,9 +9,10 @@ from PyQt5.QtWidgets import (
     QToolButton,
 )
 
-from . import config, schema
+from . import config, instance_groups as ig, schema
 from .model import view_for_single
 from .ui_compare import CompareWidget
+from .ui_groups import GroupPanel
 from .ui_highlight import HighlightPanel, canonical_path
 from .ui_layout import LayoutView
 from .ui_metal import CellDetailPanel, MetalPanel
@@ -51,6 +52,11 @@ class MainWindow(QMainWindow):
         self._highlight_panel = None
         self._highlight_dock = None
         self.highlight_action = None
+        self._group_panel = None
+        self._group_dock = None
+        self.groups_action = None
+        self._hierarchy_highlights = {}
+        self._group_highlight_mapping = {}
         self._density = None
         self._region_panel = None
         self._region_tree = None
@@ -61,9 +67,14 @@ class MainWindow(QMainWindow):
         self._escape = None
         self._hidden_metrics = set()
         self._metric_group = "common"
-        self._metric_group_enabled = bool(
-            (design1 is not None and getattr(design1, "has_power", False))
-            or (design2 is not None and getattr(design2, "has_power", False)))
+        self._custom_config = ig.MetricConfig()
+        self._metric_group_enabled = {
+            "common": True,
+            "power": bool(
+                (design1 is not None and getattr(design1, "has_power", False))
+                or (design2 is not None and getattr(design2, "has_power", False))),
+            "custom": False,
+        }
         self.metric_group_button = None
         self.metric_group_menu = None
         self._metric_group_actions = {}
@@ -147,11 +158,24 @@ class MainWindow(QMainWindow):
             self.addDockWidget(Qt.RightDockWidgetArea, self._highlight_dock)
             self._highlight_dock.hide()
             self._highlight_panel.changed.connect(self._on_highlights_changed)
+            self._highlight_panel.groups_changed.connect(
+                self._on_group_highlights_changed)
             self._tree.set_highlight_enabled(True)
             self._tree.highlight_requested.connect(self._on_highlight_requested)
             self._tree.dehighlight_requested.connect(self._on_dehighlight_requested)
         else:
             self.setCentralWidget(self._stack)
+
+        if metal is None:
+            self._group_panel = GroupPanel(self)
+            self._group_dock = QDockWidget("Instance Groups", self)
+            self._group_dock.setWidget(self._group_panel)
+            self.addDockWidget(Qt.RightDockWidgetArea, self._group_dock)
+            self._group_dock.hide()
+            self._group_panel.set_config(self._custom_config)
+            self._group_panel.config_changed.connect(self._on_groups_changed)
+            if self._highlight_dock is not None:
+                self.tabifyDockWidget(self._group_dock, self._highlight_dock)
 
         if self._layout is not None:
             self._escape = QShortcut(QKeySequence(Qt.Key_Escape), self)
@@ -232,15 +256,23 @@ class MainWindow(QMainWindow):
             self.highlight_action.setText("Highlight")
             tb.addAction(self.highlight_action)
 
+        if self._group_dock is not None:
+            tb.addSeparator()
+            self.groups_action = self._group_dock.toggleViewAction()
+            self.groups_action.setText("Groups")
+            tb.addAction(self.groups_action)
+
     def _build_metric_group_control(self, tb):
-        """Common/Power metric-group button; disabled when the design has no power."""
+        """Common/Power/Custom metric-group button."""
         self.metric_group_button = QToolButton()
         self.metric_group_button.setObjectName("metric_group_button")
         self.metric_group_button.setPopupMode(QToolButton.InstantPopup)
         self.metric_group_menu = QMenu(self.metric_group_button)
         actions = QActionGroup(self)
         actions.setExclusive(True)
-        for key, text in (("common", "Common metrics"), ("power", "Power metrics")):
+        for key, text in (("common", "Common metrics"),
+                          ("power", "Power metrics"),
+                          ("custom", "Custom metrics")):
             action = self.metric_group_menu.addAction(text)
             action.setCheckable(True)
             action.setChecked(key == self._metric_group)
@@ -249,21 +281,42 @@ class MainWindow(QMainWindow):
             actions.addAction(action)
             self._metric_group_actions[key] = action
         self.metric_group_button.setMenu(self.metric_group_menu)
-        if self._metric_group_enabled:
-            self.metric_group_button.setToolTip(
-                "Switch hierarchy tree metrics between common and power metrics")
-        else:
-            self.metric_group_button.setEnabled(False)
-            self.metric_group_button.setToolTip("No power data in this design")
-            for action in self._metric_group_actions.values():
-                action.setEnabled(False)
         self._update_metric_group_button()
         tb.addWidget(self.metric_group_button)
+
+    def _update_metric_group_control(self):
+        """Enable each menu entry independently: Common always, Power/Custom if available."""
+        power_enabled = bool(
+            (self._design1 is not None and getattr(self._design1, "has_power", False))
+            or (self._design2 is not None and getattr(self._design2, "has_power", False)))
+        custom_enabled = bool(self._custom_config.metrics)
+        self._metric_group_enabled = {
+            "common": True, "power": power_enabled, "custom": custom_enabled}
+        for key, action in self._metric_group_actions.items():
+            enabled = self._metric_group_enabled[key]
+            action.setEnabled(enabled)
+            if enabled:
+                action.setToolTip("")
+            else:
+                action.setToolTip(
+                    "No power data in this design" if key == "power"
+                    else "No custom metrics defined")
+        if self.metric_group_button is None:
+            return
+        if not power_enabled and not custom_enabled:
+            self.metric_group_button.setEnabled(False)
+            self.metric_group_button.setToolTip("No power data in this design")
+        else:
+            self.metric_group_button.setEnabled(True)
+            self.metric_group_button.setToolTip(
+                "Switch hierarchy tree metrics between common, power and custom metrics")
 
     def _update_metric_group_button(self):
         if self.metric_group_button is None:
             return
-        label = "Power" if self._metric_group == "power" else "Common"
+        self._update_metric_group_control()
+        label = {"common": "Common", "power": "Power", "custom": "Custom"}.get(
+            self._metric_group, "Common")
         self.metric_group_button.setText(f"Metrics: {label}")
         for key, action in self._metric_group_actions.items():
             action.setChecked(key == self._metric_group)
@@ -271,7 +324,7 @@ class MainWindow(QMainWindow):
     def _on_metric_group(self, group: str):
         if group not in schema.METRIC_GROUPS:
             return
-        if group != "common" and not self._metric_group_enabled:
+        if not self._metric_group_enabled.get(group, False):
             self._update_metric_group_button()
             return
         if group == self._metric_group:
@@ -284,9 +337,38 @@ class MainWindow(QMainWindow):
             self._region_include_macros = include_macros
             self._region_panel.show_region(
                 self._region, include_macros, reset_expansion=False,
-                group=self._metric_group)
+                group=self._metric_group, custom_config=self._custom_config)
         if self.metrics_menu is not None:
             self._rebuild_metrics_menu()
+
+    def _on_groups_changed(self, config):
+        """The Instance Groups panel emitted a validated whole config."""
+        had = bool(self._custom_config.metrics)
+        self._custom_config = config
+        has = bool(config.metrics)
+        if not had and has and self._metric_group != "custom":
+            self._metric_group = "custom"
+        elif self._metric_group == "custom" and not has:
+            self._metric_group = "common"
+        self._update_metric_group_button()
+        self._apply_settings()
+        if self._region is not None and self._region_panel is not None:
+            include_macros = self.macro_check.isChecked()
+            self._region_include_macros = include_macros
+            self._region_panel.show_region(
+                self._region, include_macros, reset_expansion=False,
+                group=self._metric_group, custom_config=self._custom_config)
+        if self.metrics_menu is not None:
+            self._rebuild_metrics_menu()
+        if self._highlight_panel is not None and hasattr(
+                self._highlight_panel, "set_group_defs"):
+            self._highlight_panel.set_group_defs(config.instance_groups)
+        if has:
+            self.statusBar().showMessage(
+                f"Custom metrics: {len(config.metrics)} · "
+                f"{len(config.instance_groups)} instance group(s)")
+        else:
+            self.statusBar().showMessage("Custom metrics cleared")
 
     def _build_metal_toolbar(self):
         """Metal mode's toolbar: the map's value range and ruler controls, no hierarchy.
@@ -347,19 +429,20 @@ class MainWindow(QMainWindow):
             self._tree.set_threshold(threshold, rebuild=False)
             if self._design1 is not None:
                 view = view_for_single(self._design1, include_macros,
-                                       self._metric_group)
+                                       self._metric_group, self._custom_config)
                 if self._density is not None and self._metric_group == "common":
                     view.columns.append(self._density)  # shared cache across rebuilds
                 self._tree.set_view(view)
         else:
-            self._compare.configure(threshold, include_macros, self._metric_group)
+            self._compare.configure(threshold, include_macros, self._metric_group,
+                                    self._custom_config)
 
         if (self._region is not None
                 and include_macros != self._region_include_macros):
             self._region_include_macros = include_macros
             self._region_panel.show_region(
                 self._region, include_macros, reset_expansion=False,
-                group=self._metric_group)
+                group=self._metric_group, custom_config=self._custom_config)
 
         if (self.metrics_menu is not None
                 and include_macros != self._metrics_menu_include_macros):
@@ -371,7 +454,8 @@ class MainWindow(QMainWindow):
             return
         include_macros = self.macro_check.isChecked()
         entries = [(m.key, m.label)
-                   for m in schema.metrics_for(include_macros, self._metric_group)]
+                   for m in schema.specs_for(include_macros, self._metric_group,
+                                             self._custom_config)]
         if self._physical is not None and self._metric_group == "common":
             entries.append(("density", "Density%"))
 
@@ -404,12 +488,33 @@ class MainWindow(QMainWindow):
 
     # -- hierarchy highlight ----------------------------------------------
     def _on_highlights_changed(self, mapping):
-        """The panel's committed mapping is the only thing that drives the map."""
-        self._layout.set_highlights(list(mapping.items()))
-        count = len(mapping)
-        if count:
-            noun = "hierarchy" if count == 1 else "hierarchies"
-            self.statusBar().showMessage(f"Highlight: {count} {noun}")
+        """The panel's committed hierarchy mapping drives the Layout map."""
+        self._hierarchy_highlights = dict(mapping)
+        self._apply_highlights()
+
+    def _on_group_highlights_changed(self, mapping):
+        """The panel's checked instance groups drive the Layout map."""
+        self._group_highlight_mapping = dict(mapping)
+        self._apply_highlights()
+
+    def _apply_highlights(self):
+        if self._layout is None:
+            return
+        defs = {g.name: g for g in self._custom_config.instance_groups}
+        groups = [(defs[name], color)
+                  for name, color in self._group_highlight_mapping.items()
+                  if name in defs]
+        self._layout.set_highlights(
+            list(self._hierarchy_highlights.items()), groups)
+        n_h = len(self._hierarchy_highlights)
+        n_g = len(groups)
+        if n_h or n_g:
+            parts = []
+            if n_h:
+                parts.append(f"{n_h} hierarch{'y' if n_h == 1 else 'ies'}")
+            if n_g:
+                parts.append(f"{n_g} group{'s' if n_g != 1 else ''}")
+            self.statusBar().showMessage("Highlight: " + " · ".join(parts))
         else:
             self.statusBar().showMessage("Highlight cleared")
 
@@ -464,7 +569,8 @@ class MainWindow(QMainWindow):
         self._region = region
         self._region_include_macros = include_macros
         self._region_panel.show_region(region, include_macros,
-                                       group=self._metric_group)
+                                       group=self._metric_group,
+                                       custom_config=self._custom_config)
 
     def _on_density_ready(self, path: str, value: float):
         """A background density computation finished -> refresh that tree row."""
@@ -484,8 +590,10 @@ class MainWindow(QMainWindow):
         if self._design1 is None:
             return
         include_macros = self.macro_check.isChecked()
-        v1 = view_for_single(self._design1, include_macros, self._metric_group)
-        v2 = (view_for_single(self._design2, include_macros, self._metric_group)
+        v1 = view_for_single(self._design1, include_macros, self._metric_group,
+                             self._custom_config)
+        v2 = (view_for_single(self._design2, include_macros, self._metric_group,
+                              self._custom_config)
               if self._design2 is not None else None)
         dlg = SearchDialog(v1, v2, self.search_edit.text().strip(),
                            self.mode_combo.currentText().lower(), self)

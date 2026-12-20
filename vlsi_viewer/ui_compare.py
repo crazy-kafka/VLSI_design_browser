@@ -19,6 +19,7 @@ class CompareWidget(QTabWidget):
         self._include_macros = False
         self._threshold = 0
         self._group = "common"
+        self._custom_config = None
         for t in (self.v1, self.v2, self.diff):
             t.gradient_range_changed.connect(self._on_range_changed)
 
@@ -27,11 +28,13 @@ class CompareWidget(QTabWidget):
         self._d2 = d2
         self._refresh()
 
-    def configure(self, threshold, include_macros, group=None):
+    def configure(self, threshold, include_macros, group=None, custom_config=None):
         self._threshold = threshold
         self._include_macros = include_macros
         if group is not None:
             self._group = group
+        if custom_config is not None:
+            self._custom_config = custom_config
         self._refresh()
 
     def set_metric_group(self, group):
@@ -57,7 +60,9 @@ class CompareWidget(QTabWidget):
             return
         for t in (self.v1, self.v2, self.diff):
             t.set_threshold(self._threshold, rebuild=False)
-        self.v1.set_view(view_for_single(self._d1, self._include_macros, self._group))
-        self.v2.set_view(view_for_single(self._d2, self._include_macros, self._group))
+        self.v1.set_view(view_for_single(self._d1, self._include_macros, self._group,
+                                         self._custom_config))
+        self.v2.set_view(view_for_single(self._d2, self._include_macros, self._group,
+                                         self._custom_config))
         self.diff.set_view(view_for_diff(self._d1, self._d2, self._include_macros,
-                                         self._group))
+                                         self._group, self._custom_config))

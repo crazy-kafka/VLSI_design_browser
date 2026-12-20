@@ -525,24 +525,16 @@ def test_load_or_build_skips_the_cache_for_in_memory_data(sample_dir, tmp_path):
 # -- repeated metric reads and shared loading ----------------------------------------
 
 def _count_metric_computes(monkeypatch):
-    import dataclasses
     from vlsi_viewer import metrics as metrics_mod
 
     calls = []
+    original = metrics_mod.ig.compute_values
 
-    def wrap(specs):
-        out = []
-        for spec in specs:
-            original = spec.compute
-            out.append(dataclasses.replace(
-                spec, compute=lambda hier, orig=original: calls.append(1) or orig(hier)))
-        return out
+    def wrapped(compute, sums, design_totals=None):
+        calls.append(compute)
+        return original(compute, sums, design_totals)
 
-    class _ProxiedSchema:
-        METRICS = wrap(schema.METRICS)
-        STD_METRICS = wrap(schema.STD_METRICS)
-
-    monkeypatch.setattr(metrics_mod, "schema", _ProxiedSchema)
+    monkeypatch.setattr(metrics_mod.ig, "compute_values", wrapped)
     return calls
 
 
@@ -560,10 +552,10 @@ def test_metric_values_are_cached_per_include_macros(sample_dir, monkeypatch):
     assert len(calls) == n_std
 
     with_macros = design.metric_values(True)
-    n_all = len(schema.METRICS)
-    assert len(calls) == n_std + n_all
+    n_macro = len(schema.METRICS) - n_std
+    assert len(calls) == n_std + n_macro
     design.metric_values(True)
-    assert len(calls) == n_std + n_all
+    assert len(calls) == n_std + n_macro
     assert list(with_macros.columns) != list(first.columns)
 
 
@@ -613,3 +605,22 @@ def test_physical_and_design_share_one_input_load(tmp_path, monkeypatch):
     pd.testing.assert_frame_equal(design.hier, expected.hier)
     assert physical.top_name == "TOP"
     assert physical._geom.shape[0] == 1
+
+
+def test_cache_without_instance_table_is_rebuilt(sample_dir, tmp_path):
+    import pickle
+    from vlsi_viewer.metrics import DesignData
+
+    inst = os.path.join(sample_dir, "instance_info.json")
+    cell = os.path.join(sample_dir, "cell_info.json")
+    cache = tmp_path / "cache"
+    d1 = load_or_build([inst], cell, cache_dir=str(cache))
+    pkl = next(cache.glob("*.pkl"))
+    # Simulate a pre-refactor pickle: same hierarchy, no compact instance table.
+    legacy = DesignData(d1.hier, d1.missing_cells, d1.children,
+                        d1.instance_paths, d1.cell_path, has_power=d1.has_power)
+    with open(pkl, "wb") as fh:
+        pickle.dump(legacy, fh)
+    d2 = load_or_build([inst], cell, cache_dir=str(cache))
+    assert d2.instances is not None
+    pd.testing.assert_frame_equal(d1.metric_values(), d2.metric_values())

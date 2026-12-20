@@ -25,7 +25,8 @@ class Column:
     bar: pd.Series = None          # indexed by path; 0..1 background bar fraction
     is_macro: bool = False         # true for macro count/area columns (amber bars)
     gradient: str = None           # None | "lower_better" | "higher_better"
-    key: str = None                # metric key (for gradient range lookup)
+    key: str = None                # metric key (column identity / hidden state)
+    range_key: str = None          # gradient range key (defaults to key)
 
 
 def bar_series(values: pd.Series, roots, kind: str) -> pd.Series:
@@ -48,13 +49,23 @@ def _column(spec, series, bar=None, fmt=None) -> Column:
     if fmt is None:
         fmt = (lambda v, k=spec.kind: schema.format_metric(k, v))
     return Column(spec.label, series, fmt, bar=bar, is_macro=spec.is_macro,
-                  gradient=spec.gradient, key=spec.key)
+                  gradient=spec.gradient, key=spec.key,
+                  range_key=getattr(spec, "range_key", None) or spec.key)
+
+
+def _config_for(group, custom_config):
+    if group == "custom":
+        return custom_config
+    return schema.BUILTIN_CONFIG
 
 
 def metric_columns(design, include_macros: bool = False,
-                   group: str = "common") -> List[Column]:
-    mv = design.metric_values(include_macros)
-    metrics = schema.metrics_for(include_macros, group)
+                   group: str = "common", custom_config=None) -> List[Column]:
+    config = _config_for(group, custom_config)
+    metrics = schema.specs_for(include_macros, group, config)
+    if not metrics:
+        return []
+    mv = design.metric_values_for(metrics, config)
     cols = []
     for m in metrics:
         bar = None if m.gradient else bar_series(mv[m.key], design.roots, m.kind)
@@ -63,22 +74,27 @@ def metric_columns(design, include_macros: bool = False,
 
 
 def diff_columns(d1, d2, include_macros: bool = False,
-                 group: str = "common") -> List[Column]:
-    metrics = schema.metrics_for(include_macros, group)
-    dt = diff_table(d1, d2, include_macros)
+                 group: str = "common", custom_config=None) -> List[Column]:
+    config = _config_for(group, custom_config)
+    metrics = schema.specs_for(include_macros, group, config)
+    dt = diff_table(d1, d2, include_macros, specs=metrics, custom_config=config)
     cols = []
     for m in metrics:
         fmt_abs = (lambda v, k=m.kind: schema.format_delta_abs(k, v))
         fmt_rel = (lambda v: schema.format_delta_rel(v))
-        # Δabs for percent metrics is in percentage points -> drop the "%";
+        # Δabs for percent metrics is in percentage points -> drop a trailing "%";
         # Δrel keeps it ("ΔULVT" vs "ΔULVT%"), and count/area get "ΔArea"/"ΔArea%".
-        base = m.label[:-1] if m.kind == "percent" else m.label
-        rel_label = "Δ" + m.label if m.kind == "percent" else "Δ" + m.label + "%"
+        # A custom percent metric has no trailing "%" in its own label.
+        has_pct = m.kind == "percent" and m.label.endswith("%")
+        base = m.label[:-1] if has_pct else m.label
+        rel_label = ("Δ" + m.label) if has_pct else ("Δ" + m.label + "%")
+        range_key = getattr(m, "range_key", None) or m.key
         cols.append(Column("Δ" + base, dt[f"{m.key}_abs"], fmt_abs,
-                           key=m.key + "_abs"))
+                           key=m.key + "_abs", range_key=range_key + "_abs"))
         gradient = m.gradient or "lower_better"
         cols.append(Column(rel_label, dt[f"{m.key}_rel"], fmt_rel,
-                           gradient=gradient, key=m.key + "_rel"))
+                           gradient=gradient, key=m.key + "_rel",
+                           range_key=range_key + "_rel"))
     return cols
 
 
@@ -329,12 +345,12 @@ def density_column(physical) -> Column:
 
 
 def view_for_single(design, include_macros: bool = False,
-                    group: str = "common") -> TreeView:
+                    group: str = "common", custom_config=None) -> TreeView:
     return TreeView(
         roots=design.roots,
         children=design.children,
         counts=design.hier["count"],
-        columns=metric_columns(design, include_macros, group),
+        columns=metric_columns(design, include_macros, group, custom_config),
         paths=list(design.hier.index),
     )
 
@@ -358,42 +374,43 @@ def _format_region_metric(kind: str, value) -> str:
 class _RegionSeries:
     """Lazy ``Column.series`` backed by one RegionData."""
 
-    def __init__(self, region, key: str):
+    def __init__(self, region, spec, config):
         self._region = region
-        self._key = key
+        self._spec = spec
+        self._config = config
 
     def get(self, path, default=None):
-        values = self._region.metric_values(path)
+        values = self._region.values(path, (self._spec,), self._config)
         if not values:
             return default
-        return values.get(self._key, default)
+        return values.get(self._spec.key, default)
 
 
 class _RegionBar:
     """Bar ratio normalized by the selected region's root total."""
 
-    def __init__(self, region, roots, key: str, kind: str):
+    def __init__(self, region, roots, spec, config):
         self._region = region
         self._roots = roots
-        self._key = key
-        self._kind = kind
+        self._spec = spec
+        self._config = config
         self._total = None
 
     def _region_total(self):
         if self._total is None:
             total = 0.0
             for root in self._roots:
-                values = self._region.metric_values(root)
+                values = self._region.values(root, (self._spec,), self._config)
                 if values:
-                    total += float(values.get(self._key, 0.0))
+                    total += float(values.get(self._spec.key, 0.0))
             self._total = total
         return self._total
 
     def get(self, path, default=None):
-        values = self._region.metric_values(path)
+        values = self._region.values(path, (self._spec,), self._config)
         if not values:
             return default
-        value = values.get(self._key, None)
+        value = values.get(self._spec.key, None)
         if value is None:
             return default
         try:
@@ -402,7 +419,7 @@ class _RegionBar:
             return default
         if math.isnan(f) or math.isinf(f):
             return default
-        if self._kind == "percent":
+        if self._spec.kind == "percent":
             return max(0.0, min(1.0, f))
         total = self._region_total()
         if not total or math.isnan(total):
@@ -430,44 +447,44 @@ class _RegionCounts:
         self._region = region
 
     def get(self, path, default=None):
-        stats = self._region.stats(path)
-        return 0 if stats is None else stats["count"]
+        return self._region.count(path)
 
 
 def region_columns(region, roots, include_macros: bool = False,
-                   group: str = "common") -> List[Column]:
-    """Columns for the region tree, driven by the same registry as the main tree."""
-    metrics = schema.metrics_for(include_macros, group)
+                   group: str = "common", custom_config=None) -> List[Column]:
+    """Columns for the region tree, driven by the same specs as the main tree."""
+    config = _config_for(group, custom_config)
+    metrics = schema.specs_for(include_macros, group, config)
     cols = []
     for m in metrics:
-        series = _RegionSeries(region, m.key)
+        series = _RegionSeries(region, m, config)
         bar = (None if m.gradient
-               else _RegionBar(region, roots, m.key, m.kind))
+               else _RegionBar(region, roots, m, config))
         fmt = (lambda v, k=m.kind: _format_region_metric(k, v))
         cols.append(_column(m, series, bar, fmt))
     return cols
 
 
 def view_for_region(region, include_macros: bool = False,
-                    group: str = "common") -> TreeView:
+                    group: str = "common", custom_config=None) -> TreeView:
     """A TreeView restricted to branches with selected, non-physical instances."""
     roots = [root for root in region.roots if region.any_selected(root)]
     return TreeView(
         roots=roots,
         children=_RegionChildren(region),
         counts=_RegionCounts(region),
-        columns=region_columns(region, roots, include_macros, group),
+        columns=region_columns(region, roots, include_macros, group, custom_config),
         paths=[],
     )
 
 
 def view_for_diff(d1, d2, include_macros: bool = False,
-                  group: str = "common") -> TreeView:
+                  group: str = "common", custom_config=None) -> TreeView:
     return TreeView(
         roots=d1.roots,
         children=d1.children,
         counts=d1.hier["count"],
-        columns=diff_columns(d1, d2, include_macros, group),
+        columns=diff_columns(d1, d2, include_macros, group, custom_config),
         paths=list(d1.hier.index),
     )
 

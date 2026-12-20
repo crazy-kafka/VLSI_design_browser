@@ -1964,3 +1964,488 @@ def test_resize_updates_the_matrix_once(app, monkeypatch):
     monkeypatch.setattr(view, "updateMatrix", counted)
     view.resizeEvent(None)
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# Instance groups / custom metric group
+# ---------------------------------------------------------------------------
+
+def _custom_group_design(tmp_path):
+    import json
+    from vlsi_viewer.metrics import build_design
+
+    cell = tmp_path / "cg_cell.json"
+    cell.write_text(json.dumps({
+        "BUF": {"area": 1, "size_x": 1, "size_y": 1, "is_buffer": True},
+        "INV": {"area": 2, "size_x": 1, "size_y": 2, "is_inverter": True},
+        "DFF": {"area": 3, "size_x": 2, "size_y": 2, "is_register_cell": True,
+                "register_bit_count": 8},
+    }))
+    top = tmp_path / "cg_top.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [[0, 0], [10, 10]],
+        "instances": {
+            "u_buf": {"cell_name": "BUF", "dynamic_power": 10.0,
+                      "leakage_power": 1.0},
+            "sub/u_inv": {"cell_name": "INV", "dynamic_power": 20.0,
+                          "leakage_power": 2.0},
+            "sub/reg": {"cell_name": "DFF", "dynamic_power": 5.0,
+                        "leakage_power": 0.5},
+        },
+    }))
+    return build_design([str(top)], str(cell))
+
+
+def _custom_config():
+    from vlsi_viewer import instance_groups as ig
+    return ig.parse_metric_config({
+        "metrics": [
+            {"name": "B/I_dyn", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "dynamic_power"},
+            {"name": "B/I_area", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "area"},
+        ],
+        "instance_group": [
+            {"name": "B/I", "match": [
+                {"is_buffer": True}, {"is_inverter": True}]},
+        ],
+    })
+
+
+def _edit_bi_group(panel):
+    panel.name_edit.setText("B/I")
+    card = panel.condition_cards[0]
+    card.bool_checks["is_buffer"].setCheckState(Qt.Checked)
+    panel.add_condition()
+    panel.condition_cards[1].bool_checks["is_inverter"].setCheckState(Qt.Checked)
+    panel.compute_checks["dynamic_power"].setChecked(True)
+    panel.compute_names["dynamic_power"].setText("B/I_dyn")
+    panel.compute_checks["area"].setChecked(True)
+
+
+def test_group_panel_builds_config_from_conditions_and_computations(app):
+    from vlsi_viewer.ui_groups import GroupPanel
+    panel = GroupPanel()
+    emitted = []
+    panel.config_changed.connect(emitted.append)
+
+    _edit_bi_group(panel)
+    assert panel.compute_names["area"].text() == "B/I_area"
+    assert panel.apply() is True
+    assert panel.error_label.text() == ""
+    assert len(emitted) == 1
+    cfg = emitted[0]
+    assert [g.name for g in cfg.instance_groups] == ["B/I"]
+    assert cfg.group("B/I").match == (
+        {"is_buffer": True}, {"is_inverter": True})
+    assert [m.name for m in cfg.metrics] == ["B/I_area", "B/I_dyn"]
+    assert all(m.instance_group == "B/I" and m.metric_group == "custom"
+               for m in cfg.metrics)
+    assert panel.group_list.count() == 1
+
+    # Explicit False is kept; Any / blank attributes are omitted.
+    panel.new_group()
+    panel.name_edit.setText("DP")
+    card = panel.condition_cards[0]
+    card.bool_checks["is_buffer"].setCheckState(Qt.Checked)
+    card.bool_checks["is_clock_cell"].setCheckState(Qt.Unchecked)
+    card.text_edits["cell_name"].setText("^BUF")
+    card.min_edits["drive_size"].setText("1")
+    card.max_edits["drive_size"].setText("4")
+    panel.compute_checks["count"].setChecked(True)
+    assert panel.apply() is True
+    cfg = panel.config()
+    assert cfg.group("DP").match == ({
+        "is_buffer": True, "is_clock_cell": False,
+        "cell_name": {"regex": "^BUF"}, "drive_size": {"min": 1, "max": 4},
+    },)
+
+
+def test_group_panel_validates_before_emitting(app):
+    from vlsi_viewer.ui_groups import GroupPanel
+    panel = GroupPanel()
+    emitted = []
+    panel.config_changed.connect(emitted.append)
+
+    panel.name_edit.setText("X")
+    assert panel.apply() is False
+    assert "no filled attribute" in panel.error_label.text()
+
+    panel.condition_cards[0].bool_checks["is_buffer"].setCheckState(Qt.Checked)
+    assert panel.apply() is False
+    assert "computation" in panel.error_label.text()
+
+    panel.compute_checks["count"].setChecked(True)
+    assert panel.apply() is True
+    assert len(emitted) == 1
+
+    # Duplicate group name (case-insensitive).
+    panel.new_group()
+    panel.name_edit.setText("x")
+    panel.condition_cards[0].bool_checks["is_buffer"].setCheckState(Qt.Checked)
+    panel.compute_checks["count"].setChecked(True)
+    assert panel.apply() is False
+    assert "duplicate instance group" in panel.error_label.text()
+
+    # Duplicate metric name across groups.
+    panel.name_edit.setText("Y")
+    panel.compute_names["count"].setText("X_count")
+    assert panel.apply() is False
+    assert "duplicate metric name" in panel.error_label.text()
+    panel.compute_names["count"].setText("Y_count")
+
+    # Invalid regex.
+    panel.new_group()
+    panel.name_edit.setText("Z")
+    panel.condition_cards[0].text_edits["cell_name"].setText("(")
+    panel.compute_checks["count"].setChecked(True)
+    assert panel.apply() is False
+    assert "invalid regex" in panel.error_label.text()
+
+    # Invalid numeric bounds.
+    panel.condition_cards[0].text_edits["cell_name"].clear()
+    panel.condition_cards[0].min_edits["drive_size"].setText("5")
+    panel.condition_cards[0].max_edits["drive_size"].setText("2")
+    assert panel.apply() is False
+    assert "min > max" in panel.error_label.text()
+
+    # Nothing invalid was emitted after the first valid config.
+    assert len(emitted) == 1
+
+
+def test_group_panel_load_dump_delete_and_atomic_load(app, tmp_path):
+    import json
+    from vlsi_viewer.ui_groups import GroupPanel
+
+    panel = GroupPanel()
+    panel.set_config(_custom_config())
+    out = tmp_path / "groups.json"
+    panel.dump_to(out)
+    data = json.loads(out.read_text(encoding="utf-8"))
+    assert set(data) == {"metrics", "instance_group"}
+    assert set(data["metrics"][0]) == {
+        "name", "metric_group", "instance_group", "compute"}
+
+    other = GroupPanel()
+    emitted = []
+    other.config_changed.connect(emitted.append)
+    loaded = other.load_from(out)
+    assert loaded == panel.config()
+    assert len(emitted) == 1
+
+    # Invalid load leaves the applied config untouched.
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"metrics": [], "instance_group": [{"name": "A", '
+                   '"match": [{"nope": true}]}]}', encoding="utf-8")
+    before = other.config()
+    with pytest.raises(ValueError, match="unknown attribute"):
+        other.load_from(bad)
+    assert other.config() == before
+
+    assert other.delete_group() is True
+    assert other.config().instance_groups == ()
+    assert other.config().metrics == ()
+    assert len(emitted) == 2
+
+
+def test_mainwindow_custom_metric_group_end_to_end(app, tmp_path):
+    design = _custom_group_design(tmp_path)
+    w = MainWindow(design)
+    try:
+        assert w._group_panel is not None and w._group_dock is not None
+        assert w.groups_action.text() == "Groups"
+        assert w._group_dock.isHidden()
+        assert w._metric_group == "common"
+
+        panel = w._group_panel
+        _edit_bi_group(panel)
+        assert panel.apply() is True
+
+        # First custom metric switches the metric group to Custom.
+        assert w._metric_group == "custom"
+        assert w.metric_group_button.text() == "Metrics: Custom"
+        assert w.metric_group_button.isEnabled()
+        assert w._metric_group_actions["custom"].isEnabled()
+        assert "No custom metrics" not in w._metric_group_actions["custom"].toolTip()
+        col_dyn = w._tree.column_index("custom:B/I_dyn")
+        col_area = w._tree.column_index("custom:B/I_area")
+        assert col_dyn is not None and col_area is not None
+        assert w._tree.column_index("area") is None
+        view = w._tree._view
+        assert [c.label for c in view.columns] == ["B/I_area", "B/I_dyn"]
+        by_key = {c.key: c for c in view.columns}
+        assert by_key["custom:B/I_dyn"].series.loc["TOP"] == pytest.approx(30.0)
+        assert by_key["custom:B/I_area"].series.loc["TOP"] == pytest.approx(3.0)
+        labels = [a.text() for a in w.metrics_menu.actions()]
+        assert labels == ["B/I_area", "B/I_dyn"]
+
+        # Include macros does not hide custom columns.
+        w.macro_check.setChecked(True)
+        assert w._tree.column_index("custom:B/I_dyn") is not None
+
+        # Hidden-column state survives group switches.
+        _action(w.metrics_menu, "B/I_dyn").trigger()
+        assert w._tree.isColumnHidden(w._tree.column_index("custom:B/I_dyn"))
+        w._on_metric_group("common")
+        assert w._metric_group == "common"
+        assert w._tree.column_index("custom:B/I_dyn") is None
+        w._on_metric_group("custom")
+        assert w._tree.isColumnHidden(w._tree.column_index("custom:B/I_dyn"))
+
+        # Deleting the last custom group falls back to Common.
+        assert panel.delete_group() is True
+        assert w._metric_group == "common"
+        assert w.metric_group_button.text() == "Metrics: Common"
+        assert not w._metric_group_actions["custom"].isEnabled()
+        assert w._tree.column_index("area") is not None
+        w._on_metric_group("custom")  # rejected while disabled
+        assert w._metric_group == "common"
+    finally:
+        w.close()
+
+
+def test_custom_group_without_power_enables_switch_and_disables_when_removed(app, tmp_path):
+    design, physical, _region = _region_fixture(tmp_path)
+    assert not design.has_power
+    w = MainWindow(design, physical=physical)
+    try:
+        assert not w.metric_group_button.isEnabled()
+        assert "No power" in w.metric_group_button.toolTip()
+        cfg = _custom_config()
+        w._group_panel.set_config(cfg)
+        w._on_groups_changed(cfg)
+        assert w._metric_group == "custom"
+        assert w.metric_group_button.isEnabled()
+        assert w._metric_group_actions["custom"].isEnabled()
+        assert not w._metric_group_actions["power"].isEnabled()
+        w._group_panel.delete_group()
+        assert w._metric_group == "common"
+        assert not w.metric_group_button.isEnabled()
+        assert "No power" in w.metric_group_button.toolTip()
+    finally:
+        w.close()
+
+
+def test_custom_metrics_follow_region_and_compare(app, tmp_path):
+    from vlsi_viewer import instance_groups as ig
+
+    design, physical, region = _region_fixture(tmp_path)
+    cfg = ig.parse_metric_config({
+        "metrics": [
+            {"name": "INV_area", "metric_group": "custom",
+             "instance_group": "INV", "compute": "area"},
+            {"name": "INV_cnt", "metric_group": "custom",
+             "instance_group": "INV", "compute": "count"},
+        ],
+        "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+    })
+    w = MainWindow(design, physical=physical)
+    try:
+        w._on_groups_changed(cfg)
+        assert w._metric_group == "custom"
+        w._on_region_selected(region.selection)
+        assert _wait_until(app, lambda: w._region is not None)
+        col_area = w._region_tree.column_index("custom:INV_area")
+        col_cnt = w._region_tree.column_index("custom:INV_cnt")
+        assert col_area is not None and col_cnt is not None
+        cols = {c.key: c for c in w._region_tree._view.columns}
+        assert cols["custom:INV_area"].series.get("TOP") == pytest.approx(8.0)
+        assert cols["custom:INV_cnt"].series.get("TOP") == pytest.approx(2.0)
+    finally:
+        w.close()
+
+    cw = MainWindow(design, design)
+    try:
+        cw._on_groups_changed(cfg)
+        assert cw._metric_group == "custom"
+        for tree in (cw._compare.v1, cw._compare.v2):
+            labels = [c.label for c in tree._view.columns]
+            assert labels == ["INV_area", "INV_cnt"]
+        diff_labels = [c.label for c in cw._compare.diff._view.columns]
+        assert "ΔINV_area" in diff_labels and "ΔINV_area%" in diff_labels
+    finally:
+        cw.close()
+
+
+# ---------------------------------------------------------------------------
+# Instance-group highlights in the Layout map
+# ---------------------------------------------------------------------------
+
+def _group_highlight_fixture(tmp_path):
+    import json
+    from vlsi_viewer import instance_groups as ig
+    from vlsi_viewer.metrics import build_design
+    from vlsi_viewer.physical import build_physical
+
+    cell = tmp_path / "gh_cell.json"
+    cell.write_text(json.dumps({
+        "BUF": {"area": 4, "size_x": 2, "size_y": 2, "is_buffer": True},
+        "NAND": {"area": 4, "size_x": 2, "size_y": 2},
+        "INV": {"area": 4, "size_x": 2, "size_y": 2, "is_inverter": True},
+        "M1": {"area": 16, "size_x": 4, "size_y": 4, "is_macro": True},
+        "TAP": {"area": 1, "size_x": 1, "size_y": 1, "is_physical_only": True},
+    }))
+    top = tmp_path / "gh_top.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [[0, 0], [20, 20]],
+        "instances": {
+            "buf": {"cell_name": "BUF", "location_x": 0, "location_y": 0,
+                    "dynamic_power": 2.0},
+            "nand": {"cell_name": "NAND", "location_x": 4, "location_y": 0,
+                     "dynamic_power": 3.0},
+            "inv": {"cell_name": "INV", "location_x": 8, "location_y": 0,
+                    "dynamic_power": 4.0},
+            "m": {"cell_name": "M1", "location_x": 14, "location_y": 14},
+            "tap": {"cell_name": "TAP", "location_x": 12, "location_y": 0},
+        },
+    }))
+    paths = [str(top)]
+    design = build_design(paths, str(cell))
+    physical = build_physical(paths, str(cell), grid_size=4.0)
+    groups = [
+        ig.InstanceGroupDef("B/I", ({"is_buffer": True}, {"is_inverter": True})),
+        ig.InstanceGroupDef("Macro", ({"is_macro": True},)),
+        ig.InstanceGroupDef("All", ()),
+    ]
+    return design, physical, groups
+
+
+def test_layout_group_highlight_recolors_matching_cells_and_macros(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    _design, physical, groups = _group_highlight_fixture(tmp_path)
+    bi, macro, all_logic = groups
+    pixel, width, height = shadow_grid(physical.extent, physical.grid_size)
+    view = LayoutView(physical)
+    base = view._shadow_pixmap()
+
+    def at(x, y):
+        return (int(x / pixel), height - 1 - int(y / pixel))
+
+    view.set_highlights([], [(bi, QColor("#ff0000")), (macro, QColor("#0000ff"))])
+    assert _wait_until(app, lambda: view._shadow_pixmap() is not base)
+    image = view._pix_item.pixmap().toImage()
+    assert image.pixelColor(*at(1, 1)).name() == "#ff0000"     # BUF
+    assert image.pixelColor(*at(5, 1)).name() == QColor(*SHADOW_RGB).name()  # NAND
+    assert image.pixelColor(*at(9, 1)).name() == "#ff0000"     # INV
+    assert len(view._highlight_macro_items) == 1
+    assert view._highlight_macro_items[0].brush().color().name() == "#0000ff"
+
+    # Later checked group wins: All (logic only) paints over B/I and macros.
+    view.set_highlights([], [(bi, QColor("#ff0000")),
+                             (all_logic, QColor("#00ff00"))])
+    assert _wait_until(app, lambda: view._shadow_pixmap().toImage()
+                       .pixelColor(*at(5, 1)).name() == "#00ff00")
+    image = view._shadow_pixmap().toImage()
+    assert image.pixelColor(*at(1, 1)).name() == "#00ff00"
+    assert image.pixelColor(*at(5, 1)).name() == "#00ff00"
+    # Physical-only TAP is outside the logic population: stays baseline grey.
+    assert image.pixelColor(*at(12.5, 0.5)).name() == QColor(*SHADOW_RGB).name()
+    assert view._highlight_macro_items[0].brush().color().name() == "#00ff00"
+
+    view.set_highlights([], [])
+    assert _wait_until(app, lambda: view._shadow_pixmap().toImage()
+                       .pixelColor(*at(1, 1)).name() == QColor(*SHADOW_RGB).name())
+    assert view._highlight_macro_items == []
+
+
+def test_mainwindow_group_highlight_follows_panel_and_group_edits(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer import instance_groups as ig
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+
+    design, physical, _groups = _group_highlight_fixture(tmp_path)
+    cfg = ig.parse_metric_config({
+        "metrics": [
+            {"name": "BI_area", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "area"},
+            {"name": "Macro_cnt", "metric_group": "custom",
+             "instance_group": "Macro", "compute": "count"},
+        ],
+        "instance_group": [
+            {"name": "B/I", "match": [
+                {"is_buffer": True}, {"is_inverter": True}]},
+            {"name": "Macro", "match": [{"is_macro": True}]},
+        ],
+    })
+    w = MainWindow(design, physical=physical)
+    try:
+        w._group_panel.set_config(cfg)
+        w._on_groups_changed(cfg)
+        hp = w._highlight_panel
+        assert [r.check.text() for r in hp._group_rows] == ["B/I", "Macro"]
+
+        hp._group_rows[0].check.setChecked(True)
+        assert [g.name for g, _c in w._layout._group_highlights] == ["B/I"]
+        pixel, width, height = shadow_grid(physical.extent, physical.grid_size)
+
+        def at(x, y):
+            return (int(x / pixel), height - 1 - int(y / pixel))
+
+        assert _wait_until(
+            app, lambda: w._layout._shadow_pixmap().toImage()
+            .pixelColor(*at(1, 1)).name() == hp._group_rows[0].color.name())
+
+        hp._group_rows[1].check.setChecked(True)
+        assert [g.name for g, _c in w._layout._group_highlights] == ["B/I", "Macro"]
+        assert len(w._layout._highlight_macro_items) == 1
+
+        # Deleting the B/I group removes its row and its highlight; Macro stays.
+        assert w._group_panel.delete_group() is True
+        assert [g.name for g, _c in w._layout._group_highlights] == ["Macro"]
+        assert [r.check.text() for r in hp._group_rows] == ["Macro"]
+        image = w._layout._shadow_pixmap().toImage()
+        assert image.pixelColor(*at(1, 1)).name() == QColor(*SHADOW_RGB).name()
+    finally:
+        w.close()
+
+
+def test_group_panel_default_names_follow_group_rename(app):
+    from vlsi_viewer.ui_groups import GroupPanel
+
+    panel = GroupPanel()
+    panel.name_edit.setText("B/I")
+    panel.condition_cards[0].bool_checks["is_buffer"].setCheckState(Qt.Checked)
+    panel.compute_checks["dynamic_power"].setChecked(True)
+    auto = panel.compute_names["dynamic_power"]
+    assert auto.text() == "B/I_dynamic_power"
+    panel.name_edit.setText("Buffers")
+    assert auto.text() == "Buffers_dynamic_power"
+
+    # A customized name is kept when the group is renamed.
+    panel.compute_checks["area"].setChecked(True)
+    area = panel.compute_names["area"]
+    area.setText("MyArea")
+    area.textEdited.emit("MyArea")  # user edit marks it customized
+    panel.name_edit.setText("Buf")
+    assert auto.text() == "Buf_dynamic_power"
+    assert area.text() == "MyArea"
+    assert panel.apply() is True
+    assert {m.name for m in panel.config().metrics} == {
+        "Buf_dynamic_power", "MyArea"}
+
+
+def test_custom_percent_metric_compare_labels_and_gradient_range(app, tmp_path):
+    from vlsi_viewer import instance_groups as ig, schema
+    from vlsi_viewer.model import diff_columns
+
+    design = _custom_group_design(tmp_path)
+    cfg = ig.parse_metric_config({
+        "metrics": [
+            {"name": "INV_share", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "dynamic_ratio"},
+        ],
+        "instance_group": [
+            {"name": "B/I", "match": [{"is_buffer": True}, {"is_inverter": True}]},
+        ],
+    })
+    cols = diff_columns(design, design, group="custom", custom_config=cfg)
+    assert [c.label for c in cols] == ["ΔINV_share", "ΔINV_share%"]
+    assert cols[1].range_key == "dyn_ratio_rel"
+    assert schema.gradient_range(cols[1].range_key) == (-0.5, 0.5)
+    # Builtin percent labels keep their existing ΔULVT / ΔULVT% form.
+    builtin = diff_columns(design, design, group="common")
+    labels = [c.label for c in builtin]
+    assert "ΔULVT" in labels and "ΔULVT%" in labels

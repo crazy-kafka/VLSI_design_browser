@@ -6,7 +6,8 @@ import pytest
 
 from vlsi_viewer.layout_map import (
     SHADOW_ARGB, SHADOW_MAX_SIDE, SHADOW_OVERSAMPLE, build_shadow, composite_shadow,
-    rasterize_box_range, rasterize_boxes, shadow_argb, shadow_grid,
+    rasterize_box_indices, rasterize_box_range, rasterize_boxes, shadow_argb,
+    shadow_grid,
 )
 
 
@@ -201,3 +202,58 @@ def test_composite_shadow_handles_empty_inputs():
     assert not composite_shadow(empty, no_boxes, None, extent, 1.0, []).any()
     assert not composite_shadow(
         empty, no_boxes, None, extent, 1.0, [(0, 0, 0xFFFF0000)]).any()
+
+
+def test_rasterize_box_indices_matches_the_selected_full_raster():
+    boxes = np.array([
+        [0, 0, 2, 2], [4, 0, 6, 2], [0, 4, 2, 6], [4, 4, 6, 6],
+    ], dtype=np.float32)
+    extent = (0.0, 0.0, 10.0, 10.0)
+    pixel, w, h = shadow_grid(extent, 2.0)
+    idx = np.array([0, 2])
+    mask, row0, col0 = rasterize_box_indices(
+        boxes, None, idx, extent, pixel, w, h)
+    want = rasterize_boxes(boxes[idx], extent, pixel, w, h)
+    ys, xs = np.nonzero(want)
+    assert row0 == int(ys.min()) and col0 == int(xs.min())
+    assert mask.shape == (int(ys.max() - ys.min() + 1),
+                          int(xs.max() - xs.min() + 1))
+    assert np.array_equal(mask, want[row0:row0 + mask.shape[0],
+                                     col0:col0 + mask.shape[1]])
+
+
+def test_rasterize_box_indices_respects_include_and_empty_selections():
+    boxes = np.array([[0, 0, 2, 2], [4, 4, 6, 6]], dtype=np.float32)
+    extent = (0.0, 0.0, 10.0, 10.0)
+    pixel, w, h = shadow_grid(extent, 2.0)
+    assert rasterize_box_indices(
+        boxes, None, [], extent, pixel, w, h) == (None, 0, 0)
+    include = np.array([False, True])
+    assert rasterize_box_indices(
+        boxes, include, [0], extent, pixel, w, h) == (None, 0, 0)
+
+
+def test_composite_shadow_accepts_index_and_boolean_selections_in_order():
+    boxes = np.array([
+        [0, 0, 2, 2], [2, 0, 4, 2], [0, 2, 2, 4], [2, 2, 4, 4],
+    ], dtype=np.float32)
+    extent = (0.0, 0.0, 4.0, 4.0)
+    pixel, w, h = shadow_grid(extent, 1.0)
+    base = rasterize_boxes(boxes, extent, pixel, w, h)
+    red, blue = 0xFFFF0000, 0xFF0000FF
+    out = composite_shadow(
+        base, boxes, None, extent, pixel,
+        [(np.array([0, 2]), red), (np.array([False, False, True, True]), blue)])
+    # Probe a pixel inside the bottom-left box (row 0 is bottom-up).
+    def at(x, y):
+        row = int(y / pixel)
+        col = int(x / pixel)
+        return int(out[row, col])
+    assert at(1, 1) == red       # selected by indices, not by the later mask
+    assert at(3, 1) == SHADOW_ARGB
+    assert at(1, 3) == blue      # selected by both; later selection wins
+    assert at(3, 3) == blue
+    # Empty selection is a no-op.
+    same = composite_shadow(base, boxes, None, extent, pixel,
+                            [(np.array([], dtype=np.intp), red)])
+    assert np.array_equal(same, shadow_argb(base))

@@ -4,7 +4,7 @@ import json
 import pytest
 
 from vlsi_viewer import schema
-from vlsi_viewer.metrics import RAW_COLS, build_design
+from vlsi_viewer.metrics import build_design
 from vlsi_viewer.model import view_for_region
 from vlsi_viewer.physical import build_physical
 from vlsi_viewer.region import RegionData, RegionSelection, selection_from_points
@@ -99,21 +99,20 @@ def test_selection_of_the_whole_die():
     assert s.tile_count == 25
 
 
-def test_region_stats_intersect_and_apportion(tmp_path):
+def test_region_metrics_intersect_and_apportion(tmp_path):
     design, physical = _design_and_physical(tmp_path)
     region = RegionData(physical, design, _select(0, 0, 3, 3))
 
-    got = region.stats("TOP")
-    assert set(got) == set(RAW_COLS)
+    got = region.metric_values("TOP")
     # u1/a is fully inside; u1/b straddles x=4 and contributes half its area and bits.
     assert got["count"] == 2
     assert got["area"] == pytest.approx(4.0 + 3.0 * 0.5)
-    assert got["ulvt_area"] == pytest.approx(3.0 * 0.5)
+    assert got["ulvt_ratio"] == pytest.approx((3.0 * 0.5) / (4.0 + 3.0 * 0.5))
     assert got["bi_area"] == pytest.approx(4.0)
     assert got["bi_count"] == 1
-    assert got["reg_bits"] == pytest.approx(1.0)
-    assert got["mb_bits"] == pytest.approx(1.0)
-    assert got["d1d2_count"] == 1
+    assert got["bits"] == pytest.approx(1.0)
+    assert got["mb_ratio"] == pytest.approx(1.0)
+    assert got["d1d2_ratio"] == pytest.approx(0.5)
     assert got["macro_count"] == 0
     assert got["macro_area"] == pytest.approx(0.0)
     # Power follows the area overlap: u1/a is full, u1/b straddles the edge.
@@ -146,7 +145,7 @@ def test_region_bi_dynamic_power_excludes_clock_cells(tmp_path):
     physical = build_physical(paths, str(cell), grid_size=2.0)
     full = RegionSelection(rect=(-1.0, -1.0, 5.0, 3.0),
                            col0=0, row0=0, col1=1, row1=0)
-    got = RegionData(physical, design, full).stats("TOP")
+    got = RegionData(physical, design, full).metric_values("TOP")
     assert got["dynamic_power"] == pytest.approx(9.0)
     assert got["bi_dynamic_power"] == pytest.approx(2.0)
 
@@ -155,7 +154,7 @@ def test_region_excludes_boxes_that_only_touch_the_edge(tmp_path):
     design, physical = _design_and_physical(tmp_path)
     region = RegionData(physical, design, _select(0, 0, 3, 3))
     # TOP/edge starts at x=4, the selection's right edge: zero overlap, not counted.
-    assert region.stats("TOP")["count"] == 2
+    assert region.metric_values("TOP")["count"] == 2
 
 
 def test_region_excludes_physical_only_instances(tmp_path):
@@ -163,7 +162,7 @@ def test_region_excludes_physical_only_instances(tmp_path):
     # Tile (1,1) contains only the TAP instance.
     region = RegionData(physical, design, _select(4, 4, 5, 5))
     assert region.selected_count == 0
-    assert region.stats("TOP") is None
+    assert region.metric_values("TOP") == {}
     assert region.any_selected("TOP") is False
 
 
@@ -171,7 +170,7 @@ def test_region_macro_stats(tmp_path):
     design, physical = _design_and_physical(tmp_path)
     # Tile (3,3) is [12,12,16,16], a quarter of the 10x10 macro: area 16.
     region = RegionData(physical, design, _select(12, 12, 12.1, 12.1))
-    got = region.stats("TOP")
+    got = region.metric_values("TOP")
     assert got["macro_count"] == 1
     assert got["macro_area"] == pytest.approx(16.0)
     assert got["count"] == 0
@@ -260,7 +259,7 @@ def test_region_zero_area_box_does_not_divide_by_zero(tmp_path):
     physical = build_physical(paths, str(cell), grid_size=4.0)
     selection = selection_from_points(0, 0, 1, 1, (0, 0, 8, 8), 4.0, 2, 2)
     region = RegionData(physical, design, selection)
-    got = region.stats("TOP")
+    got = region.metric_values("TOP")
     assert got["count"] == 1
     assert got["area"] == pytest.approx(0.0)
 
@@ -269,7 +268,7 @@ def test_region_power_split_and_ratios_use_design_total(tmp_path):
     full = RegionSelection(rect=(-10.0, -10.0, 30.0, 30.0),
                            col0=0, row0=0, col1=4, row1=4)
     region = RegionData(physical, design, full)
-    got = region.stats("TOP")
+    got = region.metric_values("TOP")
     # TOP: edge C1 (comb) 6/5; SUB placed twice: a C1 (comb) 2/1 and b C2 (seq) 4/3
     # each; m M1 (macro) 8/7.
     assert got["comb_dynamic_power"] == pytest.approx(10.0)
@@ -288,3 +287,45 @@ def test_region_power_split_and_ratios_use_design_total(tmp_path):
     assert mv["lk_ratio"] == pytest.approx(2.5 / 20.0)
     assert mv["total_ratio"] == pytest.approx(6.5 / 46.0)
     assert mv["total_power"] == pytest.approx(6.5)
+
+
+def test_region_custom_metrics_match_tree_and_use_design_totals(tmp_path):
+    from vlsi_viewer import instance_groups as ig
+    from vlsi_viewer.model import view_for_region
+
+    design, physical = _design_and_physical(tmp_path)
+    cfg = ig.parse_metric_config({
+        "metrics": [
+            {"name": "B/I_dyn", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "dynamic_power"},
+            {"name": "B/I_area", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "area"},
+            {"name": "B/I_share", "metric_group": "custom",
+             "instance_group": "B/I", "compute": "dynamic_ratio"},
+        ],
+        "instance_group": [
+            {"name": "B/I", "match": [{"is_inverter": True}]},
+        ],
+    })
+    specs = schema.specs_for(False, "custom", cfg)
+
+    full = RegionSelection(rect=(-10.0, -10.0, 30.0, 30.0),
+                           col0=0, row0=0, col1=4, row1=4)
+    full_region = RegionData(physical, design, full)
+    tree = design.metric_values_for(specs, cfg)
+    got = full_region.values("TOP", specs, cfg)
+    for spec in specs:
+        assert got[spec.key] == pytest.approx(float(tree.loc["TOP", spec.key]),
+                                              nan_ok=True)
+
+    partial = RegionData(physical, design, _select(0, 0, 3, 3))
+    got = partial.values("TOP", specs, cfg)
+    assert got["custom:B/I_dyn"] == pytest.approx(2.0)
+    assert got["custom:B/I_area"] == pytest.approx(4.0)
+    # Share of the full-design dynamic total (26), not the selected region.
+    assert got["custom:B/I_share"] == pytest.approx(2.0 / 26.0)
+
+    view = view_for_region(partial, group="custom", custom_config=cfg)
+    assert [c.label for c in view.columns] == ["B/I_dyn", "B/I_area", "B/I_share"]
+    assert view.columns[0].series.get("TOP") == pytest.approx(2.0)
+    assert view.columns[0].series.get("TOP/u2", None) is None

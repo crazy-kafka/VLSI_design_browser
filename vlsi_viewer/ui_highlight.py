@@ -4,8 +4,8 @@ import json
 from PyQt5.QtCore import QSize, pyqtSignal
 from PyQt5.QtGui import QColor, QIcon, QPixmap
 from PyQt5.QtWidgets import (
-    QColorDialog, QFileDialog, QHBoxLayout, QLineEdit, QMessageBox, QPushButton,
-    QScrollArea, QToolButton, QVBoxLayout, QWidget,
+    QCheckBox, QColorDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
 # Saturated colours that stay distinct on the grey cell silhouette; registered as the
@@ -61,20 +61,73 @@ def parse_highlight_config(data, top_name):
     return out
 
 
-def highlight_config_text(mapping):
-    """Dump a highlight mapping as sorted, canonical JSON text."""
-    data = {path: color.name() for path, color in sorted(mapping.items())}
+def _parse_group_colors(data):
+    if not isinstance(data, dict):
+        raise ValueError("instance_groups must be a JSON object")
+    out = {}
+    for name, value in data.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("instance group highlight names must be non-empty strings")
+        if not isinstance(value, str):
+            raise ValueError(f"color for {name!r} must be a string")
+        color = QColor(value.strip())
+        if not color.isValid():
+            raise ValueError(f"invalid color {value!r} for {name!r}")
+        color.setAlpha(255)
+        out[name.strip()] = color
+    return out
+
+
+def parse_highlight_document(data, top_name):
+    """Parse either the legacy flat map or the hierarchies + instance_groups form."""
+    if not isinstance(data, dict):
+        raise ValueError("highlight config must be a JSON object")
+    nested = any(key in data and isinstance(data[key], dict)
+                 for key in ("hierarchies", "instance_groups"))
+    if not nested:
+        return parse_highlight_config(data, top_name), {}
+    unknown = set(data) - {"hierarchies", "instance_groups"}
+    if unknown:
+        raise ValueError(f"unknown highlight config key {sorted(unknown)[0]!r}")
+    hier = parse_highlight_config(data.get("hierarchies") or {}, top_name)
+    groups = _parse_group_colors(data.get("instance_groups") or {})
+    return hier, groups
+
+
+def highlight_config_text(mapping, group_mapping=None):
+    """Dump a highlight mapping as sorted, canonical JSON text.
+
+    Without group highlights this is the legacy flat ``{path: color}`` object;
+    with them it is ``{"hierarchies": ..., "instance_groups": ...}``.
+    """
+    if not group_mapping:
+        data = {path: color.name() for path, color in sorted(mapping.items())}
+        return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    data = {
+        "hierarchies": {path: color.name()
+                        for path, color in sorted(mapping.items())},
+        "instance_groups": {name: color.name()
+                            for name, color in sorted(group_mapping.items())},
+    }
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
-def read_highlight_config(path, top_name):
+def read_highlight_document(path, top_name):
     with open(path, "r", encoding="utf-8") as fh:
-        return parse_highlight_config(json.load(fh), top_name)
+        return parse_highlight_document(json.load(fh), top_name)
 
 
-def write_highlight_config(path, mapping):
+def read_highlight_config(path, top_name):
+    return read_highlight_document(path, top_name)[0]
+
+
+def write_highlight_config(path, mapping, group_mapping=None):
     with open(path, "w", encoding="utf-8") as fh:
-        fh.write(highlight_config_text(mapping))
+        fh.write(highlight_config_text(mapping, group_mapping))
+
+
+def write_highlight_document(path, mapping, group_mapping=None):
+    write_highlight_config(path, mapping, group_mapping)
 
 
 def _swatch_icon(color):
@@ -94,6 +147,17 @@ class _Row:
         self.color = color
 
 
+class _GroupRow:
+    """One instance-group highlight row: checkbox + swatch + colour."""
+
+    def __init__(self, widget, check, swatch, color, group):
+        self.widget = widget
+        self.check = check
+        self.swatch = swatch
+        self.color = color
+        self.group = group
+
+
 class HighlightPanel(QWidget):
     """Rows of hierarchy path + colour; emits the whole mapping on every commit.
 
@@ -103,12 +167,16 @@ class HighlightPanel(QWidget):
     """
 
     changed = pyqtSignal(dict)
+    groups_changed = pyqtSignal(dict)
 
     def __init__(self, top_name, parent=None):
         super().__init__(parent)
         self._top_name = top_name
         self._rows = []
         self._syncing = False
+        self._group_defs = []
+        self._group_rows = []
+        self._group_syncing = False
         self._color_picker = self._default_pick
 
         self._rows_host = QWidget()
@@ -134,8 +202,20 @@ class HighlightPanel(QWidget):
         buttons.addWidget(load_btn)
         buttons.addWidget(dump_btn)
 
+        self._group_host = QWidget()
+        self._group_layout = QVBoxLayout(self._group_host)
+        self._group_layout.setContentsMargins(0, 0, 0, 0)
+        self._group_layout.setSpacing(4)
+        self._group_layout.addStretch(1)
+        group_scroll = QScrollArea()
+        group_scroll.setWidgetResizable(True)
+        group_scroll.setWidget(self._group_host)
+        group_scroll.setMaximumHeight(120)
+
         root = QVBoxLayout(self)
         root.addWidget(scroll, 1)
+        root.addWidget(QLabel("Instance groups"))
+        root.addWidget(group_scroll)
         root.addLayout(buttons)
 
     # -- rows --------------------------------------------------------------
@@ -278,15 +358,111 @@ class HighlightPanel(QWidget):
         self._commit()
         return True
 
+    # -- instance groups ---------------------------------------------------
+    def _clear_group_rows(self):
+        for row in self._group_rows:
+            self._group_layout.removeWidget(row.widget)
+            row.widget.setParent(None)
+            row.widget.deleteLater()
+        self._group_rows = []
+
+    def _new_group_row(self, group, checked, color):
+        color = QColor(color)
+        color.setAlpha(255)
+        check = QCheckBox(group.name)
+        check.setChecked(bool(checked))
+
+        swatch = QToolButton()
+        swatch.setFixedSize(24, 24)
+        swatch.setIconSize(QSize(16, 16))
+        swatch.setIcon(_swatch_icon(color))
+        swatch.setToolTip(color.name())
+
+        widget = QWidget()
+        row_layout = QHBoxLayout(widget)
+        row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.addWidget(check, 1)
+        row_layout.addWidget(swatch)
+        row = _GroupRow(widget, check, swatch, QColor(color), group)
+        check.toggled.connect(lambda _checked=False: self._commit_groups())
+        swatch.clicked.connect(
+            lambda _checked=False, r=row: self._pick_group_color(r))
+        self._group_rows.append(row)
+        self._group_layout.insertWidget(self._group_layout.count() - 1, widget)
+        return row
+
+    def set_group_defs(self, groups):
+        """Sync rows with applied instance groups; preserves checked/colour state."""
+        groups = list(groups)
+        previous = {row.group.name: row for row in self._group_rows}
+        self._group_syncing = True
+        try:
+            self._clear_group_rows()
+            for index, group in enumerate(groups):
+                old = previous.get(group.name)
+                color = (QColor(old.color) if old is not None
+                         else QColor(PRESET_COLORS[index % len(PRESET_COLORS)]))
+                checked = old.check.isChecked() if old is not None else False
+                self._new_group_row(group, checked, color)
+            self._group_defs = groups
+        finally:
+            self._group_syncing = False
+        self._commit_groups()
+
+    def group_highlights(self):
+        out = {}
+        for row in self._group_rows:
+            if row.check.isChecked():
+                out[row.group.name] = QColor(row.color)
+        return out
+
+    def set_group_highlights(self, mapping):
+        """Programmatically check/colour known groups without emitting."""
+        self._group_syncing = True
+        try:
+            for row in self._group_rows:
+                if row.group.name in mapping:
+                    row.check.setChecked(True)
+                    color = QColor(mapping[row.group.name])
+                    color.setAlpha(255)
+                    row.color = color
+                    row.swatch.setIcon(_swatch_icon(color))
+                    row.swatch.setToolTip(color.name())
+                else:
+                    row.check.setChecked(False)
+        finally:
+            self._group_syncing = False
+
+    def _pick_group_color(self, row):
+        color = self.pick_color(row.color)
+        if color is None or not color.isValid():
+            return
+        color.setAlpha(255)
+        row.color = QColor(color)
+        row.swatch.setIcon(_swatch_icon(color))
+        row.swatch.setToolTip(color.name())
+        self._commit_groups()
+
+    def _commit_groups(self):
+        if self._group_syncing:
+            return
+        self.groups_changed.emit(self.group_highlights())
+
     # -- config files ------------------------------------------------------
     def load_from(self, path):
-        mapping = read_highlight_config(path, self._top_name)   # parse before touching rows
+        mapping, groups = read_highlight_document(path, self._top_name)
         self.set_highlights(mapping)
+        self.set_group_highlights(groups)
         self._commit()
+        self._commit_groups()
         return mapping
 
     def dump_to(self, path):
-        write_highlight_config(path, self.highlights())
+        groups = self.group_highlights()
+        if groups:
+            write_highlight_document(path, self.highlights(), groups)
+        else:
+            write_highlight_config(path, self.highlights())
 
     def _on_load(self):
         path, _filter = QFileDialog.getOpenFileName(

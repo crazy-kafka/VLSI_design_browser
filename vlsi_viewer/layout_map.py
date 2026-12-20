@@ -23,23 +23,31 @@ def shadow_grid(extent, grid_size, max_side=SHADOW_MAX_SIDE):
 
 
 def _rasterize_window(boxes, extent, pixel, width, height, col0, row0,
-                      win_width, win_height, include=None, chunk=1 << 20):
+                      win_width, win_height, include=None, chunk=1 << 20,
+                      select=None):
     """Occupancy restricted to a pixel window, using the global lattice indices.
 
     Box→pixel mapping uses the same float32 array arithmetic as the full
     rasterizer; only the accumulation is offset into the window. A range raster
     is therefore exactly the corresponding window of a full raster, including
-    at float32 pixel boundaries.
+    at float32 pixel boundaries. ``select`` restricts the raster to arbitrary
+    box indices (the group-highlight path) instead of a contiguous range.
     """
     x0, y0, x1, y1 = extent
     w1, h1 = win_width + 1, win_height + 1
     acc = np.zeros(h1 * w1, dtype=np.int64)
 
-    n = len(boxes)
+    n = len(select) if select is not None else len(boxes)
     for start in range(0, n, chunk):
-        b = boxes[start:start + chunk]
-        if include is not None:
-            b = b[include[start:start + chunk]]
+        if select is None:
+            b = boxes[start:start + chunk]
+            if include is not None:
+                b = b[include[start:start + chunk]]
+        else:
+            sel = select[start:start + chunk]
+            b = boxes[sel]
+            if include is not None:
+                b = b[include[sel]]
         if not len(b):
             continue
 
@@ -165,21 +173,108 @@ def rasterize_box_range(boxes, include, lo, hi, extent, pixel, width, height,
     return mask, row0, col0
 
 
+def rasterize_box_indices(boxes, include, indices, extent, pixel, width, height,
+                          chunk=1 << 20):
+    """Occupancy of arbitrary ``indices`` in their own pixel-aligned window.
+
+    Same contract as :func:`rasterize_box_range`; the window is the clipped
+    bounding box of the selected, included boxes on the global pixel lattice.
+    """
+    idx = np.asarray(indices, dtype=np.intp).ravel()
+    if idx.size == 0:
+        return None, 0, 0
+    if include is not None:
+        idx = idx[np.asarray(include, dtype=bool)[idx]]
+        if idx.size == 0:
+            return None, 0, 0
+
+    x0, y0, x1, y1 = extent
+    min_c0 = min_r0 = None
+    max_c1 = max_r1 = None
+    for start in range(0, idx.size, chunk):
+        b = boxes[idx[start:start + chunk]]
+        bx0 = np.minimum(b[:, 0], b[:, 2])
+        bx1 = np.maximum(b[:, 0], b[:, 2])
+        by0 = np.minimum(b[:, 1], b[:, 3])
+        by1 = np.maximum(b[:, 1], b[:, 3])
+        bx0 = np.clip(bx0, x0, x1)
+        bx1 = np.clip(bx1, x0, x1)
+        by0 = np.clip(by0, y0, y1)
+        by1 = np.clip(by1, y0, y1)
+        live = (bx1 > bx0) & (by1 > by0)
+        if not live.any():
+            continue
+        bx0, bx1, by0, by1 = bx0[live], bx1[live], by0[live], by1[live]
+        c0 = np.floor((bx0 - x0) / pixel).astype(np.int32)
+        c1 = np.ceil((bx1 - x0) / pixel - 1e-9).astype(np.int32) - 1
+        r0 = np.floor((by0 - y0) / pixel).astype(np.int32)
+        r1 = np.ceil((by1 - y0) / pixel - 1e-9).astype(np.int32) - 1
+        c0 = np.clip(c0, 0, width - 1)
+        c1 = np.clip(c1, 0, width - 1)
+        r0 = np.clip(r0, 0, height - 1)
+        r1 = np.clip(r1, 0, height - 1)
+        live = (c1 >= c0) & (r1 >= r0)
+        if not live.any():
+            continue
+        c0, c1, r0, r1 = c0[live], c1[live], r0[live], r1[live]
+        lo_c, hi_c = int(c0.min()), int(c1.max())
+        lo_r, hi_r = int(r0.min()), int(r1.max())
+        min_c0 = lo_c if min_c0 is None else min(min_c0, lo_c)
+        max_c1 = hi_c if max_c1 is None else max(max_c1, hi_c)
+        min_r0 = lo_r if min_r0 is None else min(min_r0, lo_r)
+        max_r1 = hi_r if max_r1 is None else max(max_r1, hi_r)
+    if min_c0 is None:
+        return None, 0, 0
+
+    col0, row0 = min_c0, min_r0
+    win_w, win_h = max_c1 - col0 + 1, max_r1 - row0 + 1
+    mask = _rasterize_window(
+        boxes, extent, pixel, width, height, col0, row0, win_w, win_h,
+        include=None, chunk=chunk, select=idx)
+    return mask, row0, col0
+
+
 def composite_shadow(base_mask, boxes, include, extent, pixel, highlights,
                      chunk=1 << 20):
-    """ARGB image of the base silhouette with ordered hierarchy recolors.
+    """ARGB image of the base silhouette with ordered recolors.
 
-    ``highlights`` is an iterable of ``(lo, hi, argb)`` box slices; later
-    entries win. A highlight covering every box recolors the base silhouette
-    directly, so a top-level highlight costs no extra rasterization.
+    Highlight entries are either ``(lo, hi, argb)`` box ranges (hierarchy
+    slices) or ``(selection, argb)`` arbitrary box selections — an integer
+    index array or a boolean mask. Later entries win. A selection covering
+    every box recolors the base silhouette directly.
     """
     out = shadow_argb(base_mask)
     if not highlights:
         return out
     height, width = base_mask.shape
     n = len(boxes)
-    for lo, hi, argb in highlights:
-        argb = np.uint32(argb)
+    for layer in highlights:
+        if len(layer) == 2:
+            selection, argb = layer
+            argb = np.uint32(argb)
+            if isinstance(selection, slice):
+                lo, hi = selection.start or 0, selection.stop if selection.stop is not None else n
+            else:
+                sel = np.asarray(selection)
+                if sel.dtype == bool:
+                    sel = np.flatnonzero(sel)
+                else:
+                    sel = sel.astype(np.intp, copy=False).ravel()
+                if sel.size == 0:
+                    continue
+                if sel.size == n and (include is None or bool(np.all(include))):
+                    out[base_mask] = argb
+                    continue
+                mask, row0, col0 = rasterize_box_indices(
+                    boxes, include, sel, extent, pixel, width, height, chunk=chunk)
+                if mask is None:
+                    continue
+                h, w = mask.shape
+                out[row0:row0 + h, col0:col0 + w][mask] = argb
+                continue
+        else:
+            lo, hi, argb = layer
+            argb = np.uint32(argb)
         if int(lo) == 0 and int(hi) == n:
             out[base_mask] = argb
             continue

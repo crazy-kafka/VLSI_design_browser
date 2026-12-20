@@ -1,0 +1,265 @@
+{
+  "metrics": [
+    {
+      "name": "Area",
+      "metric_group": "common",
+      "instance_group": "std_cells",
+      "compute": "area",
+      "key": "area"
+    },
+    {
+      "name": "Count",
+      "metric_group": "common",
+      "instance_group": "std_cells",
+      "compute": "count",
+      "key": "count"
+    },
+    {
+      "name": "ULVT%",
+      "metric_group": "common",
+      "instance_group": "std_cells",
+      "compute": "ULVT_ratio",
+      "key": "ulvt_ratio"
+    },
+    {
+      "name": "MB%",
+      "metric_group": "common",
+      "instance_group": "std_cells",
+      "compute": "mb_ratio",
+      "key": "mb_ratio"
+    },
+    {
+      "name": "D1D2%",
+      "metric_group": "common",
+      "instance_group": "std_cells",
+      "compute": "D1D2_ratio",
+      "key": "d1d2_ratio"
+    },
+    {
+      "name": "bit count",
+      "metric_group": "common",
+      "instance_group": "std_cells",
+      "compute": "bit_count",
+      "key": "bits"
+    },
+    {
+      "name": "CKB Cnt",
+      "metric_group": "common",
+      "instance_group": "clock_buffers",
+      "compute": "count",
+      "key": "ckb_count"
+    },
+    {
+      "name": "ICG Cnt",
+      "metric_group": "common",
+      "instance_group": "icg_cells",
+      "compute": "count",
+      "key": "icg_count"
+    },
+    {
+      "name": "PUL Cnt",
+      "metric_group": "common",
+      "instance_group": "pulse_cells",
+      "compute": "count",
+      "key": "pul_count"
+    },
+    {
+      "name": "B/I Cnt",
+      "metric_group": "common",
+      "instance_group": "std_bi_cells",
+      "compute": "count",
+      "key": "bi_count"
+    },
+    {
+      "name": "B/I Area",
+      "metric_group": "common",
+      "instance_group": "std_bi_cells",
+      "compute": "area",
+      "key": "bi_area"
+    },
+    {
+      "name": "Macro Cnt",
+      "metric_group": "common",
+      "instance_group": "macros",
+      "compute": "count",
+      "key": "macro_count",
+      "show": "include_macros"
+    },
+    {
+      "name": "Macro Area",
+      "metric_group": "common",
+      "instance_group": "macros",
+      "compute": "area",
+      "key": "macro_area",
+      "show": "include_macros"
+    },
+    {
+      "name": "Dynamic",
+      "metric_group": "power",
+      "instance_group": "all_logic",
+      "compute": "dynamic_power",
+      "key": "dynamic_power"
+    },
+    {
+      "name": "Leakage",
+      "metric_group": "power",
+      "instance_group": "all_logic",
+      "compute": "leakage_power",
+      "key": "leakage_power"
+    },
+    {
+      "name": "Total",
+      "metric_group": "power",
+      "instance_group": "all_logic",
+      "compute": "total_power",
+      "key": "total_power"
+    },
+    {
+      "name": "Comb Dyn",
+      "metric_group": "power",
+      "instance_group": "comb",
+      "compute": "dynamic_power",
+      "key": "comb_dynamic_power"
+    },
+    {
+      "name": "Seq Dyn",
+      "metric_group": "power",
+      "instance_group": "seq",
+      "compute": "dynamic_power",
+      "key": "seq_dynamic_power"
+    },
+    {
+      "name": "Clock Dyn",
+      "metric_group": "power",
+      "instance_group": "clock",
+      "compute": "dynamic_power",
+      "key": "clock_dynamic_power"
+    },
+    {
+      "name": "Macro Dyn",
+      "metric_group": "power",
+      "instance_group": "macros",
+      "compute": "dynamic_power",
+      "key": "macro_dynamic_power"
+    },
+    {
+      "name": "B/I Dyn",
+      "metric_group": "power",
+      "instance_group": "bi_no_clock",
+      "compute": "dynamic_power",
+      "key": "bi_dynamic_power"
+    },
+    {
+      "name": "Comb Lk",
+      "metric_group": "power",
+      "instance_group": "comb",
+      "compute": "leakage_power",
+      "key": "comb_leakage_power"
+    },
+    {
+      "name": "Seq Lk",
+      "metric_group": "power",
+      "instance_group": "seq",
+      "compute": "leakage_power",
+      "key": "seq_leakage_power"
+    },
+    {
+      "name": "Clock Lk",
+      "metric_group": "power",
+      "instance_group": "clock",
+      "compute": "leakage_power",
+      "key": "clock_leakage_power"
+    },
+    {
+      "name": "Macro Lk",
+      "metric_group": "power",
+      "instance_group": "macros",
+      "compute": "leakage_power",
+      "key": "macro_leakage_power"
+    },
+    {
+      "name": "Dyn Ratio",
+      "metric_group": "power",
+      "instance_group": "all_logic",
+      "compute": "dynamic_ratio",
+      "key": "dyn_ratio"
+    },
+    {
+      "name": "Lk Ratio",
+      "metric_group": "power",
+      "instance_group": "all_logic",
+      "compute": "leakage_ratio",
+      "key": "lk_ratio"
+    },
+    {
+      "name": "Total Ratio",
+      "metric_group": "power",
+      "instance_group": "all_logic",
+      "compute": "total_ratio",
+      "key": "total_ratio"
+    }
+  ],
+  "instance_group": [
+    {
+      "name": "std_cells",
+      "match": [{"is_macro": false}]
+    },
+    {
+      "name": "std_bi_cells",
+      "match": [
+        {"is_buffer": true, "is_macro": false},
+        {"is_inverter": true, "is_macro": false}
+      ]
+    },
+    {
+      "name": "clock_buffers",
+      "match": [
+        {"is_clock_cell": true, "is_buffer": true, "is_macro": false},
+        {"is_clock_cell": true, "is_inverter": true, "is_macro": false}
+      ]
+    },
+    {
+      "name": "icg_cells",
+      "match": [{"is_integrated_clock_gating_cell": true, "is_macro": false}]
+    },
+    {
+      "name": "pulse_cells",
+      "match": [{"is_pulse_latch": true, "is_macro": false}]
+    },
+    {
+      "name": "macros",
+      "match": [{"is_macro": true}]
+    },
+    {
+      "name": "all_logic",
+      "match": []
+    },
+    {
+      "name": "comb",
+      "match": [{
+        "is_macro": false,
+        "is_clock_cell": false,
+        "is_register_cell": false,
+        "is_pulse_latch": false
+      }]
+    },
+    {
+      "name": "seq",
+      "match": [
+        {"is_macro": false, "is_clock_cell": false, "is_register_cell": true},
+        {"is_macro": false, "is_clock_cell": false, "is_pulse_latch": true}
+      ]
+    },
+    {
+      "name": "clock",
+      "match": [{"is_macro": false, "is_clock_cell": true}]
+    },
+    {
+      "name": "bi_no_clock",
+      "match": [
+        {"is_buffer": true, "is_clock_cell": false},
+        {"is_inverter": true, "is_clock_cell": false}
+      ]
+    }
+  ]
+}

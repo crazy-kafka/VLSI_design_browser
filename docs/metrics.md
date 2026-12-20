@@ -1,34 +1,180 @@
 # Metrics reference
 
-The hierarchy and selected-region trees display two groups of metrics, selected by the
-**Metrics: Common / Power** button in the toolbar:
+The hierarchy tree displays one of three **metric groups**, chosen by the
+**Metrics: Common / Power / Custom** toolbar button. The same switch drives the
+physical-mode selected-region tree and Compare's V1 / V2 / Diff trees.
 
-- **Common metrics** describe area, cell counts and cell-class makeup.
-- **Power metrics** describe dynamic/leakage power, its breakdown by cell class, and each
-  hierarchy's share of the design power.
+- **Common** — area, cell counts and cell-class makeup for standard cells. Macro
+  columns appear when *Include macros* is checked.
+- **Power** — dynamic/leakage power, its breakdown by cell class, and each
+  hierarchy's share of design power.
+- **Custom** — one column per metric computed from user-defined instance groups.
 
-The default group is **Common**. The button is disabled (with a *No power data in this
-design* tooltip) when the loaded input carries no power data — for a single design
-`DesignData.has_power` is false; for Compare neither version has power. A supplied `0.0`
-counts as data. The switch applies to the main hierarchy tree, the physical-mode selected
-region tree, and Compare's V1 / V2 / Diff trees.
+Menu entries are enabled independently: Common is always available; Power is
+enabled when at least one loaded design carries power data (a supplied `0.0`
+counts); Custom is enabled when at least one custom metric is applied. The
+default group is **Common**. Applying the first custom metric switches to
+Custom; removing the last one falls back to Common.
 
-All values aggregate over the subtree (**hierarchy flatten**: a node's value is the sum of
-its descendants). The two counted sets differ:
+## The model: instance group + computation
 
-- **Common counted set**: standard cells (`is_macro == false`), not physical-only
-  (`is_physical_only == false`), with a known `cell_name` (not missing from the cell
-  library).
-- **Power counted set**: every non-physical-only, non-missing instance, **macros
-  included** (matching the leakage/dynamic heat maps). Physical-only fillers/taps and
-  instances whose cell is missing carry no power.
+Every metric — builtin or custom — is an **instance group** (a named population
+of instances matching attribute conditions) plus one of the twelve builtin
+**computations**. Builtin Common and Power metrics are read-only definitions in
+`vlsi_viewer/builtin_metrics.json`; user-defined metrics are written with the
+exact same `metrics` + `instance_group` structure.
 
-The registry lives in `vlsi_viewer/schema.py` (`CELL_ATTRS`, `INSTANCE_ATTRS`,
-`MetricSpec`, `METRICS`, `metrics_for`); leaf aggregation is in `vlsi_viewer/metrics.py`
-(`RAW_COLS`, `_flatten`); region aggregation is in `vlsi_viewer/region.py`
-(`RegionData.stats`).
+All groups match the **logic population**: known leaf instances that are not
+physical-only. Macros are included; missing-cell instances and filler/tap/decap
+cells are excluded. Builtin Common metrics add `is_macro == false` so their
+"standard cell" population is unchanged; builtin Power metrics use all logic
+instances, matching the leakage/dynamic heat maps.
 
-## Common metrics
+### Computations
+
+| Config name | Panel label | Value on a group at a hierarchy node | Kind / gradient |
+|---|---|---|---|
+| `area` | Area (sum) | Σ `area` over matched descendants | area / none |
+| `count` | Count | number of matched descendants | count / none |
+| `ULVT_ratio` | ULVT ratio | Σ(`area` where `is_ULVT`) / Σ `area` in the group | percent / lower-better |
+| `mb_ratio` | MB ratio | Σ(bits where register and bits > 1) / Σ(bits where register) in the group | percent / higher-better |
+| `D1D2_ratio` | D1D2 ratio | count(`drive_size <= 2`) / group count | percent / higher-better |
+| `bit_count` | Bit count | Σ `register_bit_count` where `is_register_cell` | count / none |
+| `dynamic_power` | Dynamic power (sum) | Σ `dynamic_power` | power / none |
+| `leakage_power` | Leakage power (sum) | Σ `leakage_power` | power / none |
+| `total_power` | Total power (sum) | Σ(`dynamic_power` + `leakage_power`) | power / none |
+| `dynamic_ratio` | Dynamic ratio | node group dynamic / design dynamic total | percent / none |
+| `leakage_ratio` | Leakage ratio | node group leakage / design leakage total | percent / none |
+| `total_ratio` | Total ratio | node group total power / design total power | percent / none |
+
+- All values aggregate over the subtree (**hierarchy flatten**). Group-relative
+  ratios aggregate numerator and denominator per node and divide afterwards; a
+  zero denominator gives NaN (rendered `—`).
+- `dynamic_ratio`, `leakage_ratio` and `total_ratio` are shares of the full
+  design total (sum over all roots), exactly like builtin Dyn/Lk/Total Ratio,
+  including inside a partial regional selection.
+- Kind and quality gradient come from the computation method: a custom
+  `ULVT_ratio` formats and colours like builtin ULVT%. Count/area/power columns
+  get the usual bars; percent columns use their value as the bar.
+- In the selected-region tree, counts are unweighted and area, bits and power
+  are multiplied by selection-overlap fractions, matching the builtin metrics.
+
+### Matchable attributes
+
+| Section | Attributes | Type / input |
+|---|---|---|
+| Names | `instance_name` (full hierarchy path), `cell_name` | str — regular expression, whole-string and case-sensitive |
+| Counts | `drive_size`, `register_bit_count` | int — inclusive min / max |
+| Measures | `area`, `size_x`, `size_y`, `dynamic_power`, `leakage_power` | float — inclusive min / max |
+| Cell flags | `is_combinational_cell`, `is_pulse_latch`, `is_register_cell`, `is_SVT`, `is_LVT`, `is_ULVT`, `is_sram`, `is_macro`, `is_buffer`, `is_inverter`, `is_clock_cell`, `is_integrated_clock_gating_cell` | bool — true / false |
+
+Placement coordinates and `is_physical_only` are not group attributes.
+
+## Custom instance groups and metrics
+
+Open the **Instance Groups** dock with the **Groups** toolbar button. A group
+has a name and one or more **conditions** joined by OR. Each condition shows
+every matchable attribute; **untouched attributes are ignored**, while the
+attributes that are filled in inside one condition are AND-ed. Add a condition
+with **Add condition (OR)**.
+
+- A text box left blank is ignored; filled text is a regex (whole string).
+- A numeric attribute is untouched when both min and max are blank; bounds are
+  inclusive and either side may be left open.
+- A boolean checkbox is tri-state: **Any** (indeterminate, ignored), **True** or
+  **False**. Explicit False is a real constraint.
+
+Example: group `B/I` with Condition 1 `is_buffer = true` and Condition 2
+`is_inverter = true`. Add the single condition `is_buffer = true` AND
+`is_clock_cell = false` to exclude clock buffers.
+
+One group can produce **any number of metrics** — check one or more of the 12
+computations. Each checked computation gets a metric name box prefilled with
+`<group>_<compute>` (`B/I_dynamic_power`, `B/I_area`, …); any unique name can be
+typed instead (for example `B/I_dyn`). Group names are unique (case-insensitive),
+as are metric names. **Apply** validates everything and refreshes the Custom
+metric group; **Revert** restores the selected applied group; **Delete group**
+removes the group and all metrics computed from it.
+
+### Config files
+
+**Dump JSON…** writes all applied custom groups and metrics; **Load JSON…**
+validates a file and replaces the current custom definitions atomically. An
+invalid file reports the offending entry and leaves the current definitions
+untouched.
+
+```json
+{
+  "metrics": [
+    {
+      "name": "B/I_dyn",
+      "metric_group": "custom",
+      "instance_group": "B/I",
+      "compute": "dynamic_power"
+    },
+    {
+      "name": "B/I_area",
+      "metric_group": "custom",
+      "instance_group": "B/I",
+      "compute": "area"
+    }
+  ],
+  "instance_group": [
+    {
+      "name": "B/I",
+      "match": [
+        {"is_buffer": true},
+        {"is_inverter": true}
+      ]
+    }
+  ]
+}
+```
+
+- `match` is a list of conditions (OR). Each object is a set of attribute
+  constraints (AND); attributes that are absent are untouched. A condition with
+  no keys is invalid.
+- Constraint encodings: bool → `true`/`false`; numeric →
+  `{"min": 1, "max": 4}` with either bound optional; string →
+  `{"regex": "^BUF_X(1|2)$"}`.
+- Every metric needs a unique non-empty `name`, `metric_group: "custom"`, an
+  existing `instance_group`, and a known `compute`. Duplicate group or metric
+  names, or two metrics using the same computation for one group, are rejected.
+- Builtin entries add two optional fields: `key` (the stable builtin metric key,
+  e.g. `ulvt_ratio`, `bi_count`) and `show: "include_macros"` (used by Macro Cnt /
+  Macro Area). An empty `match` list on a builtin group means all logic
+  instances; the panel never emits an empty match and requires at least one
+  filled condition.
+
+### Highlighting an instance group
+
+The **Hierarchy Highlight** dock lists every applied instance group below the
+hierarchy rows. Check a group to recolour its members in the Layout map; the
+swatch opens the colour chooser. Group highlights paint above hierarchy
+highlights, and overlapping checked groups paint in list order (later wins), for
+standard cells and hard macros alike. One group with several metrics still has
+one highlight row. Removing or renaming a group removes its highlight.
+
+Highlight JSON remains backward compatible: a legacy flat `{path: color}` file
+still loads. When group highlights are present, Dump writes:
+
+```json
+{
+  "hierarchies": {"CPU_CLUSTER/core_0/ifu": "#e6194b"},
+  "instance_groups": {"B/I": "#3cb44b"}
+}
+```
+
+Group names in the file that are not currently defined are ignored.
+
+## Builtin metric tables
+
+The tables below are the contents of `vlsi_viewer/builtin_metrics.json`; the
+Common metrics use a standard-cell group (`is_macro == false`) and the Power
+metrics use the all-logic group. **Macro Cnt / Macro Area** carry
+`show: "include_macros"`.
+
+### Common metrics
 
 | Key | Label | Definition | Format / bar |
 |---|---|---|---|
@@ -44,18 +190,14 @@ The registry lives in `vlsi_viewer/schema.py` (`CELL_ATTRS`, `INSTANCE_ATTRS`,
 | `bi_count` | B/I Cnt | count(`is_buffer` or `is_inverter`) | integer; bar = value / root total |
 | `bi_area` | B/I Area | Σ(`area` where `is_buffer` or `is_inverter`) | area; bar = value / root total |
 
-Common macro columns (only with `--include-macros` / the *Include macros* checkbox):
+Macro columns (only with `--include-macros` / the *Include macros* checkbox):
 
 | Key | Label | Definition |
 |---|---|---|
 | `macro_count` | Macro Cnt | count(`is_macro`) |
 | `macro_area` | Macro Area | Σ(`area` where `is_macro`) |
 
-## Power metrics
-
-All power values are sums over the **power counted set**, weighted by the supplied per
-instance `dynamic_power` / `leakage_power` (per-placement overrides applied). Values are
-shown with two decimals.
+### Power metrics
 
 | Key | Label | Definition |
 |---|---|---|
@@ -66,114 +208,71 @@ shown with two decimals.
 | `seq_dynamic_power` | Seq Dyn | Σ `dynamic_power` over the **seq** bucket |
 | `clock_dynamic_power` | Clock Dyn | Σ `dynamic_power` over the **clock** bucket |
 | `macro_dynamic_power` | Macro Dyn | Σ `dynamic_power` over the **macro** bucket |
-| `bi_dynamic_power` | B/I Dyn | Σ `dynamic_power` where (`is_buffer` or `is_inverter`) and not `is_clock_cell` — data-path buffers/inverters only; clock cells are excluded and belong to Clock Dyn |
+| `bi_dynamic_power` | B/I Dyn | Σ `dynamic_power` where (`is_buffer` or `is_inverter`) and not `is_clock_cell` — data-path only |
 | `comb_leakage_power` | Comb Lk | Σ `leakage_power` over the **comb** bucket |
 | `seq_leakage_power` | Seq Lk | Σ `leakage_power` over the **seq** bucket |
 | `clock_leakage_power` | Clock Lk | Σ `leakage_power` over the **clock** bucket |
 | `macro_leakage_power` | Macro Lk | Σ `leakage_power` over the **macro** bucket |
-| `dyn_ratio` | Dyn Ratio | node Dynamic / top-level Dynamic total |
-| `lk_ratio` | Lk Ratio | node Leakage / top-level Leakage total |
-| `total_ratio` | Total Ratio | node Total / top-level Total |
+| `dyn_ratio` | Dyn Ratio | node Dynamic / design Dynamic total |
+| `lk_ratio` | Lk Ratio | node Leakage / design Leakage total |
+| `total_ratio` | Total Ratio | node Total / design Total |
 
 ### Cell-class buckets
 
-Every instance in the power counted set falls into exactly one bucket, in this priority:
+Every logic instance falls into exactly one power bucket, in this priority:
 
 1. **macro** — `is_macro`
-2. **clock** — `is_clock_cell` (clock buffers/inverters/ICG; takes precedence over seq)
+2. **clock** — `is_clock_cell` (takes precedence over seq)
 3. **seq** — `is_register_cell` or `is_pulse_latch`
 4. **comb** — everything else (the remainder)
 
 A macro that also carries a clock flag stays in macro. Therefore
-`comb + seq + clock + macro` equals Dynamic (and the same for Leakage). The flags come from
-the cell library (`cell_info.json`, or the LEF conversion heuristics in
-`vlsi_viewer/parsers/convert.py`); the metric code does not trace clock nets.
+`comb + seq + clock + macro` equals Dynamic (and the same for Leakage). In
+`builtin_metrics.json` these are ordinary groups (`macros`, `clock`, `seq`,
+`comb`, `bi_no_clock`), written with multi-attribute conditions.
 
-### Ratios
+### Ratios and compare mode
 
-The three ratio metrics are shares of the **design total** (sum over all design roots,
-`parent == ""` in the hierarchy):
+- `dyn_ratio = dynamic_power / design dynamic total`,
+  `lk_ratio = leakage_power / design leakage total`,
+  `total_ratio = (dynamic_power + leakage_power) / design total power`.
+  For a single-root design the root ratio is 1.0 when the total is positive; with
+  multiple roots each root is its share of the combined total; a zero
+  denominator renders `—`.
+- Count columns are integers; area/power use two decimals; percent columns show
+  `xx.xx%`; missing values show `—`.
+- Compare mode shows V1 and V2 with the active group's columns (including
+  Custom), and the Diff tab with `ΔX` (absolute delta) and `ΔX%` (relative delta
+  = `(v2 - v1) / v1`) for every metric in the group. Percent Δabs uses percentage
+  points. Diff `ΔX%` columns use the default lower-better gradient over
+  `[-0.5, 0.5]`.
+- The **Metrics** menu (single-design modes) lists only the active group's
+  columns and toggles their visibility. Hidden keys survive a group switch,
+  threshold/macro rebuild and custom-metric edits.
+- `Density%` is appended only to the single physical-mode tree's **Common**
+  group and is not a config metric.
 
-- `dyn_ratio = dynamic_power / design dynamic total`
-- `lk_ratio = leakage_power / design leakage total`
-- `total_ratio = (dynamic_power + leakage_power) / design total power`
+## Extending metrics
 
-For a single-root design the root node's ratio is 1.0 when its total is positive; with
-multiple roots each root's ratio is its share of the combined design total. Node shares
-sum to 1.0, and the ratio is `NaN` (rendered as an em dash) when the denominator is 0.
-Ratios are `percent` metrics: they format as `xx.xx%`, compare-mode `Δ` columns show
-absolute differences in percentage points (`ΔDyn Ratio`) and relative differences
-(`ΔDyn Ratio%`), and their bars use the percentage value directly. They have no quality
-gradient in V1/V2 (a share is neither good nor bad); in Compare's Diff tab every `ΔX%`
-column — including ratio columns — uses the default lower-better gradient over
-`[-0.5, 0.5]`.
+- **User metric on existing data/computations:** use the Instance Groups dock,
+  or write a config file and Load it. No code change is needed.
+- **New builtin metric using an existing group and computation:** add an entry
+  to `vlsi_viewer/builtin_metrics.json` (and a group there if needed). The
+  registry, tree, region tree and Compare pick it up automatically via
+  `schema.METRICS` / `specs_for`.
+- **New matchable cell attribute:** add it to `schema.CELL_ATTRS` for loading, add an
+  `AttrSpec` to `GROUP_ATTRS` in `vlsi_viewer/instance_groups.py`, and it is picked up
+  by `metrics._cell_group_arrays` (tree) and `physical._cell_attr_arrays`
+  (region/highlight) automatically. A per-instance attribute (beyond `instance_name`
+  and the two power fields already handled in `match_mask`) also needs a field on
+  `InstanceView` and the corresponding physical box arrays.
+- **New computation method:** add a `ComputeSpec` to `COMPUTES` and a branch in
+  `compute_values` in `instance_groups.py`; the panel, config validation and all
+  views follow automatically. Add its kind/gradient default if needed. Bump
+  `metrics.CACHE_VERSION` only when persisted design/instance-table structure
+  changes.
 
-### Formatting and compare mode
-
-- Count columns are comma-separated integers; area and power columns use two decimals
-  (as supplied by the input); percent columns show `xx.xx%`; `NaN`/missing show `—`.
-- Compare mode shows V1 and V2 with the active group's columns, and the Diff tab with
-  `ΔX` (absolute delta) and `ΔX%` (relative delta = `(v2 - v1) / v1`) for every metric in
-  the group. Power Δ columns therefore change with the group switch, like the other
-  columns.
-- The **Metrics** menu (single-design modes) lists only the active group's columns and
-  toggles their visibility. Hidden keys survive a group switch and threshold/macro
-  rebuilds.
-- `Density%` is appended to the single physical-mode tree in the **Common** group only
-  and remains its last column; the Power group shows only power metrics (no Density%
-  column and no Density% entry in the Metrics menu). The power heat maps in the map
-  selector are unchanged (Leakage, Dynamic, B/I dynamic).
-
-## Adding a custom metric
-
-A new hierarchy metric is a small, repeatable change. Follow this checklist:
-
-1. **Input attribute (if new data is needed).**
-   - Add an `AttrSpec` to `schema.INSTANCE_ATTRS` (per placement, like `dynamic_power`)
-     or `schema.CELL_ATTRS` (per library cell) with type and default.
-   - Make sure the loaders/converters populate it: `loader._block_from_data` /
-     `load_cell_info` read JSON attributes from `schema.*_ATTRS`; for LEF/DEF/Verilog
-     inputs add the rule in `parsers/convert.py` (cell-name heuristics in `_NAME_FLAGS`
-     or attribute extraction). Physical-only cells carry no logic attributes by
-     convention.
-2. **Per-leaf raw aggregation (`metrics.py`).**
-   - Compute the leaf contribution in `_flatten` alongside the existing `std`, `macro` or
-     `power` frames (honouring the counted-set rules: non-missing; standard-only vs
-     `powered` which includes macros and excludes physical-only).
-   - Append the raw column name to `RAW_COLS` and to the matching column list
-     (`_STD_COLS`, `_MACRO_COLS`, `_POWER_COLS`) so it is placed into the aggregate frame
-     and rolled up to ancestors.
-   - Bump `CACHE_VERSION` so old pickle caches rebuild.
-3. **Region support (if the metric should appear in the selected-region tree).**
-   - Add any cell flag arrays it needs to `physical._cell_attr_arrays` (indexed by
-     `PhysicalData._cell_codes`).
-   - Produce the raw column in `RegionData.stats` by weighting the per-box value by the
-     selection overlap `frac`, keeping the same counted set and bucket priority as
-     `_flatten`.
-   - If the metric needs a design-wide denominator, add it to `RegionData._design_totals`
-     and read it from `frame.attrs["design_totals"]` in the compute function (see
-     `schema._design_total` and the ratio metrics).
-4. **Physical heat map (optional).** Add an array to `build_physical` and expose it via
-   `PhysicalData.heat(kind)` and `ui_layout.POWER_TYPES` / `_kinds_for` if the value
-   should be drawable on the map.
-5. **MetricSpec (`schema.py`).**
-   - Define a compute function reading the raw DataFrame columns produced by
-     `DesignData.metric_values` (the frame has one row per hierarchy path plus `parent`
-     and `depth`; use `_ratio` for percentages and handle 0/0 -> NaN).
-   - Append `MetricSpec(key, label, kind, is_macro, compute, gradient, group)` to
-     `METRICS`. `kind` is one of `"count" | "area" | "percent" | "power"`; existing
-     kinds get formatting and compare delta rules automatically. Add a branch in
-     `format_metric` / `diff_values` / `format_delta_abs` only if a genuinely new kind
-     is needed.
-   - Set `gradient` for a V1/V2 quality metric (`"lower_better"` / `"higher_better"`) and
-     add a default range in `_GRADIENT_RANGES`. Compare Diff `ΔX%` columns always get a
-     gradient (`m.gradient or "lower_better"`), with ranges defaulting to `[-0.5, 0.5]`.
-   - Set `group="common"` (default) or `"power"`; set `is_macro=True` only for a
-     common metric that should appear when *Include macros* is checked. Power metrics
-     already include macros in their sums and stay in the power group regardless of the
-     macro checkbox.
-6. **Tests and docs.** Add unit tests in `tests/test_metrics.py` (formula, counted-set
-   boundaries, NaN/zero cases, region parity), update `tests/test_region.py` if region
-   support is added, and update the tables above and the README metrics section. The
-   `test_region_view_columns_follow_schema_metrics` test asserts the region tree follows
-   the registry automatically.
+The main tests are `tests/test_instance_groups.py` (definitions/config,
+matcher, computations, builtin parity with `builtin_metrics.json`),
+`tests/test_metrics.py`, `tests/test_region.py`, `tests/test_highlight.py` and
+the GUI tests in `tests/test_gui_smoke.py`.

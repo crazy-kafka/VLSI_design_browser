@@ -308,7 +308,8 @@ class HierarchyTree(QTreeWidget):
             return
         if math.isnan(f):
             return
-        lo, hi = schema.gradient_range(col.key)
+        range_key = getattr(col, "range_key", None) or col.key
+        lo, hi = schema.gradient_range(range_key)
         t = (f - lo) / (hi - lo) if hi > lo else 0.0
         t = max(0.0, min(1.0, t))
         item.setData(ci, BAR_ROLE, t)
@@ -416,10 +417,11 @@ class HierarchyTree(QTreeWidget):
         menu.exec_(self.header().viewport().mapToGlobal(pos))
 
     def _edit_gradient_range(self, column):
-        lo, hi = schema.gradient_range(column.key)
+        range_key = getattr(column, "range_key", None) or column.key
+        lo, hi = schema.gradient_range(range_key)
         dlg = GradientRangeDialog(column.label, lo, hi, self)
         if dlg.exec_() == QDialog.Accepted:
-            schema.set_gradient_range(column.key, *dlg.range())
+            schema.set_gradient_range(range_key, *dlg.range())
             self.rebuild()
             self.gradient_range_changed.emit()
 

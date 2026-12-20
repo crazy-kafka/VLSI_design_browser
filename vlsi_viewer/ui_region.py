@@ -37,11 +37,13 @@ class RegionPanel(QWidget):
         self.hide()
 
     def show_region(self, region, include_macros: bool = False,
-                    reset_expansion: bool = True, group: str = "common"):
+                    reset_expansion: bool = True, group: str = "common",
+                    custom_config=None):
         """Populate the tree from a RegionData, update the summary and show the pane."""
         if reset_expansion:
             self.tree.reset_first_population()
-        self.tree.set_view(view_for_region(region, include_macros, group))
+        self.tree.set_view(view_for_region(region, include_macros, group,
+                                           custom_config))
         self.summary.setText(region.summary_text())
         self.show()
 
