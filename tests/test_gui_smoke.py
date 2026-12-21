@@ -624,6 +624,7 @@ def _tiny_layout(tmp_path):
 
 def test_layout_contour_toggle(app, tmp_path):
     view = _tiny_layout(tmp_path)
+    view.set_kind("density")
     assert view._contour_path is None
     view.toggle_contour("TOP")           # show (async: selected immediately)
     assert view._contour_path == "TOP"
@@ -646,6 +647,7 @@ def test_none_backend_disables_density_jobs_and_contour(app, tmp_path):
     assert series._pending == set() and series._cache == {}
 
     view = LayoutView(pd_)
+    view.set_kind("density")
     msgs = []
     view.status_message.connect(msgs.append)
     view.toggle_contour("TOP")
@@ -682,6 +684,7 @@ def test_stale_contour_job_is_skipped_before_compute(app):
 
 def test_clearing_the_contour_invalidates_pending_work(app, tmp_path):
     view = _tiny_layout(tmp_path)
+    view.set_kind("density")
     view.toggle_contour("TOP")
     assert view._contour_worker._latest is not None
     view.toggle_contour("TOP")          # same path -> clear
@@ -691,6 +694,7 @@ def test_clearing_the_contour_invalidates_pending_work(app, tmp_path):
 def test_contour_stale_token_ignored(app, tmp_path):
     """A stale background result must not overwrite a newer selection."""
     view = _tiny_layout(tmp_path)
+    view.set_kind("density")
     loop = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]
     view.toggle_contour("TOP")            # token 1
     view.toggle_contour("TOP/a")          # token 2, supersedes
@@ -1231,7 +1235,9 @@ def test_mainwindow_region_tree_wiring(app, tmp_path):
         w.macro_check.setChecked(True)
         assert w._region_tree.columnCount() == before + 2
 
-        # A region-tree node click uses the same contour toggle as the main tree.
+        # A region-tree node click uses the same contour toggle as the main tree
+        # (contours live on heat maps, not the Layout map).
+        w._layout.set_kind("density")
         w._region_tree.node_clicked.emit("TOP")
         assert w._layout._contour_path == "TOP"
 
@@ -1822,6 +1828,7 @@ def test_contour_loops_are_drawn_as_one_item(app, tmp_path):
         },
     }))
     view = LayoutView(build_physical([str(top)], str(cell), grid_size=4.0))
+    view.set_kind("density")
     view.toggle_contour("TOP")
     _pump_events(app)
     assert len(view._contour_items) == 1
@@ -2211,7 +2218,16 @@ def test_custom_group_without_power_enables_switch_and_disables_when_removed(app
     try:
         assert not w.metric_group_button.isEnabled()
         assert "No power" in w.metric_group_button.toolTip()
-        cfg = _custom_config()
+        from vlsi_viewer import instance_groups as ig
+        cfg = ig.parse_metric_config({
+            "metrics": [
+                {"name": "INV_area", "metric_group": "custom",
+                 "instance_group": "INV", "compute": "area"},
+                {"name": "INV_cnt", "metric_group": "custom",
+                 "instance_group": "INV", "compute": "count"},
+            ],
+            "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+        })
         w._group_panel.set_config(cfg)
         w._on_groups_changed(cfg)
         assert w._metric_group == "custom"
@@ -2449,3 +2465,309 @@ def test_custom_percent_metric_compare_labels_and_gradient_range(app, tmp_path):
     builtin = diff_columns(design, design, group="common")
     labels = [c.label for c in builtin]
     assert "ΔULVT" in labels and "ΔULVT%" in labels
+
+
+# ---------------------------------------------------------------------------
+# UI follow-ups: contour guard, highlight status, dock tabs
+# ---------------------------------------------------------------------------
+
+def test_contour_is_disabled_on_layout_and_hidden_on_kind_switch(app, tmp_path):
+    view = _tiny_layout(tmp_path)
+    msgs = []
+    view.status_message.connect(msgs.append)
+
+    view.toggle_contour("TOP")
+    assert view._contour_path is None and view._contour_items == []
+    assert "Layout map" in msgs[-1]
+
+    view.set_kind("density")
+    view.toggle_contour("TOP")
+    _pump_events(app)
+    assert len(view._contour_items) >= 1
+    assert all(item.isVisible() for item in view._contour_items)
+
+    view.set_kind("layout")
+    assert all(not item.isVisible() for item in view._contour_items)
+    before = len(view._contour_items)
+    view.toggle_contour("TOP/u")          # ignored on Layout
+    assert view._contour_path == "TOP"
+    assert len(view._contour_items) == before
+    assert "Layout map" in msgs[-1]
+
+    view.set_kind("density")
+    assert all(item.isVisible() for item in view._contour_items)
+    view.toggle_contour("TOP")            # same path -> clears
+    assert view._contour_path is None and view._contour_items == []
+
+
+def test_highlight_render_signals_report_pending_then_done(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.layout_map import SHADOW_RGB, shadow_grid
+    from vlsi_viewer.ui_layout import LayoutView
+
+    pd_ = _tiny_physical(tmp_path)
+    _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    started, finished = [], []
+    view.highlight_render_started.connect(lambda: started.append(1))
+    view.highlight_render_finished.connect(lambda: finished.append(1))
+
+    view.set_highlights([("TOP/c", QColor("#ff0000"))])
+    assert len(started) == 1 and finished == []
+    # Old pixmap stays until the worker delivers.
+    assert view._pix_item.pixmap().toImage().pixelColor(2, height - 3).name() == \
+        QColor(*SHADOW_RGB).name()
+    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
+                       .pixelColor(2, height - 3).name() == "#ff0000")
+    assert len(finished) == 1
+
+    view.set_highlights([])
+    assert len(started) == 2 and len(finished) == 1
+    assert _wait_until(app, lambda: len(finished) == 2)
+    assert view._pix_item.pixmap().toImage().pixelColor(2, height - 3).name() == \
+        QColor(*SHADOW_RGB).name()
+
+    # On a heat map no shadow render is needed: started and finished both arrive now.
+    view.set_kind("density")
+    view.set_highlights([("TOP/c", QColor("#0000ff"))])
+    assert len(started) == 3 and len(finished) == 3
+
+
+def test_mainwindow_highlight_status_and_dehighlight_all(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer import instance_groups as ig
+
+    design, physical, _region = _region_fixture(tmp_path)
+    cfg = ig.parse_metric_config({
+        "metrics": [{"name": "INV_area", "metric_group": "custom",
+                     "instance_group": "INV", "compute": "area"}],
+        "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+    })
+    w = MainWindow(design, physical=physical)
+    try:
+        w._group_panel.set_config(cfg)
+        w._on_groups_changed(cfg)
+        hp = w._highlight_panel
+        hp._group_rows[0].check.setChecked(True)
+        assert w.statusBar().currentMessage() == "Rendering highlight…"
+        assert hp.status_label.text() == "Rendering highlight…"
+        assert _wait_until(app, lambda: w.statusBar().currentMessage()
+                           == "Highlight applied: 1 group")
+        assert hp.status_label.text() == "Highlight applied: 1 group"
+
+        hp.highlight_path("TOP", QColor("red"))
+        assert w.statusBar().currentMessage() == "Rendering highlight…"
+        assert _wait_until(app, lambda: "1 hierarchy" in w.statusBar().currentMessage()
+                           and "1 group" in w.statusBar().currentMessage())
+        assert w.statusBar().currentMessage().startswith("Highlight applied: ")
+
+        assert hp.dehighlight_all() is True
+        assert w.statusBar().currentMessage() == "Clearing highlight…"
+        assert _wait_until(app, lambda: w.statusBar().currentMessage()
+                           == "Highlight cleared")
+        assert hp.status_label.text() == "Highlight cleared"
+        assert w._layout._highlights == [] and w._layout._group_highlights == []
+    finally:
+        w.close()
+
+
+def test_toolbar_dock_buttons_raise_open_tabs_and_toggle_active(app, tmp_path):
+    from PyQt5.QtWidgets import QTabBar, QToolBar
+
+    design, physical, _region = _region_fixture(tmp_path)
+    w = MainWindow(design, physical=physical)
+    w.show()
+    app.processEvents()
+    try:
+        toolbar = w.findChildren(QToolBar)[0]
+        groups = next(a for a in toolbar.actions() if a.text() == "Groups")
+        hilite = next(a for a in toolbar.actions() if a.text() == "Highlight")
+
+        def active_tab():
+            for bar in w.findChildren(QTabBar):
+                titles = [bar.tabText(i) for i in range(bar.count())]
+                if "Instance Groups" in titles or "Hierarchy Highlight" in titles:
+                    return titles[bar.currentIndex()] if bar.count() else None
+            return None
+
+        groups.trigger()
+        app.processEvents()
+        assert not w._group_dock.isHidden() and active_tab() == "Instance Groups"
+
+        hilite.trigger()
+        app.processEvents()
+        assert not w._highlight_dock.isHidden()
+        assert active_tab() == "Hierarchy Highlight"
+
+        # Clicking Groups while it is an open background tab raises it, not closes it.
+        groups.trigger()
+        app.processEvents()
+        assert not w._group_dock.isHidden()
+        assert active_tab() == "Instance Groups"
+
+        # Clicking the active dock's button still closes it.
+        groups.trigger()
+        app.processEvents()
+        assert w._group_dock.isHidden()
+        assert active_tab() == "Hierarchy Highlight"
+    finally:
+        w.close()
+
+
+# ---------------------------------------------------------------------------
+# GroupPanel follow-ups: folding, match counts, power availability
+# ---------------------------------------------------------------------------
+
+POWER_COMPUTES = (
+    "dynamic_power", "leakage_power", "total_power",
+    "dynamic_ratio", "leakage_ratio", "total_ratio",
+)
+
+
+def test_condition_card_can_be_collapsed_without_losing_constraints(app):
+    from vlsi_viewer.ui_groups import GroupPanel
+
+    panel = GroupPanel()
+    panel.show()
+    app.processEvents()
+    panel.name_edit.setText("G")
+    card = panel.condition_cards[0]
+    assert not card.is_collapsed() and not card.body.isHidden()
+    card.bool_checks["is_buffer"].setCheckState(Qt.Checked)
+    card.text_edits["cell_name"].setText("^BUF")
+    card.collapse_btn.click()
+    assert card.is_collapsed() and card.body.isHidden()
+    assert "Expand" in card.collapse_btn.toolTip()
+
+    panel.add_condition()
+    panel.condition_cards[1].bool_checks["is_inverter"].setCheckState(Qt.Checked)
+    panel.condition_cards[1].set_collapsed(True)
+    panel.compute_checks["count"].setChecked(True)
+    assert panel.apply() is True
+    assert panel.config().group("G").match == (
+        {"cell_name": {"regex": "^BUF"}, "is_buffer": True},
+        {"is_inverter": True},
+    )
+    # Reloaded cards start expanded; Remove still works on a collapsed card.
+    assert all(not c.is_collapsed() for c in panel.condition_cards)
+    panel.condition_cards[0].set_collapsed(True)
+    panel.condition_cards[0].remove_btn.click()
+    assert len(panel.condition_cards) == 1
+
+
+def test_group_panel_shows_match_counts_without_reloading_editor(app):
+    from vlsi_viewer.ui_groups import GroupPanel
+
+    panel = GroupPanel()
+    panel.set_config(_custom_config())
+    assert panel.match_label.text() == "Matches: —"
+    panel.set_match_counts({"B/I": 31900})
+    assert "31,900 matched" in panel.group_list.item(0).text()
+    assert panel.match_label.text() == "Matches: 31,900 instances"
+
+    # Counts arrive without touching an in-progress editor value.
+    panel.name_edit.setText("draft edit")
+    panel.set_match_counts({"B/I": 1234})
+    assert panel.name_edit.text() == "draft edit"
+    assert panel.match_label.text() == "Matches: 1,234 instances"
+    assert "1,234 matched" in panel.group_list.item(0).text()
+
+    panel.new_group()
+    assert panel.match_label.text() == "Matches: apply to count"
+
+
+def test_group_match_count_in_mainwindow_and_zero_matches(app, tmp_path):
+    design = _custom_group_design(tmp_path)
+    w = MainWindow(design)
+    try:
+        panel = w._group_panel
+        _edit_bi_group(panel)
+        assert panel.apply() is True
+        assert panel.match_label.text() == "Matches: 2 instances"
+        assert "2 matched" in panel.group_list.item(0).text()
+
+        # Remove the inverter condition -> only u_buf matches.
+        panel.condition_cards[1].remove_btn.click()
+        # is_buffer is still true in condition 1; Remove button is text based.
+        assert len(panel.condition_cards) == 1
+        assert panel.apply() is True
+        assert panel.match_label.text() == "Matches: 1 instances"
+        assert "1 matched" in panel.group_list.item(0).text()
+
+        panel.new_group()
+        panel.name_edit.setText("None")
+        panel.condition_cards[0].text_edits["cell_name"].setText("^NOPE$")
+        panel.compute_checks["count"].setChecked(True)
+        assert panel.apply() is True
+        assert panel.match_label.text() == "Matches: 0 instances"
+        assert "0 matched" in panel.group_list.item(1).text()
+    finally:
+        w.close()
+
+
+def test_group_panel_disables_power_computations_without_power(app, tmp_path):
+    import json
+    from vlsi_viewer import instance_groups as ig
+    from vlsi_viewer.ui_groups import GroupPanel
+
+    panel = GroupPanel()
+    panel.set_power_available(False)
+    for compute in POWER_COMPUTES:
+        chk = panel.compute_checks[compute]
+        assert not chk.isEnabled()
+        assert "No power data" in chk.toolTip()
+    for compute in set(ig.COMPUTES) - set(POWER_COMPUTES):
+        assert panel.compute_checks[compute].isEnabled()
+
+    cfg = ig.parse_metric_config({
+        "metrics": [{"name": "INV_area", "metric_group": "custom",
+                     "instance_group": "INV", "compute": "area"}],
+        "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+    })
+    panel.set_config(cfg)
+    power_file = tmp_path / "power.json"
+    power_file.write_text(json.dumps({
+        "metrics": [{"name": "INV_dyn", "metric_group": "custom",
+                     "instance_group": "INV", "compute": "dynamic_power"}],
+        "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+    }), encoding="utf-8")
+    with pytest.raises(ValueError, match="power"):
+        panel.load_from(power_file)
+    assert panel.config() == cfg
+
+    panel.set_power_available(True)
+    for compute in POWER_COMPUTES:
+        assert panel.compute_checks[compute].isEnabled()
+        assert panel.compute_checks[compute].toolTip() == ""
+
+
+def test_mainwindow_power_computations_follow_design_power_data(app, tmp_path):
+    from vlsi_viewer import instance_groups as ig
+
+    design, physical, _region = _region_fixture(tmp_path)
+    assert not design.has_power
+    w = MainWindow(design, physical=physical)
+    try:
+        for compute in POWER_COMPUTES:
+            assert not w._group_panel.compute_checks[compute].isEnabled()
+            assert "No power data" in w._group_panel.compute_checks[compute].toolTip()
+        assert w._group_panel.compute_checks["area"].isEnabled()
+        cfg = ig.parse_metric_config({
+            "metrics": [{"name": "INV_dyn", "metric_group": "custom",
+                         "instance_group": "INV", "compute": "dynamic_power"}],
+            "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+        })
+        # Even a direct config cannot sneak a power metric past the window guard.
+        w._on_groups_changed(cfg)
+        assert w._custom_config.metrics == ()
+        assert "Power data" in w.statusBar().currentMessage()
+    finally:
+        w.close()
+
+    powered = _custom_group_design(tmp_path)
+    w2 = MainWindow(powered)
+    try:
+        for compute in ig.COMPUTES:
+            assert w2._group_panel.compute_checks[compute].isEnabled()
+    finally:
+        w2.close()

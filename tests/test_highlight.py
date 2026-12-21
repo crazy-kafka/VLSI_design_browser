@@ -326,3 +326,35 @@ def test_panel_dumps_and_loads_group_highlights(app, tmp_path):
     third.set_group_defs(_groups())
     third.load_from(unknown)
     assert third.group_highlights() == {}
+
+
+def test_panel_dehighlight_all_clears_rows_and_unchecks_groups(app):
+    panel = HighlightPanel("TOP")
+    panel.highlight_path("UNIT2", QColor("red"))
+    panel.set_group_defs(_groups())
+    panel._group_rows[0].check.setChecked(True)
+    colour = panel._group_rows[0].color.name()
+
+    changed, groups = [], []
+    panel.changed.connect(changed.append)
+    panel.groups_changed.connect(groups.append)
+    assert panel.dehighlight_all() is True
+    assert panel.highlights() == {}
+    assert panel.group_highlights() == {}
+    assert [r.check.text() for r in panel._group_rows] == ["B/I", "Macro"]
+    assert all(not r.check.isChecked() for r in panel._group_rows)
+    assert panel._group_rows[0].color.name() == colour
+    assert changed == [{}] and groups == [{}]
+
+    # Nothing highlighted now -> no-op, no duplicate emission.
+    assert panel.dehighlight_all() is False
+    assert len(changed) == 1 and len(groups) == 1
+
+
+def test_panel_status_label_tracks_highlight_progress(app):
+    panel = HighlightPanel("TOP")
+    assert panel.status_label.text() == ""
+    panel.set_status("Rendering highlight…")
+    assert panel.status_label.text() == "Rendering highlight…"
+    panel.set_status("")
+    assert panel.status_label.text() == ""

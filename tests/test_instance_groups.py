@@ -104,6 +104,10 @@ def test_attribute_and_compute_catalogs():
     assert ig.COMPUTES["count"].kind == "count"
     assert ig.COMPUTES["dynamic_power"].kind == "power"
     assert ig.COMPUTES["dynamic_ratio"].kind == "percent"
+    assert {name for name, spec in ig.COMPUTES.items() if spec.needs_power} == {
+        "dynamic_power", "leakage_power", "total_power",
+        "dynamic_ratio", "leakage_ratio", "total_ratio",
+    }
 
 
 def test_parse_user_config_with_multi_metric_group():
@@ -265,10 +269,29 @@ def test_numeric_bounds_and_regex_conditions():
         "buf_cells", ({"cell_name": {"regex": r"BUF|CLKBUF"}},))
     assert list(np.flatnonzero(ig.match_mask(buf_cells, view))) == [0, 1]
 
-    # Whole-string match: a prefix pattern without .* does not match longer names.
+    # Regex is searched (not whole-string anchored): ^ anchors still work.
     prefix = ig.InstanceGroupDef(
-        "prefix", ({"instance_name": {"regex": "TOP/u"}},))
-    assert list(np.flatnonzero(ig.match_mask(prefix, view))) == []
+        "prefix", ({"instance_name": {"regex": "^TOP/u"}},))
+    assert list(np.flatnonzero(ig.match_mask(prefix, view))) == [0, 2]
+    contains = ig.InstanceGroupDef(
+        "contains", ({"instance_name": {"regex": "reg8"}},))
+    assert list(np.flatnonzero(ig.match_mask(contains, view))) == [3]
+
+
+def test_cell_name_regex_search_matches_prefixed_library_names():
+    names = np.asarray(["BUF_X1", "BUF_X4", "INV_X2", "CLKBUF_X1", "NAND_X1"],
+                       dtype=object)
+    view = ig.InstanceView(
+        np.asarray(["TOP/" + n for n in names], dtype=object),
+        np.asarray([0, 1, 2, 3, 4], dtype=np.int32),
+        {"cell_name": names},
+        np.zeros(5), np.zeros(5), np.ones(5, dtype=bool))
+    group = ig.InstanceGroupDef("B/I", ({"cell_name": {"regex": "^BUF|^INV"}},))
+    assert names[ig.match_mask(group, view)].tolist() == [
+        "BUF_X1", "BUF_X4", "INV_X2"]
+    exact = ig.InstanceGroupDef(
+        "exact_buf_x1", ({"cell_name": {"regex": "^BUF_X1$"}},))
+    assert names[ig.match_mask(exact, view)].tolist() == ["BUF_X1"]
 
 
 # ---------------------------------------------------------------------------

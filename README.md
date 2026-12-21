@@ -362,8 +362,14 @@ and counted; the run reports what it filled:
 
 ```
 power: core.power.json -> 3994 of 3994 record(s) filled (0.2s)
-power: 3994 of 3994 design instance(s) filled from 1 file(s)
+power: annotated 3994 of 3994 design instance(s) (100.0%) from 1 file(s)
+power: JSON records matched 3994 of 3994 (100.0%); 0 unmatched, 0 cell mismatch(es)
 ```
+
+The log reports both how much of the DEF was annotated and how many JSON
+records matched a DEF instance by key and `cell_name`. A warning is logged when
+at least **10%** of design instances lack JSON data or at least 10% of JSON
+records mismatch the DEF (`low annotation coverage` / `high JSON/DEF mismatch`).
 
 With `--out`, the dumped JSON carries the filled values and is an ordinary input to the
 `json` subcommand.
@@ -469,8 +475,10 @@ defaults are ULVT% 0.00–0.35, MB% 0.50–0.90, D1D2% 0.55–0.90. MB/D1D2 are 
 The **Groups** toolbar button opens the **Instance Groups** dock. A group has a name and
 one or more conditions (OR). Each condition shows all matchable attributes; blank or
 "Any" attributes are ignored, while filled attributes inside one condition are AND-ed.
-Strings are whole-string regexes, numbers use inclusive min/max bounds, and booleans use
-a tri-state checkbox (Any / True / False).
+Strings are case-sensitive regex searches (`^...$` for an exact match), numbers use inclusive min/max bounds, and booleans use
+a tri-state checkbox (Any / True / False). Each condition card can be folded/unfolded
+without losing its values. After **Apply**, the group list and editor show the matched
+instance count.
 
 Check any of the 12 computations for a group — `area`, `count`, `ULVT_ratio`, `mb_ratio`,
 `D1D2_ratio`, `bit_count`, `dynamic_power`, `leakage_power`, `total_power`,
@@ -478,8 +486,9 @@ Check any of the 12 computations for a group — `area`, `count`, `ULVT_ratio`, 
 metric group, named `<group>_<compute>` by default or any unique name you type (for
 example group `B/I` + `dynamic_power` → `B/I_dyn`). Ratio computations match the builtin
 formulas: `ULVT_ratio`/`mb_ratio`/`D1D2_ratio` are group-relative, while
-`dynamic_ratio`/`leakage_ratio`/`total_ratio` share the full design total. Custom
-metrics work in the main tree, selected-region tree and Compare.
+`dynamic_ratio`/`leakage_ratio`/`total_ratio` share the full design total. The six
+power computations are disabled when the design carries no power data. Custom metrics
+work in the main tree, selected-region tree and Compare.
 
 **Dump JSON…** / **Load JSON…** save and restore the applied groups and metrics with the
 `metrics` + `instance_group` structure; see [docs/metrics.md](docs/metrics.md) for the
@@ -548,7 +557,9 @@ clicking outside the die or pressing Esc clears the selection.
 ### Hierarchy contours & density
 
 Clicking a hierarchy node draws a dashed outline around that node's instances; clicking
-it again hides it, and clicking another swaps it. Instances closer than `--contour_gap`
+it again hides it, and clicking another swaps it. Contours are shown on heat maps only:
+clicks are ignored on the **Layout** map and an active contour is hidden there until a
+heat map is selected again. Instances closer than `--contour_gap`
 (default `2 × grid_size`) merge into one loop, so scatter becomes **multiple loops**. A
 **Density%** column (Common group only) reports `non-macro area / (contour area − macro
 area)` with a higher-better gradient (range 20%–65%).
@@ -587,8 +598,10 @@ overlay above the aquamarine macro layer. Checking an instance group highlights 
 members (standard cells and macros) with the same compositor. Edits apply on
 Enter/focus-out or checkbox/colour change; a nested hierarchy highlight wins over its
 ancestor, group highlights paint after hierarchy highlights, and later checked groups win
-over earlier ones. Highlighting is a Layout-map feature: colours are hidden on numeric
-heat maps and return when Layout is selected.
+over earlier ones. The status bar and the dock show `Rendering highlight…` while the
+Layout map recomposes and the final summary when ready; **Dehighlight All** clears every
+hierarchy and group highlight in one click. Highlighting is a Layout-map feature: colours
+are hidden on numeric heat maps and return when Layout is selected.
 
 The same rows are reachable from the hierarchy tree: right-click a node and choose
 **Highlight…** (opens the colour chooser and adds/updates the row) or **Dehighlight**.

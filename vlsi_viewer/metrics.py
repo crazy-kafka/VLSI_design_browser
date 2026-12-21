@@ -331,12 +331,14 @@ class DesignData:
         self._metric_cache = {}
         self._group_sums_cache = {}
         self._value_cache = {}
+        self._match_count_cache = {}
         self._design_totals = None
 
     def _reset_caches(self):
         self._metric_cache = {}
         self._group_sums_cache = {}
         self._value_cache = {}
+        self._match_count_cache = {}
         self._design_totals = None
 
     @property
@@ -360,6 +362,18 @@ class DesignData:
                                     len(table.node_paths))
         cached = {key: table.flatten(values) for key, values in direct.items()}
         self._group_sums_cache[fp] = cached
+        return cached
+
+    def group_match_count(self, group: ig.InstanceGroupDef) -> int:
+        """Number of logic instances matching ``group`` (cached by its predicate)."""
+        fp = _group_fingerprint(group)
+        cached = self._match_count_cache.get(fp)
+        if cached is None:
+            table = self.instances
+            if table is None:
+                raise RuntimeError("DesignData has no instance table")
+            cached = int(ig.match_mask(group, table.view).sum())
+            self._match_count_cache[fp] = cached
         return cached
 
     def metric_values_for(self, specs, config: ig.MetricConfig) -> pd.DataFrame:

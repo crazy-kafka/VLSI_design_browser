@@ -1,12 +1,12 @@
 """Main window: toolbar (search / threshold / macros); designs injected by the CLI."""
 import logging
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
     QAction, QActionGroup, QCheckBox, QComboBox, QDockWidget, QLabel, QLineEdit,
-    QMainWindow, QMenu, QShortcut, QSpinBox, QSplitter, QStackedWidget, QToolBar,
-    QToolButton,
+    QMainWindow, QMenu, QShortcut, QSpinBox, QSplitter, QStackedWidget, QTabBar,
+    QToolBar, QToolButton,
 )
 
 from . import config, instance_groups as ig, schema
@@ -145,6 +145,10 @@ class MainWindow(QMainWindow):
             self.statusBar().addPermanentWidget(self._hover_label)
             self._layout.hover_changed.connect(self._hover_label.setText)
             self._layout.status_message.connect(self._on_physical_status)
+            self._layout.highlight_render_started.connect(
+                self._on_highlight_render_started)
+            self._layout.highlight_render_finished.connect(
+                self._on_highlight_render_finished)
             from .model import RegionWorker, density_column
             self._density = density_column(physical)
             self._density.series.ready.connect(self._on_density_ready)
@@ -172,6 +176,7 @@ class MainWindow(QMainWindow):
             self._group_dock.setWidget(self._group_panel)
             self.addDockWidget(Qt.RightDockWidgetArea, self._group_dock)
             self._group_dock.hide()
+            self._group_panel.set_power_available(self._power_data_available())
             self._group_panel.set_config(self._custom_config)
             self._group_panel.config_changed.connect(self._on_groups_changed)
             if self._highlight_dock is not None:
@@ -252,15 +257,51 @@ class MainWindow(QMainWindow):
 
         if self._highlight_dock is not None:
             tb.addSeparator()
-            self.highlight_action = self._highlight_dock.toggleViewAction()
-            self.highlight_action.setText("Highlight")
+            self.highlight_action = self._make_dock_action(
+                self._highlight_dock, "Highlight")
             tb.addAction(self.highlight_action)
 
         if self._group_dock is not None:
             tb.addSeparator()
-            self.groups_action = self._group_dock.toggleViewAction()
-            self.groups_action.setText("Groups")
+            self.groups_action = self._make_dock_action(
+                self._group_dock, "Groups")
             tb.addAction(self.groups_action)
+
+    def _make_dock_action(self, dock, text):
+        """Checkable toolbar action that raises an open tab before closing it.
+
+        A plain QDockWidget.toggleViewAction hides an already-open dock even when
+        it sits behind another tab in a tabified area; for these two docks the
+        toolbar button should bring that tab to the front first.
+        """
+        action = QAction(text, self)
+        action.setCheckable(True)
+        action.setChecked(not dock.isHidden())
+        action.triggered.connect(
+            lambda _checked=False, d=dock, a=action: self._toggle_dock(d, a))
+        dock.visibilityChanged.connect(
+            lambda _visible, d=dock, a=action: self._sync_dock_action(d, a))
+        return action
+
+    def _is_dock_active(self, dock):
+        for bar in self.findChildren(QTabBar):
+            for i in range(bar.count()):
+                if bar.tabText(i) == dock.windowTitle():
+                    return bar.currentIndex() == i
+        return not dock.isHidden()
+
+    def _toggle_dock(self, dock, action):
+        if dock.isHidden():
+            dock.show()
+            dock.raise_()
+        elif self._is_dock_active(dock):
+            dock.hide()
+        else:
+            dock.raise_()
+        QTimer.singleShot(0, lambda: self._sync_dock_action(dock, action))
+
+    def _sync_dock_action(self, dock, action):
+        action.setChecked(not dock.isHidden())
 
     def _build_metric_group_control(self, tb):
         """Common/Power/Custom metric-group button."""
@@ -284,11 +325,14 @@ class MainWindow(QMainWindow):
         self._update_metric_group_button()
         tb.addWidget(self.metric_group_button)
 
-    def _update_metric_group_control(self):
-        """Enable each menu entry independently: Common always, Power/Custom if available."""
-        power_enabled = bool(
+    def _power_data_available(self):
+        return bool(
             (self._design1 is not None and getattr(self._design1, "has_power", False))
             or (self._design2 is not None and getattr(self._design2, "has_power", False)))
+
+    def _update_metric_group_control(self):
+        """Enable each menu entry independently: Common always, Power/Custom if available."""
+        power_enabled = self._power_data_available()
         custom_enabled = bool(self._custom_config.metrics)
         self._metric_group_enabled = {
             "common": True, "power": power_enabled, "custom": custom_enabled}
@@ -343,6 +387,11 @@ class MainWindow(QMainWindow):
 
     def _on_groups_changed(self, config):
         """The Instance Groups panel emitted a validated whole config."""
+        if (not self._power_data_available()
+                and any(ig.COMPUTES[m.compute].needs_power for m in config.metrics)):
+            self.statusBar().showMessage(
+                "Power data is not provided; power metrics cannot be used")
+            return
         had = bool(self._custom_config.metrics)
         self._custom_config = config
         has = bool(config.metrics)
@@ -363,6 +412,12 @@ class MainWindow(QMainWindow):
         if self._highlight_panel is not None and hasattr(
                 self._highlight_panel, "set_group_defs"):
             self._highlight_panel.set_group_defs(config.instance_groups)
+        counts = {}
+        if (self._design1 is not None
+                and getattr(self._design1, "instances", None) is not None):
+            counts = {g.name: self._design1.group_match_count(g)
+                      for g in config.instance_groups}
+        self._group_panel.set_match_counts(counts)
         if has:
             self.statusBar().showMessage(
                 f"Custom metrics: {len(config.metrics)} · "
@@ -487,36 +542,67 @@ class MainWindow(QMainWindow):
             self._layout.toggle_contour(path)
 
     # -- hierarchy highlight ----------------------------------------------
+    def _sync_highlight_mappings(self):
+        """Mirror both mappings from the panel, so a combined clear updates once."""
+        if self._highlight_panel is None:
+            return
+        self._hierarchy_highlights = dict(self._highlight_panel.highlights())
+        self._group_highlight_mapping = dict(
+            self._highlight_panel.group_highlights())
+
     def _on_highlights_changed(self, mapping):
         """The panel's committed hierarchy mapping drives the Layout map."""
         self._hierarchy_highlights = dict(mapping)
+        self._sync_highlight_mappings()
         self._apply_highlights()
 
     def _on_group_highlights_changed(self, mapping):
         """The panel's checked instance groups drive the Layout map."""
         self._group_highlight_mapping = dict(mapping)
+        self._sync_highlight_mappings()
         self._apply_highlights()
+
+    def _highlight_group_items(self):
+        defs = {g.name: g for g in self._custom_config.instance_groups}
+        return [(defs[name], color)
+                for name, color in self._group_highlight_mapping.items()
+                if name in defs]
+
+    def _set_highlight_status(self, text):
+        self.statusBar().showMessage(text)
+        if self._highlight_panel is not None:
+            self._highlight_panel.set_status(text)
+
+    def _highlight_summary(self):
+        n_h = len(self._hierarchy_highlights)
+        n_g = len(self._highlight_group_items())
+        if not (n_h or n_g):
+            return n_h, n_g, "Highlight cleared"
+        parts = []
+        if n_h:
+            parts.append(f"{n_h} hierarch{'y' if n_h == 1 else 'ies'}")
+        if n_g:
+            parts.append(f"{n_g} group{'s' if n_g != 1 else ''}")
+        text = "Highlight applied: " + " · ".join(parts)
+        if self._layout is not None and self._layout._kind != "layout":
+            text += " · shown on Layout map"
+        return n_h, n_g, text
+
+    def _on_highlight_render_started(self):
+        n_h = len(self._hierarchy_highlights)
+        n_g = len(self._highlight_group_items())
+        self._set_highlight_status(
+            "Rendering highlight…" if (n_h or n_g) else "Clearing highlight…")
+
+    def _on_highlight_render_finished(self):
+        self._set_highlight_status(self._highlight_summary()[2])
 
     def _apply_highlights(self):
         if self._layout is None:
             return
-        defs = {g.name: g for g in self._custom_config.instance_groups}
-        groups = [(defs[name], color)
-                  for name, color in self._group_highlight_mapping.items()
-                  if name in defs]
         self._layout.set_highlights(
-            list(self._hierarchy_highlights.items()), groups)
-        n_h = len(self._hierarchy_highlights)
-        n_g = len(groups)
-        if n_h or n_g:
-            parts = []
-            if n_h:
-                parts.append(f"{n_h} hierarch{'y' if n_h == 1 else 'ies'}")
-            if n_g:
-                parts.append(f"{n_g} group{'s' if n_g != 1 else ''}")
-            self.statusBar().showMessage("Highlight: " + " · ".join(parts))
-        else:
-            self.statusBar().showMessage("Highlight cleared")
+            list(self._hierarchy_highlights.items()),
+            self._highlight_group_items())
 
     def _on_highlight_requested(self, path: str):
         """Tree context menu: choose a colour, then add/update the panel row."""

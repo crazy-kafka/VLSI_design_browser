@@ -5,7 +5,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import instance_groups as ig
@@ -27,15 +27,24 @@ class ConditionCard(QGroupBox):
         self.max_edits = {}
         self.bool_checks = {}    # bool attributes (tri-state)
 
+        self._collapsed = False
         root = QVBoxLayout(self)
         top = QHBoxLayout()
+        self.collapse_btn = QToolButton()
+        self.collapse_btn.setText("▾")
+        self.collapse_btn.setToolTip("Collapse condition")
+        self.collapse_btn.clicked.connect(
+            lambda: self.set_collapsed(not self._collapsed))
+        top.addWidget(self.collapse_btn)
         top.addStretch(1)
         self.remove_btn = QPushButton("Remove")
         self.remove_btn.clicked.connect(self._remove)
         top.addWidget(self.remove_btn)
         root.addLayout(top)
 
-        grid = QGridLayout()
+        self.body = QWidget()
+        grid = QGridLayout(self.body)
+        grid.setContentsMargins(0, 0, 0, 0)
         grid.setColumnStretch(1, 1)
         current_section = None
         row = 0
@@ -50,7 +59,7 @@ class ConditionCard(QGroupBox):
             grid.addWidget(label, row, 0)
             if spec.dtype == "str":
                 edit = QLineEdit()
-                edit.setPlaceholderText("regex, whole string (blank = any)")
+                edit.setPlaceholderText("regex (blank = any; use ^...$ for exact)")
                 self.text_edits[spec.name] = edit
                 grid.addWidget(edit, row, 1)
             elif spec.dtype in ("int", "float"):
@@ -81,7 +90,18 @@ class ConditionCard(QGroupBox):
                 self.bool_checks[spec.name] = chk
                 grid.addWidget(chk, row, 1, Qt.AlignLeft)
             row += 1
-        root.addLayout(grid)
+        root.addWidget(self.body)
+
+    def set_collapsed(self, collapsed):
+        """Hide/show the attribute body while keeping all entered values."""
+        self._collapsed = bool(collapsed)
+        self.body.setVisible(not self._collapsed)
+        self.collapse_btn.setText("▸" if self._collapsed else "▾")
+        self.collapse_btn.setToolTip(
+            "Expand condition" if self._collapsed else "Collapse condition")
+
+    def is_collapsed(self):
+        return self._collapsed
 
     def _remove(self):
         if self._on_remove is not None:
@@ -185,6 +205,8 @@ class GroupPanel(QWidget):
         self._editing_name = None
         self._loading = False
         self._auto_name = {compute: True for compute in ig.COMPUTES}
+        self._match_counts = {}
+        self._power_available = True
 
         root = QVBoxLayout(self)
 
@@ -221,6 +243,8 @@ class GroupPanel(QWidget):
             "ANDed; blank / Any attributes are ignored.")
         hint.setWordWrap(True)
         el.addWidget(hint)
+        self.match_label = QLabel("Matches: apply to count")
+        el.addWidget(self.match_label)
 
         self._conditions_host = QWidget()
         self._conditions_layout = QVBoxLayout(self._conditions_host)
@@ -294,11 +318,50 @@ class GroupPanel(QWidget):
     def set_config(self, config: ig.MetricConfig):
         """Install applied definitions without emitting."""
         self._config = config
+        self._match_counts = {}
         self._refresh_list()
         if config.instance_groups:
             self._load_group(config.instance_groups[0])
         else:
             self._load_blank()
+
+    def set_match_counts(self, counts):
+        """Show matched-instance counts without reloading the editor."""
+        self._match_counts = {name: int(value)
+                              for name, value in (counts or {}).items()}
+        for i in range(self.group_list.count()):
+            item = self.group_list.item(i)
+            item.setText(self._group_row_text(item.data(Qt.UserRole)))
+        self._update_match_label()
+
+    def _update_match_label(self):
+        if self._editing_name is None:
+            self.match_label.setText("Matches: apply to count")
+            return
+        count = self._match_counts.get(self._editing_name)
+        self.match_label.setText(
+            "Matches: —" if count is None
+            else f"Matches: {count:,} instances")
+
+    def set_power_available(self, available: bool):
+        """Enable power-dependent computations only when the design carries power data."""
+        self._power_available = bool(available)
+        for compute, chk in self.compute_checks.items():
+            if not ig.COMPUTES[compute].needs_power:
+                continue
+            chk.setEnabled(self._power_available)
+            chk.setToolTip("" if self._power_available
+                           else "No power data in this design")
+
+    def _check_power_allowed(self, metrics):
+        if self._power_available:
+            return
+        blocked = [m.name for m in metrics
+                   if ig.COMPUTES[m.compute].needs_power]
+        if blocked:
+            raise ValueError(
+                "power data is not provided; power metric(s) cannot be used: "
+                + ", ".join(blocked))
 
     # -- editor population -------------------------------------------------
     def _clear_conditions(self):
@@ -345,6 +408,7 @@ class GroupPanel(QWidget):
             self.error_label.clear()
         finally:
             self._loading = False
+        self._update_match_label()
 
     def _load_group(self, group):
         self._loading = True
@@ -376,6 +440,7 @@ class GroupPanel(QWidget):
             self.error_label.clear()
         finally:
             self._loading = False
+        self._update_match_label()
         self._select_list_row(group.name)
 
     def _select_list_row(self, name):
@@ -390,17 +455,26 @@ class GroupPanel(QWidget):
         finally:
             self.group_list.blockSignals(False)
 
+    def _group_row_text(self, name):
+        group = self._config.group(name)
+        if group is None:
+            return name
+        conds = len(group.match)
+        n_metrics = len(self._config.metrics_for_group(name))
+        label = (f"{name}    {conds} condition"
+                 f"{'' if conds == 1 else 's'} · {n_metrics} metric"
+                 f"{'' if n_metrics == 1 else 's'}")
+        count = self._match_counts.get(name)
+        if count is not None:
+            label += f" · {count:,} matched"
+        return label
+
     def _refresh_list(self, select_name=None):
         self.group_list.blockSignals(True)
         try:
             self.group_list.clear()
             for group in self._config.instance_groups:
-                n_metrics = len(self._config.metrics_for_group(group.name))
-                conds = len(group.match)
-                label = (f"{group.name}    {conds} condition"
-                         f"{'' if conds == 1 else 's'} · {n_metrics} metric"
-                         f"{'' if n_metrics == 1 else 's'}")
-                item = QListWidgetItem(label)
+                item = QListWidgetItem(self._group_row_text(group.name))
                 item.setData(Qt.UserRole, group.name)
                 self.group_list.addItem(item)
             if select_name is not None:
@@ -466,6 +540,7 @@ class GroupPanel(QWidget):
                         if m.instance_group != name)
         cfg = ig.MetricConfig(groups, metrics)
         self._config = cfg
+        self._match_counts = {}
         self._refresh_list()
         if groups:
             self._load_group(groups[0])
@@ -515,6 +590,13 @@ class GroupPanel(QWidget):
             })
         if not new_metrics:
             raise ValueError("select at least one computation")
+        if not self._power_available:
+            blocked = [m["name"] for m in new_metrics
+                       if ig.COMPUTES[m["compute"]].needs_power]
+            if blocked:
+                raise ValueError(
+                    "power data is not provided; power metric(s) cannot be used: "
+                    + ", ".join(blocked))
 
         group_dicts = [{"name": g.name,
                         "match": [_copy_clause(c) for c in g.match]}
@@ -557,6 +639,7 @@ class GroupPanel(QWidget):
             self.error_label.setText(str(exc))
             return False
         self._config = cfg
+        self._match_counts = {}
         self.error_label.clear()
         self._refresh_list(select_name=self.name_edit.text().strip())
         self._load_group(cfg.group(self.name_edit.text().strip()))
@@ -566,7 +649,9 @@ class GroupPanel(QWidget):
     # -- config files ------------------------------------------------------
     def load_from(self, path):
         cfg = ig.load_metric_config(path)
+        self._check_power_allowed(cfg.metrics)
         self._config = cfg
+        self._match_counts = {}
         self._refresh_list()
         if cfg.instance_groups:
             self._load_group(cfg.instance_groups[0])

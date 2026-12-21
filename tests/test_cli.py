@@ -408,7 +408,8 @@ def test_the_power_warning_only_fires_when_nothing_was_filled(caplog):
     with caplog.at_level(logging.INFO, logger="vlsi_viewer.cli"):
         resolve_inputs(parse_args(POWER_ARGS))
     assert "carries no power data" not in caplog.text
-    assert "3994 of 3994 design instance(s) filled from 1 file(s)" in caplog.text
+    assert "annotated 3994 of 3994 design instance(s) (100.0%) from 1 file(s)" in caplog.text
+    assert "JSON records matched 3994 of 3994 (100.0%)" in caplog.text
 
 
 def test_a_json_file_that_matches_nothing_says_so(caplog, tmp_path):
@@ -630,3 +631,82 @@ def test_package_exports_still_resolve():
     assert len(METRICS) == len(STD_METRICS) + len(MACRO_METRICS)
     with pytest.raises(AttributeError):
         getattr(vlsi_viewer, "no_such_export")
+
+
+def _fill_summary(**kw):
+    from vlsi_viewer.parsers.convert import FillSummary
+    return FillSummary(**kw)
+
+
+def test_fill_report_prints_annotation_and_match_ratios_without_warning(caplog):
+    import logging
+    from argparse import Namespace
+    from vlsi_viewer.cli import ANNOTATION_WARN_THRESHOLD, _report_fill
+
+    assert ANNOTATION_WARN_THRESHOLD == 0.10
+    filled = _fill_summary(files=1, records=100, matched=100, instances=100,
+                           total=100, json_records=100, unmatched_records=0)
+    with caplog.at_level(logging.INFO, logger="vlsi_viewer.cli"):
+        _report_fill(filled, Namespace(cmd="def"), None)
+    text = caplog.text
+    assert "annotated 100 of 100 design instance(s) (100.0%) from 1 file(s)" in text
+    assert "JSON records matched 100 of 100 (100.0%); 0 unmatched, 0 cell mismatch(es)" in text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def test_fill_report_warns_on_low_coverage_and_high_mismatch(caplog):
+    import logging
+    from argparse import Namespace
+    from vlsi_viewer.cli import _report_fill
+
+    low = _fill_summary(files=1, records=80, matched=80, instances=80, total=100,
+                        json_records=80, unmatched_records=0)
+    with caplog.at_level(logging.WARNING, logger="vlsi_viewer.cli"):
+        _report_fill(low, Namespace(cmd="def"), None)
+    assert "low annotation coverage: 20.0% of design instance(s) lack JSON data (20 of 100)" in caplog.text
+    assert "high JSON/DEF mismatch" not in caplog.text
+
+    caplog.clear()
+    high = _fill_summary(files=1, records=90, matched=90, instances=100, total=100,
+                         json_records=100, unmatched_records=8, mismatched_cells=2)
+    with caplog.at_level(logging.WARNING, logger="vlsi_viewer.cli"):
+        _report_fill(high, Namespace(cmd="def"), None)
+    assert "high JSON/DEF mismatch: 10.0% of JSON record(s) mismatched" in caplog.text
+    assert "(10 of 100: 8 unmatched, 2 cell mismatches)" in caplog.text
+    assert "low annotation coverage" not in caplog.text
+
+
+def test_fill_report_does_not_warn_below_threshold_or_when_nothing_matched(caplog):
+    import logging
+    from argparse import Namespace
+    from vlsi_viewer.cli import _report_fill
+
+    low = _fill_summary(files=1, records=95, matched=95, instances=95, total=100,
+                        json_records=100, unmatched_records=5)
+    with caplog.at_level(logging.WARNING, logger="vlsi_viewer.cli"):
+        _report_fill(low, Namespace(cmd="def"), None)
+    assert "low annotation coverage" not in caplog.text
+    assert "high JSON/DEF mismatch" not in caplog.text
+
+    caplog.clear()
+    none = _fill_summary(files=1, records=0, matched=0, instances=0, total=100,
+                         json_records=100, unmatched_records=100)
+    with caplog.at_level(logging.WARNING, logger="vlsi_viewer.cli"):
+        _report_fill(none, Namespace(cmd="def"), None)
+    assert "still carries no power data" in caplog.text
+    assert "low annotation coverage" not in caplog.text
+    assert "high JSON/DEF mismatch" not in caplog.text
+
+
+def test_fill_report_handles_zero_denominators(caplog):
+    import logging
+    from argparse import Namespace
+    from vlsi_viewer.cli import _report_fill
+
+    filled = _fill_summary(files=0, records=0, matched=1, instances=0, total=0,
+                           json_records=0)
+    with caplog.at_level(logging.INFO, logger="vlsi_viewer.cli"):
+        _report_fill(filled, Namespace(cmd="def"), None)
+    assert "annotated 0 of 0 design instance(s)" in caplog.text
+    assert "low annotation coverage" not in caplog.text
+    assert "high JSON/DEF mismatch" not in caplog.text

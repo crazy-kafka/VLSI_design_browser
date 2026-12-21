@@ -33,6 +33,7 @@ class ComputeSpec:
     kind: str           # "count" | "area" | "percent" | "power"
     gradient: Optional[str] = None
     gradient_key: Optional[str] = None
+    needs_power: bool = False
 
     def __post_init__(self):
         if self.gradient_key is None:
@@ -76,12 +77,12 @@ COMPUTES = {
         ComputeSpec("mb_ratio", "MB ratio", "percent", "higher_better"),
         ComputeSpec("D1D2_ratio", "D1D2 ratio", "percent", "higher_better"),
         ComputeSpec("bit_count", "Bit count", "count"),
-        ComputeSpec("dynamic_power", "Dynamic power (sum)", "power"),
-        ComputeSpec("leakage_power", "Leakage power (sum)", "power"),
-        ComputeSpec("total_power", "Total power (sum)", "power"),
-        ComputeSpec("dynamic_ratio", "Dynamic ratio", "percent"),
-        ComputeSpec("leakage_ratio", "Leakage ratio", "percent"),
-        ComputeSpec("total_ratio", "Total ratio", "percent"),
+        ComputeSpec("dynamic_power", "Dynamic power (sum)", "power", needs_power=True),
+        ComputeSpec("leakage_power", "Leakage power (sum)", "power", needs_power=True),
+        ComputeSpec("total_power", "Total power (sum)", "power", needs_power=True),
+        ComputeSpec("dynamic_ratio", "Dynamic ratio", "percent", needs_power=True),
+        ComputeSpec("leakage_ratio", "Leakage ratio", "percent", needs_power=True),
+        ComputeSpec("total_ratio", "Total ratio", "percent", needs_power=True),
     ]
 }
 
@@ -401,7 +402,7 @@ def _value_mask(values, spec: AttrSpec, constraint):
     if spec.dtype == "str":
         pattern = re.compile(constraint["regex"])
         return np.fromiter(
-            (pattern.fullmatch(v) is not None if isinstance(v, str) else False
+            (pattern.search(v) is not None if isinstance(v, str) else False
              for v in values),
             dtype=bool, count=len(values))
     arr = np.asarray(values)

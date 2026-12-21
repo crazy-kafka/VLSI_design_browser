@@ -26,6 +26,10 @@ from . import __version__, config
 
 logger = logging.getLogger(__name__)
 
+# Warn when at least this share of DEF instances lacks JSON values, or of JSON
+# records fails to match a DEF leaf/cell.
+ANNOTATION_WARN_THRESHOLD = 0.10
+
 
 def _add_shared(parser):
     """Options every subcommand reads, including ``metal``."""
@@ -337,18 +341,45 @@ def _report_fill(filled, args, compare) -> None:
                        "hidden and the leakage and dynamic heat maps will be empty",
                        args.cmd)
         return
-    logger.info("power: %d of %d design instance(s) filled from %d file(s)%s%s",
-                filled.instances, filled.total, filled.files,
+    coverage = filled.annotated_ratio
+    coverage_text = f"{coverage * 100:.1f}%" if coverage is not None else "n/a"
+    logger.info("power: annotated %d of %d design instance(s) (%s) from %d file(s)%s%s",
+                filled.instances, filled.total, coverage_text, filled.files,
                 f"; {filled.conflicts} value(s) ignored, the input had them"
                 if filled.conflicts else "",
                 f"; {filled.placement_conflicts} structural value(s) for a multi-placed block "
                 "were not written" if filled.placement_conflicts else "")
+    if filled.json_records:
+        mismatch_share = filled.json_mismatch_ratio
+        matched_records = filled.json_records - filled.mismatch_records
+        logger.info("power: JSON records matched %d of %d (%.1f%%); %d unmatched, "
+                    "%d cell mismatch(es)", matched_records, filled.json_records,
+                    (1.0 - mismatch_share) * 100.0, filled.unmatched_records,
+                    filled.mismatched_cells)
+    else:
+        logger.info("power: JSON records matched 0 of 0 (n/a); 0 unmatched, "
+                    "0 cell mismatch(es)")
     if not filled.matched:
         logger.warning("%s input still carries no power data: no --json record matched an "
                        "instance, so the hierarchy power columns are hidden and the leakage "
                        "and dynamic heat maps will be empty", args.cmd)
-    elif args.cmd == "verilog":
-        logger.info("power: a netlist has no physical mode, so use --out to keep the data")
+    else:
+        unannotated = filled.unannotated_ratio
+        if unannotated is not None and unannotated >= ANNOTATION_WARN_THRESHOLD:
+            logger.warning(
+                "power: low annotation coverage: %.1f%% of design instance(s) lack JSON "
+                "data (%d of %d)", unannotated * 100.0,
+                filled.total - filled.instances, filled.total)
+        mismatch_share = filled.json_mismatch_ratio
+        if (mismatch_share is not None
+                and mismatch_share >= ANNOTATION_WARN_THRESHOLD):
+            logger.warning(
+                "power: high JSON/DEF mismatch: %.1f%% of JSON record(s) mismatched "
+                "(%d of %d: %d unmatched, %d cell mismatches)",
+                mismatch_share * 100.0, filled.mismatch_records, filled.json_records,
+                filled.unmatched_records, filled.mismatched_cells)
+        if args.cmd == "verilog":
+            logger.info("power: a netlist has no physical mode, so use --out to keep the data")
     if compare:
         # Only the first design is filled. The compare design keeps whatever power its own
         # input carried, and the power columns appear when either side has data.

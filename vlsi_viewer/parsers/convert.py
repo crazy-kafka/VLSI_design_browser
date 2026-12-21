@@ -359,6 +359,28 @@ class FillSummary:
     unusable: int = 0                # a record or value that could not be used
     mismatched_cells: int = 0        # a record whose cell_name is not the design's
     placement_conflicts: int = 0     # structural value for a block placed more than once: dropped
+    json_records: int = 0            # JSON records read (including unknown-top files)
+    unmatched_records: int = 0       # records resolving to no DEF leaf (incl. container keys)
+
+    @property
+    def annotated_ratio(self):
+        """Share of design instances carrying a value from JSON (None when no instances)."""
+        return self.instances / self.total if self.total else None
+
+    @property
+    def unannotated_ratio(self):
+        ratio = self.annotated_ratio
+        return None if ratio is None else 1.0 - ratio
+
+    @property
+    def mismatch_records(self):
+        """JSON records that missed the DEF or named a different cell."""
+        return self.unmatched_records + self.mismatched_cells
+
+    @property
+    def json_mismatch_ratio(self):
+        return (self.mismatch_records / self.json_records
+                if self.json_records else None)
 
 
 def _names(names, limit: int = 5) -> str:
@@ -578,6 +600,9 @@ def fill_instances(blocks, json_paths) -> FillSummary:
         top = str(data.get("top_name") or "")
         records = data.get("instances")
         if top not in tables:
+            if isinstance(records, dict):
+                summary.json_records += len(records)
+                summary.unmatched_records += len(records)
             logger.warning(
                 "power: %s names '%s', which is no block of this design (%s); its %d record(s) "
                 "are unused", path, top or "<no top_name>", _names(tables),
@@ -594,6 +619,7 @@ def fill_instances(blocks, json_paths) -> FillSummary:
         unusable = applied = 0
         offered = filled_records = 0
         total_records = len(records)
+        summary.json_records += total_records
         for read, (raw_key, record) in enumerate(records.items(), 1):
             if read % FILL_PROGRESS_RECORDS == 0:
                 # A record loop that can run for minutes says where it is: a silent one is
@@ -602,6 +628,7 @@ def fill_instances(blocks, json_paths) -> FillSummary:
                             total_records, time.perf_counter() - started)
             if not isinstance(record, dict):
                 unusable += 1
+                summary.unmatched_records += 1
                 continue
             found, relative = _target(tables, top, raw_key)
             if found is None:
@@ -666,6 +693,7 @@ def fill_instances(blocks, json_paths) -> FillSummary:
             if wrote:
                 filled_records += 1
         summary.unusable += unusable
+        summary.unmatched_records += len(unmatched) + len(containers)
         # The seconds cover the load and the loop together, which is what the user waited for.
         logger.info("power: %s -> %d of %d record(s) filled (%.1fs)", path, filled_records,
                     offered, time.perf_counter() - started)

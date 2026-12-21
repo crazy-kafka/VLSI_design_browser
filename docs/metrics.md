@@ -63,7 +63,7 @@ instances, matching the leakage/dynamic heat maps.
 
 | Section | Attributes | Type / input |
 |---|---|---|
-| Names | `instance_name` (full hierarchy path), `cell_name` | str — regular expression, whole-string and case-sensitive |
+| Names | `instance_name` (full hierarchy path), `cell_name` | str — regular-expression search, case-sensitive |
 | Counts | `drive_size`, `register_bit_count` | int — inclusive min / max |
 | Measures | `area`, `size_x`, `size_y`, `dynamic_power`, `leakage_power` | float — inclusive min / max |
 | Cell flags | `is_combinational_cell`, `is_pulse_latch`, `is_register_cell`, `is_SVT`, `is_LVT`, `is_ULVT`, `is_sram`, `is_macro`, `is_buffer`, `is_inverter`, `is_clock_cell`, `is_integrated_clock_gating_cell` | bool — true / false |
@@ -78,7 +78,7 @@ every matchable attribute; **untouched attributes are ignored**, while the
 attributes that are filled in inside one condition are AND-ed. Add a condition
 with **Add condition (OR)**.
 
-- A text box left blank is ignored; filled text is a regex (whole string).
+- A text box left blank is ignored; filled text is a case-sensitive regex searched against the value (`^BUF|^INV` matches cell names beginning with BUF or INV; use `^...$` for an exact match).
 - A numeric attribute is untouched when both min and max are blank; bounds are
   inclusive and either side may be left open.
 - A boolean checkbox is tri-state: **Any** (indeterminate, ignored), **True** or
@@ -88,13 +88,22 @@ Example: group `B/I` with Condition 1 `is_buffer = true` and Condition 2
 `is_inverter = true`. Add the single condition `is_buffer = true` AND
 `is_clock_cell = false` to exclude clock buffers.
 
+Each condition card has a fold button (`▾`/`▸`) that hides its attribute grid
+without discarding entered values. After **Apply**, the Groups list and the
+editor show how many logic instances the group matches (for example
+`2 conditions · 1 metric · 31,900 matched` and `Matches: 31,900 instances`).
+
 One group can produce **any number of metrics** — check one or more of the 12
 computations. Each checked computation gets a metric name box prefilled with
 `<group>_<compute>` (`B/I_dynamic_power`, `B/I_area`, …); any unique name can be
-typed instead (for example `B/I_dyn`). Group names are unique (case-insensitive),
-as are metric names. **Apply** validates everything and refreshes the Custom
-metric group; **Revert** restores the selected applied group; **Delete group**
-removes the group and all metrics computed from it.
+typed instead (for example `B/I_dyn`). The six power computations
+(`dynamic_power`, `leakage_power`, `total_power`, `dynamic_ratio`,
+`leakage_ratio`, `total_ratio`) are disabled with a *No power data in this
+design* tooltip when the loaded design carries no power data; loading a config
+that selects them is rejected with an error. Group names are unique
+(case-insensitive), as are metric names. **Apply** validates everything and
+refreshes the Custom metric group; **Revert** restores the selected applied
+group; **Delete group** removes the group and all metrics computed from it.
 
 ### Config files
 
@@ -154,6 +163,12 @@ swatch opens the colour chooser. Group highlights paint above hierarchy
 highlights, and overlapping checked groups paint in list order (later wins), for
 standard cells and hard macros alike. One group with several metrics still has
 one highlight row. Removing or renaming a group removes its highlight.
+
+While the Layout map recomposes, the status bar and a status label in the dock show
+`Rendering highlight…` (or `Clearing highlight…`), followed by the final summary such as
+`Highlight applied: 1 hierarchy · 1 group` or `Highlight cleared`. **Dehighlight All**
+clears every hierarchy row and unchecks every instance-group highlight in one click,
+keeping the defined group rows and their colours.
 
 Highlight JSON remains backward compatible: a legacy flat `{path: color}` file
 still loads. When group highlights are present, Dump writes:

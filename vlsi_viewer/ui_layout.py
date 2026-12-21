@@ -61,6 +61,8 @@ class LayoutView(QWidget):
 
     hover_changed = pyqtSignal(str)
     status_message = pyqtSignal(str)  # transient status (e.g. "computing contour")
+    highlight_render_started = pyqtSignal()
+    highlight_render_finished = pyqtSignal()
     cell_hovered = pyqtSignal(int, int)   # grid cell under the cursor, or (-1, -1)
     region_selected = pyqtSignal(object)  # RegionSelection, or None when cleared
 
@@ -136,6 +138,8 @@ class LayoutView(QWidget):
         self._shadow_shown = False
         self._shadow_token = 0
         self._shadow_ready_token = None
+        self._shadow_pending = False
+        self._highlight_status_active = False
         self._heat_pixmap_cache = OrderedDict()
         self._highlights = []            # [(path, QColor)], depth-sorted
         self._group_highlights = []      # [(InstanceGroupDef, QColor)], list order
@@ -440,11 +444,17 @@ class LayoutView(QWidget):
         self._shadow_pixmap_cache = None
         self._shadow_ready_token = None
         self._macro_items_key = None
+        self._highlight_status_active = True
+        self.highlight_render_started.emit()
         if self._kind == "layout":
             self._ensure_highlight_macro_items()
             self.refresh()
         else:
             self._clear_highlight_macro_items()
+            # No Layout render is needed now; any older in-flight result is stale.
+            self._shadow_pending = False
+        if not self._shadow_pending:
+            self._finish_highlight_render()
 
     def _clear_highlight_macro_items(self):
         scene = self._view.scene()
@@ -529,6 +539,8 @@ class LayoutView(QWidget):
         pixmap = QPixmap.fromImage(img)
         self._shadow_pixmap_cache = pixmap
         self._shadow_ready_token = self._shadow_token
+        if self._shadow_pending:
+            self._finish_highlight_render()
         return pixmap
 
     def _layout_pixmap(self):
@@ -544,12 +556,26 @@ class LayoutView(QWidget):
     def _request_shadow(self):
         if self._shadow_worker.is_current(self._shadow_token):
             return
+        self._shadow_pending = True
+        if ((self._highlights or self._group_highlights)
+                and not self._highlight_status_active):
+            self._highlight_status_active = True
+            self.highlight_render_started.emit()
         self._shadow_worker.request(self._physical, self._non_macro_mask,
                                     self._highlight_layers(), self._shadow_token)
 
+    def _finish_highlight_render(self):
+        self._shadow_pending = False
+        if self._highlight_status_active:
+            self._highlight_status_active = False
+            self.highlight_render_finished.emit()
+
     def _on_shadow_ready(self, token, width, height, argb):
         """Install a background composite unless a newer highlight superseded it."""
-        if token != self._shadow_token or self._shadow_pixmap_cache is not None:
+        if token != self._shadow_token:
+            return
+        if self._shadow_pixmap_cache is not None:
+            self._finish_highlight_render()
             return
         img = QImage(argb.data, width, height, width * 4,
                      QImage.Format_ARGB32).mirrored(False, True)
@@ -560,6 +586,7 @@ class LayoutView(QWidget):
             self._pix_item.setPixmap(pixmap)
             self._shadow_shown = True
             self._last_shadow_pixmap = pixmap
+        self._finish_highlight_render()
 
     def _update_layout_controls(self):
         numeric = self._kind != "layout"
@@ -687,6 +714,9 @@ class LayoutView(QWidget):
         outline. Nothing reaches here in metal mode anyway, since the tree that would call
         it is not shown, but a no-op is cheaper to reason about than an unreachable one.
         """
+        if self._kind == "layout":
+            self.status_message.emit("Contour is not shown on the Layout map")
+            return
         if not self._contour_enabled:
             return
         if not getattr(self._physical, "contour_enabled", True):
@@ -724,7 +754,13 @@ class LayoutView(QWidget):
             item.setAcceptedMouseButtons(Qt.NoButton)
             self._view.scene().addItem(item)
             self._contour_items.append(item)
+        self._update_contour_visibility()
         self.status_message.emit(f"Contour: {path}")
+
+    def _update_contour_visibility(self):
+        visible = self._kind != "layout"
+        for item in self._contour_items:
+            item.setVisible(visible)
 
     def _clear_contour(self):
         self._contour_worker.invalidate()
@@ -775,6 +811,7 @@ class LayoutView(QWidget):
                 self._macro_item.setVisible(False)
             for item in self._highlight_macro_items:
                 item.setVisible(False)
+        self._update_contour_visibility()
         self._view.updateBoundingRect(self._map_scene_rect())
         if self._needs_initial_fit:
             self._needs_initial_fit = False

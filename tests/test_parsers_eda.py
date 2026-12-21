@@ -1053,3 +1053,35 @@ def test_the_fill_reports_progress(tmp_path, caplog, monkeypatch):
     summary_line = next(text for text in said if "record(s) filled" in text)
     assert summary_line.endswith(")") and "s)" in summary_line
     assert summary.matched == len(keys)
+
+
+def test_fill_summary_counts_json_records_and_mismatches(tmp_path):
+    """JSON-side counters for the annotation/match report: unmatched, containers, cell diffs."""
+    blocks = [
+        {"top_name": "TOP", "instances": {
+            "u0": {"cell_name": "SUB"},
+            "u1": {"cell_name": "INV"},
+            "u2": {"cell_name": "BUF"},
+        }},
+        {"top_name": "SUB", "instances": {"a": {"cell_name": "INV"}}},
+    ]
+    main = _fill_file(tmp_path, "main.json", "TOP", {
+        "u0": {"leakage_power": 1.0},                       # container, not a leaf
+        "u1": {"cell_name": "INV", "leakage_power": 2.0},   # clean match
+        "u2": {"cell_name": "NOT_BUF", "leakage_power": 3.0},  # cell mismatch
+        "nope": {"leakage_power": 4.0},                     # no such instance
+    })
+    unknown = _fill_file(tmp_path, "other.json", "OTHER", {
+        "x": {"leakage_power": 5.0},
+        "y": {"leakage_power": 6.0},
+    })
+    summary = fill_instances(blocks, [main, unknown])
+
+    assert summary.total == 3                       # u1 + u2 + SUB/a
+    assert summary.instances == 2                   # u1 and u2 both receive leakage
+    assert summary.matched == 2                     # u1, u2 reach leaves
+    assert summary.mismatched_cells == 1
+    assert summary.json_records == 6                # 4 + 2
+    assert summary.unmatched_records == 4           # container + nope + 2 unknown-top
+    assert summary.annotated_ratio == pytest.approx(2 / 3)
+    assert summary.json_mismatch_ratio == pytest.approx(5 / 6)

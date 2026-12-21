@@ -191,6 +191,8 @@ class HighlightPanel(QWidget):
 
         add_btn = QPushButton("Add row")
         add_btn.clicked.connect(lambda: self.add_row())
+        self.dehighlight_btn = QPushButton("Dehighlight All")
+        self.dehighlight_btn.clicked.connect(self.dehighlight_all)
         load_btn = QPushButton("Load JSON…")
         load_btn.clicked.connect(self._on_load)
         dump_btn = QPushButton("Dump JSON…")
@@ -198,6 +200,7 @@ class HighlightPanel(QWidget):
 
         buttons = QHBoxLayout()
         buttons.addWidget(add_btn)
+        buttons.addWidget(self.dehighlight_btn)
         buttons.addStretch(1)
         buttons.addWidget(load_btn)
         buttons.addWidget(dump_btn)
@@ -212,10 +215,14 @@ class HighlightPanel(QWidget):
         group_scroll.setWidget(self._group_host)
         group_scroll.setMaximumHeight(120)
 
+        self.status_label = QLabel("")
+        self.status_label.setWordWrap(True)
+
         root = QVBoxLayout(self)
         root.addWidget(scroll, 1)
         root.addWidget(QLabel("Instance groups"))
         root.addWidget(group_scroll)
+        root.addWidget(self.status_label)
         root.addLayout(buttons)
 
     # -- rows --------------------------------------------------------------
@@ -357,6 +364,30 @@ class HighlightPanel(QWidget):
         self._drop_rows(matched)
         self._commit()
         return True
+
+    def dehighlight_all(self):
+        """Clear hierarchy rows and uncheck every group; keep defined group rows."""
+        had_any = bool(self.highlights() or self.group_highlights())
+        if not had_any:
+            return False
+        self._syncing = True
+        try:
+            self._clear_rows()
+        finally:
+            self._syncing = False
+        self._group_syncing = True
+        try:
+            for row in self._group_rows:
+                row.check.setChecked(False)
+        finally:
+            self._group_syncing = False
+        self._commit()
+        self._commit_groups()
+        return True
+
+    def set_status(self, text):
+        """Show or clear a compact highlight progress status in the dock."""
+        self.status_label.setText(text or "")
 
     # -- instance groups ---------------------------------------------------
     def _clear_group_rows(self):
