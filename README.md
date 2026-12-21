@@ -6,8 +6,7 @@ metrics on one side, and the placed design, its physical heat maps, or its routi
 density on the other.
 
 <p>
-  <a href="#usage"><img src="docs/compare.png" width="32%" alt="Two-version compare: V1 / V2 / Diff tabs above a hierarchy table of area, count, ULVT%, MB%, D1D2% and cell-type counts, each metric cell carrying a data bar or a red-to-green quality gradient."></a>
-  <a href="#physical-layout-mode"><img src="docs/physical.png" width="32%" alt="Physical mode: the hierarchy tree beside a raster layout map of a CPU cluster, with the grey standard-cell silhouette, aquamarine hard macros and block boundaries (ICC2-inspired)."></a>
+  <a href="#physical-layout-mode"><img src="docs/physical.png" width="53%" alt="Physical mode: the hierarchy tree beside a raster layout map of a CPU cluster, with the grey standard-cell silhouette, aquamarine hard macros and block boundaries (ICC2-inspired)."></a>
   <a href="#metal-density-mode"><img src="docs/metal.png" width="32%" alt="Metal mode: a per-routing-layer utilisation map, with the hovered cell's arithmetic on the left and the layer table (width, spacing, pitch, direction, utilisation) on the right."></a>
 </p>
 
