@@ -2,23 +2,25 @@
 import json
 from collections import OrderedDict
 
-from PyQt5.QtCore import QEvent, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
-    QBrush, QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
-    QPolygonF,
+    QBrush, QColor, QIcon, QImage, QKeySequence, QPainter, QPainterPath, QPen,
+    QPixmap, QPolygonF,
 )
 from PyQt5.QtWidgets import (
-    QComboBox, QDoubleSpinBox, QGraphicsPathItem, QGraphicsPixmapItem,
-    QGraphicsPolygonItem, QGraphicsRectItem, QHBoxLayout, QLabel, QPushButton,
-    QShortcut, QToolButton, QVBoxLayout, QWidget,
+    QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGraphicsPathItem,
+    QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem, QHBoxLayout,
+    QLabel, QPushButton, QShortcut, QSizePolicy, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
+from . import icons, theme
 from .genericView import GenericGraphicsView
 from .heatmap import grid_to_image, thermal_color
 from .layout_map import composite_shadow, shadow_argb
 from .physical import PhysicalData
 from .region import selection_from_points
-from .ruler import MODES, RulerTool
+from .ruler import MODES, RULER_PRESET_COLORS, SNAP_PIXELS, RulerTool
 
 # The Layout map is first and default in physical mode; the numeric heat maps follow.
 LAYOUT_TYPE = ("layout", "Layout")
@@ -113,10 +115,11 @@ class LayoutView(QWidget):
         self._view = GenericGraphicsView(self)
         self._view.enableFitKet(Qt.Key_F)
         self._ruler = RulerTool(self._view.scene())
+        self._ruler.set_snap_edges(*self._ruler_snap_edges())
         self._build_ruler_controls()
 
         self._view.sigSceneMouseMoved.connect(self._on_hover)
-        self._view.sigSceneMouseMoved.connect(self._ruler.on_move)
+        self._view.sigSceneMouseMoved.connect(self._on_ruler_move)
         self._view.sigSelectPos.connect(self._on_ruler_click)
         if selectable:
             self._view.sigSelectDragged.connect(self._on_select_dragged)
@@ -160,8 +163,17 @@ class LayoutView(QWidget):
         self._shadow_worker.shadow_ready.connect(self._on_shadow_ready)
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        self._map_header = None
         if not external_controls:
-            root.addLayout(self._controls_row)
+            self._map_header = QFrame()
+            self._map_header.setObjectName("mapHeader")
+            header_layout = QHBoxLayout(self._map_header)
+            header_layout.setContentsMargins(8, 4, 8, 4)
+            header_layout.setSpacing(6)
+            header_layout.addLayout(self._controls_row)
+            root.addWidget(self._map_header)
         root.addWidget(self._view, 1)
 
         self._build_legend()
@@ -180,22 +192,31 @@ class LayoutView(QWidget):
         # never installed is a trap: adding that row to a layout later would pull the widgets
         # straight back out of the toolbar, which then silently has no Min/Max at all.
         self._controls_row = QHBoxLayout()
+        self._controls_row.setContentsMargins(0, 0, 0, 0)
+        self._controls_row.setSpacing(6)
         row = self._controls_row if not self._external_controls else QHBoxLayout()
-        row.addWidget(QLabel("Map:"))
+        map_icon = QLabel()
+        map_icon.setPixmap(icons.icon("map").pixmap(16, 16))
+        row.addWidget(map_icon)
+        row.addWidget(QLabel("Map"))
         self.type_combo = QComboBox()
         for _key, label in self._kinds:
             self.type_combo.addItem(label)
+        self.type_combo.setFixedWidth(160)
+        self.type_combo.setToolTip("Select the map or heat-map layer")
         self.type_combo.currentIndexChanged.connect(self._on_type)
         row.addWidget(self.type_combo)
 
-        self.min_label = QLabel("Min:", self)
+        self.min_label = QLabel("Min", self)
+        self.min_label.setToolTip("Lower value of the heat-map colour range")
         row.addWidget(self.min_label)
         self.min_spin = QDoubleSpinBox()
         self.min_spin.setDecimals(3)
         self.min_spin.setRange(0.0, 1e12)
         self.min_spin.valueChanged.connect(self._apply_range)
         row.addWidget(self.min_spin)
-        self.max_label = QLabel("Max:", self)
+        self.max_label = QLabel("Max", self)
+        self.max_label.setToolTip("Upper value of the heat-map colour range")
         row.addWidget(self.max_label)
         self.max_spin = QDoubleSpinBox()
         self.max_spin.setDecimals(3)
@@ -205,10 +226,13 @@ class LayoutView(QWidget):
         for box in (self.min_spin, self.max_spin):
             self._constrain(box)
 
+        row.addStretch(1)
         self.fit_btn = QPushButton("Fit")
+        self.fit_btn.setIcon(icons.icon("fit"))
+        self.fit_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.fit_btn.setToolTip("Fit the die to the view (F)")
         self.fit_btn.clicked.connect(self._fit)
         row.addWidget(self.fit_btn)
-        row.addStretch(1)
 
     @staticmethod
     def _constrain(box):
@@ -235,8 +259,10 @@ class LayoutView(QWidget):
         """Widgets the toolbar adopts; owned here so K and the tool stay in sync."""
         self.ruler_btn = QToolButton()
         self.ruler_btn.setText("Ruler")
+        self.ruler_btn.setIcon(icons.icon("ruler"))
         self.ruler_btn.setCheckable(True)
-        self.ruler_btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.ruler_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.ruler_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.ruler_btn.setToolTip(
             "Measure on the map (K): click anchor, move, click to finish")
         self.ruler_btn.toggled.connect(self._on_ruler_toggled)
@@ -244,19 +270,98 @@ class LayoutView(QWidget):
         self.ruler_mode_combo = QComboBox()
         for key, label in MODES:
             self.ruler_mode_combo.addItem(label, key)
-        self.ruler_mode_combo.setToolTip("Ruler mode")
+        self.ruler_mode_combo.setFixedWidth(104)
+        self.ruler_mode_combo.setEnabled(False)
+        self.ruler_mode_combo.setToolTip("Enable Ruler to choose a mode")
         self.ruler_mode_combo.currentIndexChanged.connect(self._on_ruler_mode)
+
+        self._ruler_color_picker = self._pick_ruler_color
+        self.ruler_color_btn = QToolButton()
+        self.ruler_color_btn.setFixedSize(30, 30)
+        self.ruler_color_btn.setIconSize(QSize(16, 16))
+        self.ruler_color_btn.setIcon(self._ruler_swatch(self._ruler.color))
+        self.ruler_color_btn.setToolTip(
+            f"Ruler colour: {self._ruler.color.name()}")
+        self.ruler_color_btn.setAccessibleName("Ruler colour")
+        self.ruler_color_btn.clicked.connect(self._choose_ruler_color)
+
+    @staticmethod
+    def _ruler_swatch(color):
+        pixmap = QPixmap(32, 32)
+        pixmap.setDevicePixelRatio(2.0)
+        pixmap.fill(Qt.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(QBrush(QColor(color)))
+        painter.setPen(QPen(QColor(theme.HAIRLINE), 1.2))
+        painter.drawRoundedRect(QRectF(1.5, 1.5, 13.0, 13.0), 3.0, 3.0)
+        painter.end()
+        return QIcon(pixmap)
+
+    def _pick_ruler_color(self, initial):
+        for index, name in enumerate(RULER_PRESET_COLORS):
+            QColorDialog.setCustomColor(index, QColor(name))
+        color = QColorDialog.getColor(QColor(initial), self, "Ruler colour")
+        return color if color.isValid() else None
+
+    def _choose_ruler_color(self):
+        color = self._ruler_color_picker(self._ruler.color)
+        if color is not None and QColor(color).isValid():
+            self.set_ruler_color(color)
+
+    @property
+    def ruler_color(self):
+        return self._ruler.color
+
+    def set_ruler_color(self, color):
+        color = QColor(color)
+        if not color.isValid():
+            return False
+        color.setAlpha(255)
+        self._ruler.set_color(color)
+        self.ruler_color_btn.setIcon(self._ruler_swatch(color))
+        self.ruler_color_btn.setToolTip(f"Ruler colour: {color.name()}")
+        return True
+
+    def _ruler_snap_edges(self):
+        """Die and sub-block border edges in scene coordinates for Manhattan snap."""
+        vertical, horizontal = [], []
+        for _name, pts in getattr(self._physical, "boundary_polys", []) or []:
+            scene_pts = [self._flip_y(x, y) for (x, y) in pts]
+            count = len(scene_pts)
+            if count < 2:
+                continue
+            for i, a in enumerate(scene_pts):
+                b = scene_pts[(i + 1) % count]
+                dx, dy = b.x() - a.x(), b.y() - a.y()
+                if abs(dx) <= 1e-9 and abs(dy) > 1e-9:
+                    vertical.append((a.x(), min(a.y(), b.y()), max(a.y(), b.y())))
+                elif abs(dy) <= 1e-9 and abs(dx) > 1e-9:
+                    horizontal.append((a.y(), min(a.x(), b.x()), max(a.x(), b.x())))
+        return vertical, horizontal
+
+    def _ruler_snap_tolerance(self):
+        transform = self._view.transform()
+        scale = max(abs(transform.m11()), abs(transform.m22()))
+        return SNAP_PIXELS / scale if scale > 1e-12 else 0.0
 
     def _on_ruler_toggled(self, active):
         self._remove_rubber()
         self._ruler.set_active(active)
+        self.ruler_mode_combo.setEnabled(bool(active))
+        self.ruler_mode_combo.setToolTip(
+            "Ruler mode" if active else "Enable Ruler to choose a mode")
 
     def _on_ruler_mode(self, _index):
         self._ruler.set_mode(self.ruler_mode_combo.currentData())
 
+    def _on_ruler_move(self, scene_pt):
+        self._ruler.on_move(scene_pt, self._ruler_snap_tolerance())
+
     def _on_ruler_click(self, viewport_pt):
         if self._ruler.active:
-            self._ruler.on_click(self._view.mapToScene(viewport_pt))
+            self._ruler.on_click(self._view.mapToScene(viewport_pt),
+                                 self._ruler_snap_tolerance())
 
     @property
     def ruler_active(self):

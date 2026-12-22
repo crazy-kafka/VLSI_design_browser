@@ -8,7 +8,7 @@ from PyQt5.QtWidgets import (
     QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
-from . import instance_groups as ig
+from . import icons, instance_groups as ig, theme
 
 
 def _copy_clause(clause):
@@ -29,15 +29,20 @@ class ConditionCard(QGroupBox):
 
         self._collapsed = False
         root = QVBoxLayout(self)
+        root.setSpacing(4)
         top = QHBoxLayout()
+        top.setSpacing(4)
         self.collapse_btn = QToolButton()
-        self.collapse_btn.setText("▾")
+        self.collapse_btn.setIcon(icons.icon("chevron-down"))
+        self.collapse_btn.setFixedSize(26, 26)
         self.collapse_btn.setToolTip("Collapse condition")
         self.collapse_btn.clicked.connect(
             lambda: self.set_collapsed(not self._collapsed))
         top.addWidget(self.collapse_btn)
         top.addStretch(1)
         self.remove_btn = QPushButton("Remove")
+        self.remove_btn.setIcon(icons.icon("close"))
+        theme.set_variant(self.remove_btn, "quiet")
         self.remove_btn.clicked.connect(self._remove)
         top.addWidget(self.remove_btn)
         root.addLayout(top)
@@ -52,7 +57,7 @@ class ConditionCard(QGroupBox):
             if spec.section != current_section:
                 current_section = spec.section
                 section = QLabel(spec.section)
-                section.setStyleSheet("font-weight: bold;")
+                theme.set_role(section, "section")
                 grid.addWidget(section, row, 0, 1, 2)
                 row += 1
             label = QLabel(spec.name)
@@ -96,7 +101,8 @@ class ConditionCard(QGroupBox):
         """Hide/show the attribute body while keeping all entered values."""
         self._collapsed = bool(collapsed)
         self.body.setVisible(not self._collapsed)
-        self.collapse_btn.setText("▸" if self._collapsed else "▾")
+        self.collapse_btn.setIcon(
+            icons.icon("chevron-right" if self._collapsed else "chevron-down"))
         self.collapse_btn.setToolTip(
             "Expand condition" if self._collapsed else "Collapse condition")
 
@@ -210,7 +216,9 @@ class GroupPanel(QWidget):
 
         root = QVBoxLayout(self)
 
-        root.addWidget(QLabel("Groups"))
+        groups_header = QLabel("Groups")
+        theme.set_role(groups_header, "section")
+        root.addWidget(groups_header)
         self.group_list = QListWidget()
         self.group_list.setMaximumHeight(120)
         self.group_list.currentRowChanged.connect(self._on_group_selected)
@@ -218,8 +226,11 @@ class GroupPanel(QWidget):
 
         row_btns = QHBoxLayout()
         self.new_btn = QPushButton("New group")
+        self.new_btn.setIcon(icons.icon("add"))
         self.new_btn.clicked.connect(self.new_group)
         self.delete_btn = QPushButton("Delete group")
+        self.delete_btn.setIcon(icons.icon("close"))
+        theme.set_variant(self.delete_btn, "danger")
         self.delete_btn.clicked.connect(self.delete_group)
         row_btns.addWidget(self.new_btn)
         row_btns.addWidget(self.delete_btn)
@@ -244,6 +255,7 @@ class GroupPanel(QWidget):
         hint.setWordWrap(True)
         el.addWidget(hint)
         self.match_label = QLabel("Matches: apply to count")
+        theme.set_role(self.match_label, "status")
         el.addWidget(self.match_label)
 
         self._conditions_host = QWidget()
@@ -253,6 +265,7 @@ class GroupPanel(QWidget):
         self.condition_cards = []
 
         self.add_condition_btn = QPushButton("Add condition (OR)")
+        self.add_condition_btn.setIcon(icons.icon("add"))
         self.add_condition_btn.clicked.connect(lambda: self.add_condition())
         el.addWidget(self.add_condition_btn)
 
@@ -280,13 +293,16 @@ class GroupPanel(QWidget):
 
         self.error_label = QLabel("")
         self.error_label.setWordWrap(True)
-        self.error_label.setStyleSheet("color: #c0392b;")
+        theme.set_role(self.error_label, "error")
         el.addWidget(self.error_label)
 
         actions = QHBoxLayout()
         self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setIcon(icons.icon("check"))
+        theme.set_variant(self.apply_btn, "primary")
         self.apply_btn.clicked.connect(self.apply)
         self.revert_btn = QPushButton("Revert")
+        theme.set_variant(self.revert_btn, "quiet")
         self.revert_btn.clicked.connect(self.revert)
         actions.addWidget(self.apply_btn)
         actions.addWidget(self.revert_btn)
@@ -301,8 +317,10 @@ class GroupPanel(QWidget):
 
         io = QHBoxLayout()
         self.load_btn = QPushButton("Load JSON…")
+        self.load_btn.setIcon(icons.icon("load"))
         self.load_btn.clicked.connect(self._on_load)
         self.dump_btn = QPushButton("Dump JSON…")
+        self.dump_btn.setIcon(icons.icon("dump"))
         self.dump_btn.clicked.connect(self._on_dump)
         io.addWidget(self.load_btn)
         io.addStretch(1)

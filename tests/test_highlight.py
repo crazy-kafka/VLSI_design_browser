@@ -358,3 +358,16 @@ def test_panel_status_label_tracks_highlight_progress(app):
     assert panel.status_label.text() == "Rendering highlight…"
     panel.set_status("")
     assert panel.status_label.text() == ""
+
+
+def test_panel_scroll_boxes_have_visible_boundaries(app):
+    from vlsi_viewer import theme
+
+    panel = HighlightPanel("TOP")
+    for scroll in (panel._rows_scroll, panel._group_scroll):
+        assert scroll.objectName() == "panelBox"
+    css = theme._stylesheet()
+    assert "QScrollArea#panelBox" in css
+    assert "border: 1px solid" in css
+    assert panel._rows_host.objectName() == "panelHost"
+    assert panel._group_host.objectName() == "panelHost"

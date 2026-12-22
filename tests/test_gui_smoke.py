@@ -2771,3 +2771,136 @@ def test_mainwindow_power_computations_follow_design_power_data(app, tmp_path):
             assert w2._group_panel.compute_checks[compute].isEnabled()
     finally:
         w2.close()
+
+
+# ---------------------------------------------------------------------------
+# GUI controls & command bar enhancement
+# ---------------------------------------------------------------------------
+
+def test_window_title_shows_top_names(app, design, tmp_path):
+    from types import SimpleNamespace
+    from vlsi_viewer.metrics import build_design
+
+    w = MainWindow(design)
+    try:
+        assert w.windowTitle() == "VLSI Design Browser — TOP"
+    finally:
+        w.close()
+
+    w = MainWindow(design, physical=_tiny_physical(tmp_path))
+    try:
+        assert w.windowTitle() == "VLSI Design Browser — TOP"
+    finally:
+        w.close()
+
+    w = MainWindow()
+    try:
+        assert w.windowTitle() == "VLSI Design Browser"
+    finally:
+        w.close()
+
+    other = build_design(
+        [{"top_name": "OTHER", "instances": {"x": {"cell_name": "C"}}}],
+        {"C": {"area": 1.0}})
+    w = MainWindow(design, other)
+    try:
+        assert w.windowTitle() == "VLSI Design Browser — TOP ↔ OTHER"
+    finally:
+        w.close()
+    w = MainWindow(design, design)
+    try:
+        assert w.windowTitle() == "VLSI Design Browser — TOP"
+    finally:
+        w.close()
+
+    stub = MainWindow.__new__(MainWindow)
+    stub._metal = SimpleNamespace(top_name="DIE")
+    stub._physical = stub._design1 = stub._design2 = None
+    assert stub._window_title() == "VLSI Design Browser — DIE"
+    stub._metal = None
+    stub._design1 = SimpleNamespace(roots=["A", "B"])
+    assert stub._window_title() == "VLSI Design Browser — A +1"
+
+
+def test_toolbar_search_and_control_affordances(app, design):
+    from PyQt5.QtGui import QKeySequence
+    from PyQt5.QtWidgets import QFrame, QToolBar, QToolButton
+
+    w = MainWindow(design)
+    w.show()
+    w.activateWindow()
+    app.processEvents()
+    try:
+        assert w.search_edit.isClearButtonEnabled()
+        assert w.search_edit.toolTip() == "Search hierarchy (Ctrl+F)"
+        assert w._find_shortcut.key() == QKeySequence.Find
+        w.search_edit.setText("UNIT")
+        w._focus_search()
+        app.processEvents()
+        assert w.search_edit.text() == "UNIT"
+        assert w.search_edit.focusPolicy() != Qt.NoFocus
+        assert w.mode_combo.toolTip() == "Search matching mode"
+        assert not w.find_btn.icon().isNull()
+
+        assert isinstance(w.macro_check, QToolButton)
+        assert w.macro_check.isCheckable()
+        assert not w.macro_check.icon().isNull()
+        assert "macro" in w.macro_check.toolTip().lower()
+        assert w.min_label.text() == "Min inst."
+        assert "Minimum" in w.min_spin.toolTip()
+
+        assert w.metrics_button.text() == "Columns"
+        assert "column" in w.metrics_button.toolTip().lower()
+        assert not w.metrics_button.icon().isNull()
+        assert w.metric_group_button.text() == "Metrics: Common"
+        assert not w.metric_group_button.icon().isNull()
+
+        toolbar = w.findChildren(QToolBar)[0]
+        assert toolbar.objectName() == "main_toolbar"
+        assert toolbar.toolButtonStyle() == Qt.ToolButtonTextBesideIcon
+        groups = w.findChildren(QFrame, "toolGroup")
+        assert len(groups) >= 3
+    finally:
+        w.close()
+
+
+def test_map_header_and_ruler_mode_state(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+
+    view = LayoutView(_tiny_physical(tmp_path))
+    assert view._map_header is not None
+    assert view._map_header.objectName() == "mapHeader"
+    assert not view.fit_btn.icon().isNull()
+    assert view.type_combo.toolTip()
+    assert not view.ruler_mode_combo.isEnabled()
+    assert "Enable Ruler" in view.ruler_mode_combo.toolTip()
+    view.ruler_btn.click()
+    app.processEvents()
+    assert view.ruler_mode_combo.isEnabled()
+    assert view.ruler_mode_combo.toolTip() == "Ruler mode"
+    view.ruler_btn.click()
+    app.processEvents()
+    assert not view.ruler_mode_combo.isEnabled()
+
+
+def test_dock_buttons_use_style_variants_and_icons(app):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_groups import GroupPanel
+    from vlsi_viewer.ui_highlight import HighlightPanel
+
+    gp = GroupPanel()
+    assert gp.apply_btn.property("variant") == "primary"
+    assert gp.delete_btn.property("variant") == "danger"
+    assert gp.revert_btn.property("variant") == "quiet"
+    for btn in (gp.new_btn, gp.delete_btn, gp.add_condition_btn,
+                gp.apply_btn, gp.load_btn, gp.dump_btn):
+        assert not btn.icon().isNull()
+    assert gp.match_label.property("role") == "status"
+
+    hp = HighlightPanel("TOP")
+    assert hp.dehighlight_btn.property("variant") == "danger"
+    assert hp.status_label.property("role") == "status"
+    hp.highlight_path("TOP/UNIT2", QColor("#ff0000"))
+    row = hp._rows[0]
+    assert not row.remove.icon().isNull()
+    assert row.remove.text() == ""

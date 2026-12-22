@@ -8,6 +8,8 @@ from PyQt5.QtWidgets import (
     QMessageBox, QPushButton, QScrollArea, QToolButton, QVBoxLayout, QWidget,
 )
 
+from . import icons, theme
+
 # Saturated colours that stay distinct on the grey cell silhouette; registered as the
 # colour dialog's custom swatches, so the preset palette is one click away.
 PRESET_COLORS = [
@@ -180,22 +182,30 @@ class HighlightPanel(QWidget):
         self._color_picker = self._default_pick
 
         self._rows_host = QWidget()
+        self._rows_host.setObjectName("panelHost")
         self._rows_layout = QVBoxLayout(self._rows_host)
-        self._rows_layout.setContentsMargins(0, 0, 0, 0)
+        self._rows_layout.setContentsMargins(6, 6, 6, 6)
         self._rows_layout.setSpacing(4)
         self._rows_layout.addStretch(1)
 
         scroll = QScrollArea()
+        scroll.setObjectName("panelBox")
         scroll.setWidgetResizable(True)
         scroll.setWidget(self._rows_host)
+        self._rows_scroll = scroll
 
         add_btn = QPushButton("Add row")
+        add_btn.setIcon(icons.icon("add"))
         add_btn.clicked.connect(lambda: self.add_row())
         self.dehighlight_btn = QPushButton("Dehighlight All")
+        self.dehighlight_btn.setIcon(icons.icon("close"))
+        theme.set_variant(self.dehighlight_btn, "danger")
         self.dehighlight_btn.clicked.connect(self.dehighlight_all)
         load_btn = QPushButton("Load JSON…")
+        load_btn.setIcon(icons.icon("load"))
         load_btn.clicked.connect(self._on_load)
         dump_btn = QPushButton("Dump JSON…")
+        dump_btn.setIcon(icons.icon("dump"))
         dump_btn.clicked.connect(self._on_dump)
 
         buttons = QHBoxLayout()
@@ -206,21 +216,31 @@ class HighlightPanel(QWidget):
         buttons.addWidget(dump_btn)
 
         self._group_host = QWidget()
+        self._group_host.setObjectName("panelHost")
         self._group_layout = QVBoxLayout(self._group_host)
-        self._group_layout.setContentsMargins(0, 0, 0, 0)
+        self._group_layout.setContentsMargins(6, 6, 6, 6)
         self._group_layout.setSpacing(4)
         self._group_layout.addStretch(1)
         group_scroll = QScrollArea()
+        group_scroll.setObjectName("panelBox")
         group_scroll.setWidgetResizable(True)
         group_scroll.setWidget(self._group_host)
-        group_scroll.setMaximumHeight(120)
+        group_scroll.setMaximumHeight(126)
+        self._group_scroll = group_scroll
 
         self.status_label = QLabel("")
         self.status_label.setWordWrap(True)
+        theme.set_role(self.status_label, "status")
+
+        paths_header = QLabel("Hierarchy paths")
+        theme.set_role(paths_header, "section")
+        groups_header = QLabel("Instance groups")
+        theme.set_role(groups_header, "section")
 
         root = QVBoxLayout(self)
+        root.addWidget(paths_header)
         root.addWidget(scroll, 1)
-        root.addWidget(QLabel("Instance groups"))
+        root.addWidget(groups_header)
         root.addWidget(group_scroll)
         root.addWidget(self.status_label)
         root.addLayout(buttons)
@@ -234,18 +254,20 @@ class HighlightPanel(QWidget):
         line.editingFinished.connect(self._commit)
 
         swatch = QToolButton()
-        swatch.setFixedSize(24, 24)
+        swatch.setFixedSize(26, 26)
         swatch.setIconSize(QSize(16, 16))
         swatch.setIcon(_swatch_icon(color))
         swatch.setToolTip(color.name())
 
         remove = QToolButton()
-        remove.setText("✕")
+        remove.setIcon(icons.icon("close"))
+        remove.setFixedSize(26, 26)
         remove.setToolTip("Remove this highlight")
 
         widget = QWidget()
         row_layout = QHBoxLayout(widget)
         row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(4)
         row_layout.addWidget(line, 1)
         row_layout.addWidget(swatch)
         row_layout.addWidget(remove)
@@ -404,7 +426,7 @@ class HighlightPanel(QWidget):
         check.setChecked(bool(checked))
 
         swatch = QToolButton()
-        swatch.setFixedSize(24, 24)
+        swatch.setFixedSize(26, 26)
         swatch.setIconSize(QSize(16, 16))
         swatch.setIcon(_swatch_icon(color))
         swatch.setToolTip(color.name())
@@ -412,6 +434,7 @@ class HighlightPanel(QWidget):
         widget = QWidget()
         row_layout = QHBoxLayout(widget)
         row_layout.setContentsMargins(0, 0, 0, 0)
+        row_layout.setSpacing(4)
         row_layout.addWidget(check, 1)
         row_layout.addWidget(swatch)
         row = _GroupRow(widget, check, swatch, QColor(color), group)

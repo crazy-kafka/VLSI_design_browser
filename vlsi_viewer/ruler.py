@@ -8,13 +8,18 @@ the view feeds it clicks and mouse moves.
 import math
 
 from PyQt5.QtCore import QLineF, QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QPainterPath, QPen
+from PyQt5.QtGui import QBrush, QColor, QFont, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem, QGraphicsPathItem,
     QGraphicsScene, QGraphicsSimpleTextItem,
 )
 
 RULER_COLOR = QColor(0xFF, 0xD4, 0x00)   # the app's existing yellow overlay colour
+RULER_PRESET_COLORS = [
+    "#ffd400", "#00e5ff", "#ff4dd2", "#ff8c1a",
+    "#39d353", "#ffffff", "#4d8dff", "#ff4d4d",
+]
+SNAP_PIXELS = 8                          # screen-pixel snap radius for Manhattan rulers
 _Z_RULER = 40                            # above selection (30)
 _Z_LABEL = 41
 MODES = (("manhattan", "Manhattan"), ("euclidean", "Euclidean"), ("circle", "Circle"))
@@ -119,10 +124,113 @@ class RulerTool:
         self._anchor = None
         self._draft = []
         self._completed = []   # one list of items per finished ruler
+        self._color = QColor(RULER_COLOR)
+        self._snap_vertical = ()     # scene-space edges: (x, y0, y1)
+        self._snap_horizontal = ()   # scene-space edges: (y, x0, x1)
+        self._snap_marker = None
 
     @property
     def active(self):
         return self._active
+
+    @property
+    def color(self):
+        return QColor(self._color)
+
+    def set_color(self, color):
+        """Set the live ruler colour, recolouring completed rulers and the draft."""
+        color = QColor(color)
+        if not color.isValid():
+            return False
+        color.setAlpha(255)
+        if color == self._color:
+            return True
+        self._color = color
+        for group in self._completed:
+            self._apply_color(group)
+        if self._draft:
+            self._apply_color(self._draft)
+        if self._snap_marker is not None:
+            pen = self._snap_marker.pen()
+            pen.setColor(self._color)
+            self._snap_marker.setPen(pen)
+        return True
+
+    def _apply_color(self, items):
+        for item in items:
+            if isinstance(item, QGraphicsSimpleTextItem):
+                item.setBrush(self._color)
+            else:
+                pen = item.pen()
+                pen.setColor(self._color)
+                item.setPen(pen)
+
+    def set_snap_edges(self, vertical, horizontal):
+        """Set scene-space border edges used by Manhattan snapping."""
+        self._snap_vertical = tuple(
+            (float(x), min(float(y0), float(y1)), max(float(y0), float(y1)))
+            for x, y0, y1 in vertical)
+        self._snap_horizontal = tuple(
+            (float(y), min(float(x0), float(x1)), max(float(x0), float(x1)))
+            for y, x0, x1 in horizontal)
+
+    def snap_point(self, pt, tolerance):
+        """Snap a Manhattan point to nearby vertical/horizontal border edges.
+
+        X and Y are handled independently; a corner within tolerance of both
+        edges snaps both coordinates. Returns ``(QPointF, snapped)``.
+        """
+        pt = QPointF(pt)
+        tol = float(tolerance)
+        if (self._mode != "manhattan" or tol <= 0.0
+                or (not self._snap_vertical and not self._snap_horizontal)):
+            return QPointF(pt), False
+        x, y = pt.x(), pt.y()
+        snap_x, best_dx = None, None
+        for ex, lo, hi in self._snap_vertical:
+            if y < lo - tol or y > hi + tol:
+                continue
+            dx = abs(x - ex)
+            if dx <= tol and (best_dx is None or dx < best_dx):
+                snap_x, best_dx = ex, dx
+        snap_y, best_dy = None, None
+        for ey, lo, hi in self._snap_horizontal:
+            if x < lo - tol or x > hi + tol:
+                continue
+            dy = abs(y - ey)
+            if dy <= tol and (best_dy is None or dy < best_dy):
+                snap_y, best_dy = ey, dy
+        if snap_x is None and snap_y is None:
+            return QPointF(pt), False
+        return QPointF(snap_x if snap_x is not None else x,
+                       snap_y if snap_y is not None else y), True
+
+    def _ensure_snap_marker(self):
+        if self._snap_marker is None:
+            marker = QGraphicsEllipseItem(-5.0, -5.0, 10.0, 10.0)
+            pen = QPen(self._color, 2)
+            pen.setCosmetic(True)
+            marker.setPen(pen)
+            marker.setBrush(QBrush(Qt.NoBrush))
+            marker.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
+            marker.setZValue(_Z_LABEL + 1)
+            marker.setAcceptedMouseButtons(Qt.NoButton)
+            marker.setVisible(False)
+            self._scene.addItem(marker)
+            self._snap_marker = marker
+        return self._snap_marker
+
+    def _show_snap(self, pt, snapped):
+        marker = self._ensure_snap_marker()
+        if snapped and self._mode == "manhattan":
+            marker.setPos(pt)
+            marker.setVisible(True)
+        else:
+            marker.setVisible(False)
+
+    def _hide_snap(self):
+        if self._snap_marker is not None:
+            self._snap_marker.setVisible(False)
 
     def set_active(self, active):
         if active == self._active:
@@ -138,23 +246,34 @@ class RulerTool:
         self._cancel_draft()
         self._mode = mode
 
-    def on_click(self, pt):
+    def on_click(self, pt, snap_tolerance=0.0):
         if not self._active:
             return
+        pt = QPointF(pt)
+        snapped = False
+        if self._mode == "manhattan" and snap_tolerance > 0.0:
+            pt, snapped = self.snap_point(pt, snap_tolerance)
         if self._anchor is None:
-            self._anchor = QPointF(pt)
+            self._anchor = pt
             self._draft = self._create_draft()
             self._update_draft(self._anchor)
+            self._show_snap(self._anchor, snapped)
             return
         self._update_draft(pt)
         self._completed.append(self._draft)
         self._draft = []
         self._anchor = None
+        self._hide_snap()
 
-    def on_move(self, pt):
+    def on_move(self, pt, snap_tolerance=0.0):
         if not self._active or self._anchor is None:
             return
+        pt = QPointF(pt)
+        snapped = False
+        if self._mode == "manhattan" and snap_tolerance > 0.0:
+            pt, snapped = self.snap_point(pt, snap_tolerance)
         self._update_draft(pt)
+        self._show_snap(pt, snapped)
 
     def clear(self):
         """Remove the draft and every completed ruler; stay active."""
@@ -162,6 +281,7 @@ class RulerTool:
         for group in self._completed:
             self._remove(group)
         self._completed = []
+        self._hide_snap()
 
     # -- items ---------------------------------------------------------
     def _create_draft(self):
@@ -213,7 +333,7 @@ class RulerTool:
             label.setPos((ax + bx) / 2, (ay + by) / 2)
 
     def _geometry(self, item):
-        pen = QPen(RULER_COLOR, 2)
+        pen = QPen(self._color, 2)
         pen.setCosmetic(True)
         item.setPen(pen)
         item.setZValue(_Z_RULER)
@@ -227,7 +347,7 @@ class RulerTool:
         font.setPointSize(9)
         font.setBold(True)
         item.setFont(font)
-        item.setBrush(RULER_COLOR)
+        item.setBrush(self._color)
         item.setFlag(QGraphicsItem.ItemIgnoresTransformations, True)
         item.setZValue(_Z_LABEL)
         item.setAcceptedMouseButtons(Qt.NoButton)
@@ -244,3 +364,4 @@ class RulerTool:
             self._remove(self._draft)
         self._draft = []
         self._anchor = None
+        self._hide_snap()

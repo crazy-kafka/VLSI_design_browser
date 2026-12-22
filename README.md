@@ -14,8 +14,9 @@ density on the other.
 
 ## Highlights
 
-- **Hierarchy & comparison** — tree-table with sorting, search, V1 / V2 / Diff tabs,
-  configurable metric columns and a Common / Power / Custom metric-group switch.
+- **Hierarchy & comparison** — tree-table with sorting, search (Ctrl+F), V1 / V2 / Diff
+  tabs, configurable metric columns, a Common / Power / Custom metric-group switch,
+  grouped toolbar controls and the loaded top name in the window title.
 - **Instance groups & custom metrics** — build named cell groups from attribute
   conditions, compute any of 12 builtin methods on them, dump/load JSON configs, and
   highlight a group in the Layout map.
@@ -582,8 +583,12 @@ cells remain excluded; macros stay in the contour and their exact area is subtra
 The **Ruler** toolbar button (or shortcut **`K`**) toggles the measurement overlay in
 physical and metal views. Click an anchor point, move to preview, and click again to
 finish a measurement; the mode selector offers **Manhattan**, **Euclidean** and **Circle**
-modes. Completed rulers stay on the map; pressing **Esc** clears active rulers first
-(then selection).
+modes. In Manhattan mode, the start/end points and preview snap per axis to nearby die or
+sub-block borders within 8 screen pixels (clicks near a corner snap both axes; zoom keeps
+the same screen-pixel feel), with a small ring marking the snapped point. A colour-swatch
+button beside Ruler opens a picker with preset colours and recolours all existing rulers
+and the active draft. Completed rulers stay on the map; pressing **Esc** clears active
+rulers first (then selection).
 
 ### Hierarchy highlight
 

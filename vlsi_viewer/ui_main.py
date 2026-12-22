@@ -1,15 +1,15 @@
 """Main window: toolbar (search / threshold / macros); designs injected by the CLI."""
 import logging
 
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import QSize, Qt, QTimer
 from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
-    QAction, QActionGroup, QCheckBox, QComboBox, QDockWidget, QLabel, QLineEdit,
-    QMainWindow, QMenu, QShortcut, QSpinBox, QSplitter, QStackedWidget, QTabBar,
-    QToolBar, QToolButton,
+    QAction, QActionGroup, QComboBox, QDockWidget, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMainWindow, QMenu, QShortcut, QSpinBox, QSplitter,
+    QSizePolicy, QStackedWidget, QTabBar, QToolBar, QToolButton,
 )
 
-from . import config, instance_groups as ig, schema
+from . import config, icons, instance_groups as ig, schema
 from .model import view_for_single
 from .ui_compare import CompareWidget
 from .ui_groups import GroupPanel
@@ -39,13 +39,13 @@ class MainWindow(QMainWindow):
         tables fought over the same height, and the loser went behind a scrollbar.
         """
         super().__init__()
-        self.setWindowTitle("VLSI Hierarchy Analyzer")
         self.resize(1400, 800)
 
         self._design1 = design1
         self._design2 = design2
         self._physical = physical
         self._metal = metal
+        self.setWindowTitle(self._window_title())
         self._layout = None
         self._panel = None
         self._detail = None
@@ -205,67 +205,156 @@ class MainWindow(QMainWindow):
         self._show_status()
 
     # -- toolbar -----------------------------------------------------------
+    def _window_title(self):
+        """Window title carrying the loaded design's top name(s)."""
+        if self._metal is not None:
+            top = getattr(self._metal, "top_name", "")
+        elif self._physical is not None:
+            top = getattr(self._physical, "top_name", "")
+        else:
+            def single(design):
+                roots = list(getattr(design, "roots", []) or []) if design else []
+                if not roots:
+                    return ""
+                return roots[0] if len(roots) == 1 else f"{roots[0]} +{len(roots) - 1}"
+            top1 = single(self._design1)
+            top2 = single(self._design2) if self._design2 is not None else ""
+            if top1 and top2 and top1 != top2:
+                top = f"{top1} ↔ {top2}"
+            else:
+                top = top1 or top2
+        return f"VLSI Design Browser — {top}" if top else "VLSI Design Browser"
+
+    def _tool_group(self):
+        """A rounded capsule for a related group of toolbar controls."""
+        frame = QFrame()
+        frame.setObjectName("toolGroup")
+        frame.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(4, 2, 4, 2)
+        layout.setSpacing(4)
+        return frame, layout
+
     def _build_toolbar(self):
         tb = QToolBar("Main")
+        tb.setObjectName("main_toolbar")
         tb.setMovable(False)
+        tb.setIconSize(QSize(16, 16))
+        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self.addToolBar(tb)
 
+        # Search and match mode.
+        search_group, sl = self._tool_group()
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search hierarchy…")
-        self.search_edit.setFixedWidth(220)
+        self.search_edit.setToolTip("Search hierarchy (Ctrl+F)")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.addAction(icons.icon("search"), QLineEdit.LeadingPosition)
+        self.search_edit.setFixedWidth(205)
         self.search_edit.returnPressed.connect(self._do_search)
-        tb.addWidget(self.search_edit)
+        sl.addWidget(self.search_edit)
 
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["Exact", "Wildcard", "Regex"])
-        tb.addWidget(self.mode_combo)
+        for i, tip in enumerate([
+                "Match the full hierarchy name",
+                "Match with * and ? wildcards",
+                "Match with a regular expression"]):
+            self.mode_combo.setItemData(i, tip, Qt.ToolTipRole)
+        self.mode_combo.setToolTip("Search matching mode")
+        self.mode_combo.setFixedWidth(96)
+        sl.addWidget(self.mode_combo)
 
-        find = QAction("Find", self)
-        find.triggered.connect(self._do_search)
-        tb.addAction(find)
+        self.find_btn = QToolButton()
+        self.find_btn.setText("Find")
+        self.find_btn.setIcon(icons.icon("search"))
+        self.find_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.find_btn.setToolTip("Find matching hierarchy (Enter)")
+        self.find_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.find_btn.clicked.connect(self._do_search)
+        sl.addWidget(self.find_btn)
+        tb.addWidget(search_group)
 
-        tb.addSeparator()
-
-        tb.addWidget(QLabel("Min:"))
+        # Threshold and macro filter.
+        filter_group, fl = self._tool_group()
+        self.min_label = QLabel("Min inst.")
+        self.min_label.setToolTip("Minimum instance count shown in the tree")
+        fl.addWidget(self.min_label)
         self.min_spin = QSpinBox()
         self.min_spin.setRange(0, 10 ** 9)
+        self.min_spin.setFixedWidth(80)
+        self.min_spin.setAlignment(Qt.AlignRight)
+        self.min_spin.setToolTip("Minimum instance count shown in the tree")
+        if hasattr(self.min_spin, "setGroupSeparatorShown"):
+            self.min_spin.setGroupSeparatorShown(True)
         self.min_spin.valueChanged.connect(self._apply_settings)
-        tb.addWidget(self.min_spin)
+        fl.addWidget(self.min_spin)
 
-        self.macro_check = QCheckBox("Include macros")
-        self.macro_check.stateChanged.connect(self._apply_settings)
-        tb.addWidget(self.macro_check)
+        self.macro_check = QToolButton()
+        self.macro_check.setCheckable(True)
+        self.macro_check.setText("Include macros")
+        self.macro_check.setIcon(icons.icon("macros"))
+        self.macro_check.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.macro_check.setToolTip(
+            "Show macro columns in Common metrics and include macros in analysis")
+        self.macro_check.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.macro_check.toggled.connect(self._apply_settings)
+        fl.addWidget(self.macro_check)
+        tb.addWidget(filter_group)
 
-        tb.addSeparator()
-        self._build_metric_group_control(tb)
-
-        # Compare mode has three differently shaped trees (V1/V2/Δ); the metric
-        # switch is for the single-design tree and its selected-region tree.
+        # Metric group selector and column visibility.
+        metrics_group, ml = self._tool_group()
+        self._build_metric_group_control(ml)
+        # Compare mode has three differently shaped trees (V1/V2/Δ); the column
+        # visibility menu is for the single-design tree.
         if self._design2 is None:
-            tb.addSeparator()
             self.metrics_button = QToolButton()
-            self.metrics_button.setText("Metrics")
+            self.metrics_button.setText("Columns")
+            self.metrics_button.setIcon(icons.icon("columns"))
+            self.metrics_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            self.metrics_button.setToolTip("Show or hide metric columns")
+            self.metrics_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             self.metrics_button.setPopupMode(QToolButton.InstantPopup)
             self.metrics_menu = QMenu(self.metrics_button)
             self.metrics_button.setMenu(self.metrics_menu)
-            tb.addWidget(self.metrics_button)
+            ml.addWidget(self.metrics_button)
+        tb.addWidget(metrics_group)
 
-        if self._layout is not None:
+        # View tools (ruler + physical-mode docks).
+        if (self._layout is not None or self._highlight_dock is not None
+                or self._group_dock is not None):
             tb.addSeparator()
-            tb.addWidget(self._layout.ruler_btn)
-            tb.addWidget(self._layout.ruler_mode_combo)
+        if self._layout is not None:
+            tools_group, tl = self._tool_group()
+            tl.addWidget(self._layout.ruler_btn)
+            tl.addWidget(self._layout.ruler_color_btn)
+            tl.addWidget(self._layout.ruler_mode_combo)
+            tb.addWidget(tools_group)
 
         if self._highlight_dock is not None:
-            tb.addSeparator()
             self.highlight_action = self._make_dock_action(
                 self._highlight_dock, "Highlight")
+            self.highlight_action.setIcon(icons.icon("highlight"))
+            self.highlight_action.setToolTip(
+                "Show or hide the Hierarchy Highlight panel")
             tb.addAction(self.highlight_action)
 
         if self._group_dock is not None:
-            tb.addSeparator()
             self.groups_action = self._make_dock_action(
                 self._group_dock, "Groups")
+            self.groups_action.setIcon(icons.icon("groups"))
+            self.groups_action.setToolTip(
+                "Show or hide the Instance Groups panel")
             tb.addAction(self.groups_action)
+
+        self._find_shortcut = QShortcut(QKeySequence.Find, self)
+        self._find_shortcut.activated.connect(self._focus_search)
+
+    def _focus_search(self):
+        """Ctrl+F: focus the hierarchy search box and select its text."""
+        if getattr(self, "search_edit", None) is not None:
+            self.search_edit.setFocus(Qt.ShortcutFocusReason)
+            self.search_edit.selectAll()
 
     def _make_dock_action(self, dock, text):
         """Checkable toolbar action that raises an open tab before closing it.
@@ -307,6 +396,9 @@ class MainWindow(QMainWindow):
         """Common/Power/Custom metric-group button."""
         self.metric_group_button = QToolButton()
         self.metric_group_button.setObjectName("metric_group_button")
+        self.metric_group_button.setIcon(icons.icon("metrics"))
+        self.metric_group_button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.metric_group_button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.metric_group_button.setPopupMode(QToolButton.InstantPopup)
         self.metric_group_menu = QMenu(self.metric_group_button)
         actions = QActionGroup(self)
@@ -437,6 +529,7 @@ class MainWindow(QMainWindow):
         tb = QToolBar("Range")
         tb.setObjectName("metal_range_toolbar")
         tb.setMovable(False)
+        tb.setIconSize(QSize(16, 16))
         # It is the only route to the ramp, so a right-click must not be able to hide it.
         tb.toggleViewAction().setVisible(False)
         self.addToolBar(tb)
@@ -448,6 +541,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self._layout.fit_btn)
         tb.addSeparator()
         tb.addWidget(self._layout.ruler_btn)
+        tb.addWidget(self._layout.ruler_color_btn)
         tb.addWidget(self._layout.ruler_mode_combo)
         tb.addSeparator()
         # The peak, so the absolute scale is never in doubt while Auto has the ramp stretched.

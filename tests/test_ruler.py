@@ -6,7 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PyQt5.QtCore import QPointF, QRect, QRectF, Qt
-from PyQt5.QtGui import QKeySequence, QPainterPath
+from PyQt5.QtGui import QColor, QKeySequence, QPainterPath
 from PyQt5.QtWidgets import (
     QApplication, QGraphicsEllipseItem, QGraphicsItem, QGraphicsLineItem,
     QGraphicsPathItem, QGraphicsScene, QGraphicsSimpleTextItem, QToolBar,
@@ -425,6 +425,16 @@ def test_k_shortcut_is_view_scoped_and_toggles_the_button(app, tmp_path):
 
 def test_click_move_click_through_the_view_reaches_the_tool(app, tmp_path):
     view = LayoutView(_tiny_physical(tmp_path))
+    view.resize(600, 400)
+    view.show()
+    app.processEvents()
+    try:
+        _click_move_click_through_the_view(app, view)
+    finally:
+        view.close()
+
+
+def _click_move_click_through_the_view(app, view):
     view.ruler_btn.setChecked(True)
     view._view.sigSelectPos.emit(_vp_for_scene(view, 2, 17))
     view._view.sigSceneMouseMoved.emit(QPointF(12, 12))
@@ -501,9 +511,13 @@ def test_physical_toolbar_has_the_ruler_controls(app, design, tmp_path):
 
     w = MainWindow(design, physical=_tiny_physical(tmp_path))
     try:
-        toolbar = w._layout.ruler_btn.parent()
-        assert isinstance(toolbar, QToolBar)
-        assert w._layout.ruler_mode_combo.parent() is toolbar
+        from PyQt5.QtWidgets import QToolBar
+        capsule = w._layout.ruler_btn.parent()
+        assert w._layout.ruler_mode_combo.parent() is capsule
+        parent = capsule.parent()
+        while parent is not None and not isinstance(parent, QToolBar):
+            parent = parent.parent()
+        assert isinstance(parent, QToolBar)
     finally:
         w.close()
 
@@ -552,3 +566,152 @@ def test_escape_still_clears_a_region_when_the_ruler_is_off(app, design, tmp_pat
         assert got[-1] is None
     finally:
         w.close()
+
+
+# -- Manhattan border snapping, ruler colour ---------------------------------
+
+def _snap_tool(mode="manhattan"):
+    tool, scene = _tool(mode)
+    tool.set_snap_edges(
+        [(10.0, 0.0, 20.0), (30.0, 0.0, 5.0)],
+        [(20.0, 0.0, 10.0), (40.0, 10.0, 30.0)],
+    )
+    return tool, scene
+
+
+def test_manhattan_snap_point_axes_corner_and_tolerance(app):
+    tool, _scene = _snap_tool()
+    pt, snapped = tool.snap_point(QPointF(9.5, 12.0), 1.0)
+    assert snapped and (pt.x(), pt.y()) == (10.0, 12.0)        # vertical edge
+
+    pt, snapped = tool.snap_point(QPointF(5.0, 19.3), 1.0)
+    assert snapped and (pt.x(), pt.y()) == (5.0, 20.0)       # horizontal edge
+
+    pt, snapped = tool.snap_point(QPointF(9.4, 19.4), 1.0)
+    assert snapped and (pt.x(), pt.y()) == (10.0, 20.0)      # corner: both axes
+
+    pt, snapped = tool.snap_point(QPointF(8.0, 17.0), 1.0)
+    assert not snapped and (pt.x(), pt.y()) == (8.0, 17.0)
+    # Outside the edge span even though the X distance is small.
+    pt, snapped = tool.snap_point(QPointF(9.5, 30.0), 1.0)
+    assert not snapped
+    # Zero tolerance disables snapping.
+    assert tool.snap_point(QPointF(9.5, 12.0), 0.0) == (QPointF(9.5, 12.0), False)
+
+
+def test_snapping_is_limited_to_manhattan_mode(app):
+    for mode in ("euclidean", "circle"):
+        tool, _scene = _snap_tool(mode)
+        pt, snapped = tool.snap_point(QPointF(9.5, 12.0), 1.0)
+        assert not snapped and (pt.x(), pt.y()) == (9.5, 12.0)
+
+
+def test_clicks_and_preview_use_snapped_points_and_marker(app):
+    tool, _scene = _snap_tool()
+    tool.on_click(QPointF(9.5, 5.0), 1.0)       # anchor snaps to x=10
+    assert (tool._anchor.x(), tool._anchor.y()) == (10.0, 5.0)
+    assert tool._snap_marker is not None and tool._snap_marker.isVisible()
+
+    tool.on_move(QPointF(5.0, 19.5), 1.0)       # preview snaps to y=20
+    assert tool._snap_marker.isVisible()
+    [total] = [l for l in _labels(tool._draft) if l.text().startswith("total = ")]
+    assert total.text() == "total = 20.000"
+    path = tool._draft[0].path()
+    verts = [(path.elementAt(i).x, path.elementAt(i).y)
+             for i in range(path.elementCount())]
+    assert verts == [(10.0, 5.0), (5.0, 5.0), (5.0, 20.0)]
+
+    tool.on_click(QPointF(5.0, 19.5), 1.0)
+    assert len(tool._completed) == 1
+    assert not tool._snap_marker.isVisible()
+    [label] = [l for l in _labels(tool._completed[0])
+               if l.text().startswith("ΔY = ")]
+    assert label.text() == "ΔY = 15.000"
+
+
+def test_layout_snap_edges_include_die_and_subblock_and_scale_with_zoom(app, tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+
+    cell = tmp_path / "cell_snap.json"
+    cell.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    top = tmp_path / "top_snap.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [(0, 0), (20, 20)],
+        "instances": {"u": {"cell_name": "SUB", "location_x": 10, "location_y": 10}},
+    }))
+    sub = tmp_path / "sub_snap.json"
+    sub.write_text(json.dumps({
+        "top_name": "SUB", "boundary": [(0, 0), (6, 6)],
+        "instances": {"a": {"cell_name": "C1", "location_x": 0, "location_y": 0}},
+    }))
+    physical = build_physical([str(top), str(sub)], str(cell), grid_size=4.0)
+    view = LayoutView(physical)
+    view.resize(600, 400)
+    view.show()
+    app.processEvents()
+    try:
+        # Die edges x=0/20 and sub-block edges x=10/16 are all in the snap set.
+        xs = {round(edge[0], 4) for edge in view._ruler._snap_vertical}
+        assert {0.0, 10.0, 16.0, 20.0} <= xs
+        assert view._ruler_snap_tolerance() > 0
+
+        view.ruler_btn.setChecked(True)
+        vp = view._view.mapFromScene(QPointF(10.2, 7.0))   # inside-sub near x=10
+        view._view.sigSelectPos.emit(vp)
+        anchor = view._ruler._anchor
+        assert anchor.x() == pytest.approx(10.0, abs=1e-6)
+
+        before = view._ruler_snap_tolerance()
+        view._view.scale(2.0, 2.0)
+        after = view._ruler_snap_tolerance()
+        assert after == pytest.approx(before / 2.0)
+    finally:
+        view.close()
+
+
+def test_ruler_set_color_recolours_existing_draft_and_labels(app):
+    tool, _scene = _tool()
+    _finish(tool, (0, 0), (3, 4))
+    tool.on_click(QPointF(5, 5))
+    tool.on_move(QPointF(7, 8))
+    new = QColor("#00e5ff")
+    assert tool.set_color(new) is True
+    assert tool.color.name() == "#00e5ff"
+    for item in _items(tool) + list(tool._draft):
+        if isinstance(item, QGraphicsSimpleTextItem):
+            assert item.brush().color() == new
+        else:
+            assert item.pen().color() == new
+    tool.on_click(QPointF(7, 8))
+    for item in tool._completed[-1]:
+        if isinstance(item, QGraphicsSimpleTextItem):
+            assert item.brush().color() == new
+        else:
+            assert item.pen().color() == new
+    assert tool.set_color("#not-a-color") is False
+    assert tool.color.name() == "#00e5ff"
+
+
+def test_layout_color_button_picker_recolours_rulers(app, tmp_path):
+    view = LayoutView(_tiny_physical(tmp_path))
+    assert view.ruler_color.name() == "#ffd400"
+    assert "Ruler colour" in view.ruler_color_btn.toolTip()
+    view.ruler_btn.setChecked(True)
+    view._ruler.on_click(QPointF(2, 17))
+    view._ruler.on_click(QPointF(12, 12))
+
+    view._ruler_color_picker = lambda initial: QColor("#ff4dd2")
+    view.ruler_color_btn.click()
+    assert view.ruler_color.name() == "#ff4dd2"
+    assert "#ff4dd2" in view.ruler_color_btn.toolTip()
+    for group in view._ruler._completed:
+        for item in group:
+            if isinstance(item, QGraphicsSimpleTextItem):
+                assert item.brush().color().name() == "#ff4dd2"
+            else:
+                assert item.pen().color().name() == "#ff4dd2"
+    assert view.set_ruler_color("#39d353") is True
+    assert view.ruler_color.name() == "#39d353"
+    assert view.set_ruler_color("nope") is False
+    assert view.ruler_color.name() == "#39d353"
