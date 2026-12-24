@@ -3,6 +3,7 @@
     python sample_data/metal/quickstart.py            # open the GUI on the sample
     python sample_data/metal/quickstart.py --check    # print the numbers, no GUI
     python sample_data/metal/quickstart.py --grid-size 5 --verbose
+    python sample_data/metal/quickstart.py --check --cparser   # beta C DEF parser
 
 Metal mode takes four required inputs - two DEFs, a macro LEF and a tech LEF - which is more
 than any other mode, and the sample is the only place those four are known to fit together.
@@ -46,7 +47,7 @@ def sample_argv(extra=None):
 
 
 def check(grid_size=None, macro_block_layers=None, top=None, min_layer=None,
-          max_layer=None) -> int:
+          max_layer=None, def_parser="python") -> int:
     """Build the metric and print what it says, without Qt."""
     import numpy as np
 
@@ -57,7 +58,7 @@ def check(grid_size=None, macro_block_layers=None, top=None, min_layer=None,
                        [os.path.join(HERE, "cells.lef")],
                        [os.path.join(HERE, "tech.lef")],
                        grid_size=grid_size, macro_block_layers=macro_block_layers, top=top,
-                       min_layer=min_layer, max_layer=max_layer)
+                       min_layer=min_layer, max_layer=max_layer, def_parser=def_parser)
 
     print(f"{data!r}")
     blocked = ", ".join(data.layers[index].name for index in data.blocked_layers) or "none"
@@ -125,6 +126,12 @@ def main(argv=None) -> int:
                              "stack (the layer panel's row number)")
     parser.add_argument("--max-layer", "--max_layer", dest="max_layer", type=int, default=None,
                         metavar="N", help="highest routing layer to measure")
+    parser.add_argument("--def-parser", dest="def_parser", choices=("python", "c"),
+                        default=None,
+                        help="DEF parser backend: 'python' (default) or 'c' (beta C "
+                             "extension; build it with python deploy_def_c_ext.py)")
+    parser.add_argument("--cparser", dest="def_parser", action="store_const", const="c",
+                        help="use the beta C DEF parser (same as --def-parser c)")
     args, extra = parser.parse_known_args(argv)
 
     missing = missing_files()
@@ -137,7 +144,8 @@ def main(argv=None) -> int:
     if args.check:
         return check(grid_size=args.grid_size,
                      macro_block_layers=args.macro_block_layers, top=args.top,
-                     min_layer=args.min_layer, max_layer=args.max_layer)
+                     min_layer=args.min_layer, max_layer=args.max_layer,
+                     def_parser=args.def_parser or "python")
 
     forwarded = list(extra)
     if args.grid_size is not None:
@@ -150,6 +158,8 @@ def main(argv=None) -> int:
         forwarded += ["--min-layer", str(args.min_layer)]
     if args.max_layer is not None:
         forwarded += ["--max-layer", str(args.max_layer)]
+    if args.def_parser is not None:
+        forwarded += ["--def-parser", args.def_parser]
 
     # The real CLI, so the flags here cannot drift from the ones that exist.
     from vlsi_viewer.cli import main as cli_main

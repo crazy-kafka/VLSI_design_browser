@@ -366,6 +366,30 @@ def test_quickstart_shortcuts_are_valid():
             assert os.path.exists(path), f"{name}: missing sample {path}"
 
 
+def test_quickstart_cparser_switch_reaches_the_cli(monkeypatch):
+    """`--cparser` is a shortcut for the CLI's `--def-parser c`."""
+    import quickstart
+    import vlsi_viewer.cli as cli
+
+    seen = {}
+
+    def fake_main(argv):
+        seen["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(cli, "main", fake_main)
+    assert quickstart.main(["def", "--cparser"]) == 0
+    argv = seen["argv"]
+    assert "--cparser" not in argv
+    index = argv.index("--def-parser")
+    assert argv[index + 1] == "c"
+
+    seen.clear()
+    assert quickstart.main(["metal", "--def-parser", "c"]) == 0
+    index = seen["argv"].index("--def-parser")
+    assert seen["argv"][index + 1] == "c"
+
+
 # -- --json: the incremental fill -------------------------------------------------
 
 # The parse-only fixtures above use bare names; a run that reads files needs the sample paths.

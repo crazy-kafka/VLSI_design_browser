@@ -183,12 +183,24 @@ routing = parse_def("chip.def", def_parser="c")
 The CLI exposes the same switch as `--def-parser {python,c}` on the `def` and `metal`
 subcommands; `build_metal(..., def_parser="c")` and `parse_parallel`/`parse_chunk` forward
 it to `--jobs` worker processes. The C parser consumes bounded text chunks through the
-same file / `.gz` / `lines=` inputs as `DefParser`, preserves the streaming sink and
+same file / `.gz` / `lines=` inputs as `DefParser` (concrete list/tuple `lines=` are
+consumed directly without a copy/join pass), preserves the streaming sink and
 progress/cancel contracts, and raises `RuntimeError` if selected without a built
 extension. Unsupported syntax is detected conservatively: it falls back to the Python
-parser only before any sink or warning output has been emitted, and otherwise raises a
-clear beta error rather than emitting duplicate callbacks. It is single-threaded inside a
-worker process (no GIL release / internal thread pool); use `--jobs` for multi-core.
+parser as long as no sink/component callback has emitted data; warnings/progress lines
+(including a heartbeat before a late unsupported construct) do not block fallback and may
+be repeated, while fallback after data callbacks raises a clear beta error rather than
+emitting duplicate callbacks. It is single-threaded inside a worker process (no GIL
+release / internal thread pool); use `--jobs` for multi-core.
+
+Reproducible benchmark (generates deterministic temporary fixtures, checks Python/C parity,
+and reports timings, throughput, fallbacks and peak memory):
+
+```bash
+python sample_data/bench_def_c_parser.py                 # small default run
+python sample_data/bench_def_c_parser.py --reps 5 --json bench.json
+python sample_data/bench_def_c_parser.py --include-jobs --jobs 2
+```
 
 ### `LefParser` / `TlefParser` — the cell library and the tech stack
 
@@ -347,7 +359,7 @@ sink.rects                                           # 19817
 sink.first                                           # (0, 1, array([1.965, 1.965]), array([2.195, 10.682]))
 ```
 
-- **`parse_def(def_path, stream=None, top=None, skip_components=False, cancel=None, lines=None, puts=None) -> DefRouting`**
+- **`parse_def(def_path, stream=None, top=None, skip_components=False, cancel=None, lines=None, puts=None, def_parser="python") -> DefRouting`**
   always enables net, special-net and rule parsing, compares the declared section counts against what
   parsed (warning on a mismatch, because a section placed after the parser's stopping point would
   otherwise be lost silently), and returns `design_name`, `db_unit`, `boundary` (microns),
@@ -360,6 +372,10 @@ sink.first                                           # (0, 1, array([1.965, 1.96
   own batch threshold. Nothing is delivered before that, which is the one thing to remember when
   wiring a sink: forget `flush()` and every count is zero.
 - `ShapeStream(tech, sink, db_unit=None, ndrs=None, frames=None, batch=..., min_segment=None)`:
+  its per-net conversion uses a conservative fast path for common rectilinear regular/special
+  wires and inline `RECT`s (caching layer metadata and inlining box/bucket emission while
+  delegating diagonals, polygons, unknown/filtered/unusable layers and NDR edge cases to the
+  original paths), preserving every counter, frame placement, `on_batch` call and sink batch.
   `frames` places the shapes — each entry needs `apply_rect(x0, y0, x1, y1)`,
   `apply_point(x, y)` and `apply_points(xs, ys)` (`vlsi_viewer.assembly.Frame` implements that).
   A *list*, because a block placed many times is parsed once and emitted once per placement. `min_segment`

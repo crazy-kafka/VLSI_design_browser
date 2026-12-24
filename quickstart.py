@@ -9,6 +9,7 @@
 Extra flags are passed through to the real CLI, so these still work:
 
     python quickstart.py def --grid_size 2.0 --verbose
+    python quickstart.py def --cparser          (beta C DEF parser)
     python quickstart.py json --min-instances 0
 
 Each shortcut only builds the argv for ``vlsi_viewer.cli.main``, which stays the single
@@ -73,6 +74,9 @@ def usage(stream=sys.stdout):
     print("Shortcuts:", file=stream)
     for name, (sample, what) in SHORTCUTS.items():
         print(f"  {name:<9} {sample:<32} {what}", file=stream)
+    print("\nOption:", file=stream)
+    print("  --cparser  use the beta C DEF parser on def/metal "
+          "(same as --def-parser c)", file=stream)
 
 
 def main(argv=None):
@@ -94,9 +98,16 @@ def main(argv=None):
         print(f"error: sample input not found: {source}", file=sys.stderr)
         return 1
 
+    extra = []
+    for arg in argv[1:]:
+        if arg == "--cparser":
+            extra += ["--def-parser", "c"]
+        else:
+            extra.append(arg)
+
     from vlsi_viewer.cli import main as cli_main
 
-    return cli_main(args + argv[1:])
+    return cli_main(args + extra)
 
 
 if __name__ == "__main__":

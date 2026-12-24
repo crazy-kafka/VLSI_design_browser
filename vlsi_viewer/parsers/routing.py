@@ -387,6 +387,15 @@ class ShapeStream:
         self.via_points_by_layer: Dict[str, int] = {}
         self.n_via_unattributed = 0
         self._layer_index_by_name = {layer.name: layer.index for layer in tech.layers}
+        # Immutable per-layer metadata for the common rectilinear-wire fast path. Only
+        # usable layers are cached: unknown/filtered/unusable names must still pass through
+        # `_layer()` so its diagnostic counters keep their exact per-shape accounting.
+        self._fast_layers = {
+            layer.name: (layer, layer.index, bool(layer.direction),
+                         layer.is_horizontal, layer.width, layer.spacing,
+                         layer.pitch, layer.spacing / 2.0)
+            for layer in tech.layers if layer.usable
+        }
 
     def configure(self, db_unit, ndrs) -> None:
         """Adopt the database unit and rule table of the DEF being parsed."""
@@ -562,18 +571,333 @@ class ShapeStream:
         """Convert one parsed net's wiring into shapes."""
         self.require_configured()
         scope = self._scope(net)
+        scope_col = L_SIGNAL if scope == SIGNAL else L_POWER
+        db_unit = self.db_unit
+        rows = self.by_layer
+        pending = self._pending
+        count = self._count
+        batch = self.batch
+        placed = len(self.frames) or 1
+        min_seg = self.min_segment
+        fast_layers = self._fast_layers
+        emitted = 0
+        buckets = {}
+        rule_cache = {}
+
+        # Fast path for the common rectilinear wires: inline layer/rule lookup, jog
+        # filtering, box expansion and bucket append. Complex cases (diagonals, NDR width
+        # edge cases, unknown/filtered/unusable layers, polygons) sync local state and
+        # delegate to the existing methods so counters and sink ordering stay identical.
         for wire in net.wiring:
-            self._add_regular(wire, net, scope)
+            info = fast_layers.get(wire.layer_name)
+            if info is None:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                self._add_regular(wire, net, scope)
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+                continue
+            layer, li, has_dir, is_horiz, l_width, l_spacing, l_pitch, l_grow = info
+            row = rows[li]
+            x0, y0 = wire.from_pt
+            x1, y1 = wire.to_pt
+            if x0 == x1 and y0 == y1:
+                self.n_via += 1
+                row[L_VIAS] += 1
+                continue
+            if x0 != x1 and y0 != y1:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                self._add_regular(wire, net, scope)
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+                continue
+            rule = wire.rule
+            if rule and rule != "default":
+                key = (li, rule)
+                try:
+                    width, spacing = rule_cache[key]
+                except KeyError:
+                    width, spacing = self._rules(layer, rule)
+                    rule_cache[key] = (width, spacing)
+                grow = spacing / 2.0
+            else:
+                width, spacing = l_width, l_spacing
+                grow = l_grow
+            if width <= 0:
+                self.n_usable_layer_missing += 1
+                row[L_UNUSABLE] += 1
+                continue
+            if min_seg != 0 and has_dir and ((y0 == y1) != is_horiz):
+                threshold = l_pitch if min_seg is None else min_seg
+                if threshold > 0:
+                    span = (abs(x1 - x0) if y0 == y1 else abs(y1 - y0)) / db_unit
+                    if span < threshold:
+                        self.n_jog += 1
+                        row[L_JOGS] += 1
+                        continue
+            half = width / 2.0
+            extension = half
+            if y0 == y1:
+                ya = y0 / db_unit
+                lo_y = ya - half
+                hi_y = ya + half
+                xa = x0 / db_unit
+                xb = x1 / db_unit
+                if xa <= xb:
+                    lo_x, hi_x = xa, xb
+                else:
+                    lo_x, hi_x = xb, xa
+                lo_x -= extension
+                hi_x += extension
+            else:
+                xa = x0 / db_unit
+                lo_x = xa - half
+                hi_x = xa + half
+                ya = y0 / db_unit
+                yb = y1 / db_unit
+                if ya <= yb:
+                    lo_y, hi_y = ya, yb
+                else:
+                    lo_y, hi_y = yb, ya
+                lo_y -= extension
+                hi_y += extension
+            if hi_x - lo_x <= 0 or hi_y - lo_y <= 0:
+                self.n_degenerate += 1
+                row[L_DEGENERATE] += 1
+                continue
+            lo_x -= grow
+            hi_x += grow
+            lo_y -= grow
+            hi_y += grow
+            bucket = buckets.get(li)
+            if bucket is None:
+                key = (li, scope)
+                bucket = pending.get(key)
+                if bucket is None:
+                    bucket = pending[key] = [[], [], [], []]
+                buckets[li] = bucket
+            bucket[0].append(lo_x)
+            bucket[1].append(lo_y)
+            bucket[2].append(hi_x)
+            bucket[3].append(hi_y)
+            count += 1
+            row[L_SHAPES] += placed
+            row[scope_col] += placed
+            emitted += placed
+            if count >= batch:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                self.flush()
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+
         for swire in net.swiring:
-            self._add_special(swire, scope)
+            shape = swire.shape
+            if shape == "VIA":
+                self.n_via += 1
+                index = self._layer_index_by_name.get(swire.layer_name)
+                if index is None:
+                    self.n_via_unattributed += 1
+                else:
+                    rows[index][L_VIAS] += 1
+                continue
+            if shape == "POLYGON":
+                self.n_polygon_edge += 1
+                continue
+            info = fast_layers.get(swire.layer_name)
+            if info is None:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                self._add_special(swire, scope)
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+                continue
+            layer, li, has_dir, is_horiz, l_width, l_spacing, l_pitch, l_grow = info
+            row = rows[li]
+            if shape == "RECT":
+                xa = swire.x0 / db_unit
+                xb = swire.x1 / db_unit
+                if xa <= xb:
+                    lo_x, hi_x = xa, xb
+                else:
+                    lo_x, hi_x = xb, xa
+                ya = swire.y0 / db_unit
+                yb = swire.y1 / db_unit
+                if ya <= yb:
+                    lo_y, hi_y = ya, yb
+                else:
+                    lo_y, hi_y = yb, ya
+                if hi_x - lo_x <= 0 or hi_y - lo_y <= 0:
+                    self.n_degenerate += 1
+                    row[L_DEGENERATE] += 1
+                    continue
+                lo_x -= l_grow
+                hi_x += l_grow
+                lo_y -= l_grow
+                hi_y += l_grow
+            else:
+                swidth = swire.width
+                if not swidth:
+                    self.n_via += 1
+                    row[L_VIAS] += 1
+                    continue
+                x0, y0 = swire.x0, swire.y0
+                x1, y1 = swire.x1, swire.y1
+                if x0 != x1 and y0 != y1:
+                    self.n_emitted += emitted
+                    emitted = 0
+                    self._count = count
+                    self._add_special(swire, scope)
+                    pending = self._pending
+                    count = self._count
+                    buckets.clear()
+                    continue
+                width = swidth / db_unit
+                if width <= 0:
+                    self.n_usable_layer_missing += 1
+                    row[L_UNUSABLE] += 1
+                    continue
+                if min_seg != 0 and has_dir and ((y0 == y1) != is_horiz):
+                    threshold = l_pitch if min_seg is None else min_seg
+                    if threshold > 0:
+                        span = (abs(x1 - x0) if y0 == y1 else abs(y1 - y0)) / db_unit
+                        if span < threshold:
+                            self.n_jog += 1
+                            row[L_JOGS] += 1
+                            continue
+                half = width / 2.0
+                extension = max(swire.e0 or 0, swire.e1 or 0) / db_unit
+                if y0 == y1:
+                    ya = y0 / db_unit
+                    lo_y = ya - half
+                    hi_y = ya + half
+                    xa = x0 / db_unit
+                    xb = x1 / db_unit
+                    if xa <= xb:
+                        lo_x, hi_x = xa, xb
+                    else:
+                        lo_x, hi_x = xb, xa
+                    lo_x -= extension
+                    hi_x += extension
+                else:
+                    xa = x0 / db_unit
+                    lo_x = xa - half
+                    hi_x = xa + half
+                    ya = y0 / db_unit
+                    yb = y1 / db_unit
+                    if ya <= yb:
+                        lo_y, hi_y = ya, yb
+                    else:
+                        lo_y, hi_y = yb, ya
+                    lo_y -= extension
+                    hi_y += extension
+                if hi_x - lo_x <= 0 or hi_y - lo_y <= 0:
+                    self.n_degenerate += 1
+                    row[L_DEGENERATE] += 1
+                    continue
+                lo_x -= l_grow
+                hi_x += l_grow
+                lo_y -= l_grow
+                hi_y += l_grow
+            bucket = buckets.get(li)
+            if bucket is None:
+                key = (li, scope)
+                bucket = pending.get(key)
+                if bucket is None:
+                    bucket = pending[key] = [[], [], [], []]
+                buckets[li] = bucket
+            bucket[0].append(lo_x)
+            bucket[1].append(lo_y)
+            bucket[2].append(hi_x)
+            bucket[3].append(hi_y)
+            count += 1
+            row[L_SHAPES] += placed
+            row[scope_col] += placed
+            emitted += placed
+            if count >= batch:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                self.flush()
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+
         for polygon in net.polygons:
             self._add_polygon(polygon, scope)
+
         # Inline `RECT ( dx1 dy1 dx2 dy2 )` elements: real metal, whose corners the parser
         # resolved from the previous point, and which used to be dropped on the floor.
         for rect_layer, x0, y0, x1, y1 in net.rects:
-            layer = self._layer(rect_layer)
-            if layer is not None:
-                self._add_box(layer, scope, x0, y0, x1, y1, layer.spacing)
+            info = fast_layers.get(rect_layer)
+            if info is None:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                layer = self._layer(rect_layer)
+                if layer is not None:
+                    self._add_box(layer, scope, x0, y0, x1, y1, layer.spacing)
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+                continue
+            layer, li, has_dir, is_horiz, l_width, l_spacing, l_pitch, l_grow = info
+            row = rows[li]
+            xa = x0 / db_unit
+            xb = x1 / db_unit
+            if xa <= xb:
+                lo_x, hi_x = xa, xb
+            else:
+                lo_x, hi_x = xb, xa
+            ya = y0 / db_unit
+            yb = y1 / db_unit
+            if ya <= yb:
+                lo_y, hi_y = ya, yb
+            else:
+                lo_y, hi_y = yb, ya
+            if hi_x - lo_x <= 0 or hi_y - lo_y <= 0:
+                self.n_degenerate += 1
+                row[L_DEGENERATE] += 1
+                continue
+            lo_x -= l_grow
+            hi_x += l_grow
+            lo_y -= l_grow
+            hi_y += l_grow
+            bucket = buckets.get(li)
+            if bucket is None:
+                key = (li, scope)
+                bucket = pending.get(key)
+                if bucket is None:
+                    bucket = pending[key] = [[], [], [], []]
+                buckets[li] = bucket
+            bucket[0].append(lo_x)
+            bucket[1].append(lo_y)
+            bucket[2].append(hi_x)
+            bucket[3].append(hi_y)
+            count += 1
+            row[L_SHAPES] += placed
+            row[scope_col] += placed
+            emitted += placed
+            if count >= batch:
+                self.n_emitted += emitted
+                emitted = 0
+                self._count = count
+                self.flush()
+                pending = self._pending
+                count = self._count
+                buckets.clear()
+
+        self.n_emitted += emitted
+        self._count = count
         # '+ VIA' points the parser counted instead of building. Each would have taken the
         # `shape == 'VIA'` branch above and done nothing but increment this counter, so the
         # total is the same number by a shorter route.
@@ -581,20 +905,20 @@ class ShapeStream:
         # The same points, split by layer. They arrive per net with a layer *name* and no index,
         # because a '+ VIA' form carries no layer of its own - the statement it belongs to does -
         # so the parser keys them by name and the mapping happens once per net here.
-        placed = 0
-        for layer_name, count in getattr(net, "via_points_by_layer", {}).items():
+        placed_via = 0
+        for layer_name, count_via in getattr(net, "via_points_by_layer", {}).items():
             index = self._layer_index_by_name.get(layer_name)
             if index is None:
-                self.n_via_unattributed += count
+                self.n_via_unattributed += count_via
             else:
-                self.by_layer[index][L_VIAS] += count
-            placed += count
+                rows[index][L_VIAS] += count_via
+            placed_via += count_via
             self.via_points_by_layer[layer_name] = \
-                self.via_points_by_layer.get(layer_name, 0) + count
+                self.via_points_by_layer.get(layer_name, 0) + count_via
         # Whatever is left had no layer to be counted on - a '+ VIA' form states none of its own.
         # Counted here rather than dropped, so the table's vias plus this are every via the run
         # counted, and a reader can see the difference rather than having to trust it.
-        self.n_via_unattributed += net.via_points - placed
+        self.n_via_unattributed += net.via_points - placed_via
         # `VIRTUAL` connections are connections and not shapes (reference 874), so there is
         # nothing to add geometry for - but they are a class of what the file contains, and the
         # count is what says how much of a map used to be made of them.

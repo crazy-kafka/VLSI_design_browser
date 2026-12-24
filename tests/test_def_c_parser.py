@@ -5,16 +5,20 @@ Skipped cleanly when the extension has not been built in this checkout
 existing DEF/metal test suites.
 """
 import contextlib
+import gc
 import gzip
 import inspect
 import io
+import logging
 import re
+import sys
 
 import numpy as np
 import pytest
 
 from vlsi_viewer.parsers.DEF import cparser
 from vlsi_viewer.parsers.DEF.compiledRe import CompiledRe
+from vlsi_viewer.parsers.DEF import defParser as dp
 from vlsi_viewer.parsers.DEF.defParser import DefParser
 
 pytestmark = pytest.mark.skipif(
@@ -318,3 +322,177 @@ def test_missing_extension_reports_build_hint(monkeypatch, tmp_path):
     monkeypatch.setattr(cparser, "_EXT_ERROR", ImportError("simulated missing extension"))
     with pytest.raises(RuntimeError, match="deploy_def_c_ext.py"):
         cparser.parser_class("c")
+
+
+NDR_EDGE = """\
+VERSION 5.8 ;
+DESIGN ndr ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 1000 ) ;
+NONDEFAULTRULES 2 ;
+- RULE_EMPTY
+  + VIA somevia
+  ;
+- RULE_LAYER
+  + LAYER M1 WIDTH 100 SPACING 20
+  ;
+END NONDEFAULTRULES
+COMPONENTS 1 ;
+- u1 C1 + PLACED ( 0 0 ) N ;
+END COMPONENTS
+END DESIGN
+"""
+
+
+def _capture(cls, *args, **kwargs):
+    msgs = []
+
+    def puts(msg, *a, **k):
+        msgs.append(msg if not a else msg.format(*a))
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        parser = cls(*args, puts=puts, **kwargs)
+    return parser, msgs
+
+
+def test_ndr_without_layer_matches_python_warning_and_state(tmp_path):
+    path = tmp_path / "ndr.def"
+    path.write_text(NDR_EDGE)
+    py, py_msgs = _capture(DefParser, str(path), **ALL)
+    got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
+    assert got.backend_used == "c"
+    expected = ("WARNING: non-default rule 'RULE_EMPTY' names no readable layer; "
+                "nets using it fall back to the layer defaults")
+    assert py_msgs == c_msgs
+    assert expected in c_msgs
+    assert _state(got) == _state(py)
+
+
+@pytest.mark.parametrize("bad_clause", [
+    "+ LAYER ;",
+    "+ LAYER M1 WIDTH " + "9" * 80,
+])
+def test_malformed_ndr_falls_back_safely(tmp_path, caplog, bad_clause):
+    path = tmp_path / "bad_ndr.def"
+    path.write_text(NDR_EDGE.replace("+ LAYER M1 WIDTH 100 SPACING 20", bad_clause))
+    cparser.reset_stats()
+    with caplog.at_level(logging.WARNING, logger="vlsi_viewer.parsers.DEF.cparser"):
+        got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
+    py, _ = _capture(DefParser, str(path), **ALL)
+    assert got.backend_used == "python_fallback"
+    assert cparser.get_stats()["fallbacks"] == 1
+    assert "NDR" in cparser.get_stats()["last_reason"]
+    assert any("fell back to pure Python" in rec.getMessage() for rec in caplog.records)
+    assert _state(got) == _state(py)
+    assert any("RULE_EMPTY" in msg for msg in c_msgs)
+
+
+def test_repeated_ndr_parses_do_not_leak_or_crash(tmp_path):
+    good = tmp_path / "ndr_good.def"
+    good.write_text(NDR_EDGE)
+    bad = tmp_path / "ndr_bad.def"
+    bad.write_text(NDR_EDGE.replace(
+        "+ LAYER M1 WIDTH 100 SPACING 20", "+ LAYER M1 WIDTH " + "9" * 80))
+    expected = _state(_capture(DefParser, str(good), **ALL)[0])
+    # Warm up both success and fallback paths so module-level class caches exist
+    # before measuring refcounts.
+    p, _ = _capture(cparser.CDefParser, str(good), **ALL)
+    del p
+    p, _ = _capture(cparser.CDefParser, str(bad), **ALL)
+    del p
+    gc.collect()
+    before = (sum(isinstance(o, dp.DefNdrRule) for o in gc.get_objects()),
+              sum(isinstance(o, dp.DefNdrLayer) for o in gc.get_objects()))
+    rule_ref = sys.getrefcount(dp.DefNdrRule)
+    layer_ref = sys.getrefcount(dp.DefNdrLayer)
+
+    for _ in range(20):
+        p, _ = _capture(cparser.CDefParser, str(good), **ALL)
+        assert p.backend_used == "c"
+        assert _state(p) == expected
+        del p
+    for _ in range(10):
+        p, _ = _capture(cparser.CDefParser, str(bad), **ALL)
+        assert p.backend_used == "python_fallback"
+        del p
+    gc.collect()
+    after = (sum(isinstance(o, dp.DefNdrRule) for o in gc.get_objects()),
+             sum(isinstance(o, dp.DefNdrLayer) for o in gc.get_objects()))
+    after_rule_ref = sys.getrefcount(dp.DefNdrRule)
+    after_layer_ref = sys.getrefcount(dp.DefNdrLayer)
+    assert after == before
+    assert after_rule_ref == rule_ref
+    assert after_layer_ref == layer_ref
+
+
+def test_heartbeat_or_warning_does_not_block_fallback(tmp_path, monkeypatch):
+    path = tmp_path / "late_unsupported.def"
+    path.write_text(
+        NDR_EDGE.replace(
+            "- u1 C1 + PLACED ( 0 0 ) N ;\n",
+            "- u1 C1 + PLACED ( 0 0 ) N ;\n- u2 中 + PLACED ( 10 10 ) N ;\n")
+        .replace("COMPONENTS 1 ;", "COMPONENTS 2 ;"))
+    lines = path.read_text().splitlines(True)
+    py, _ = _capture(DefParser, str(path), **ALL)
+
+    # Warning-only (no heartbeat): C emits the NDR warning, then falls back.
+    got, msgs = _capture(cparser.CDefParser, str(path), lines=lines, **ALL)
+    assert got.backend_used == "python_fallback"
+    assert got._log_side_effects
+    assert sum(msg.startswith("Load DEF file ") for msg in msgs) == 1
+    assert any("RULE_EMPTY" in msg for msg in msgs)
+    assert _state(got) == _state(py)
+
+    # Heartbeat fired before the late unsupported line: still falls back safely.
+    beats = []
+    orig = cparser.CDefParser._heartbeat
+
+    def beat(self, *args):
+        beats.append(args)
+        return orig(self, *args)
+
+    monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
+    monkeypatch.setattr(cparser.CDefParser, "_heartbeat", beat)
+    cparser.reset_stats()
+    got, msgs = _capture(cparser.CDefParser, str(path), lines=lines, **ALL)
+    assert beats
+    assert got.backend_used == "python_fallback"
+    assert cparser.get_stats()["fallbacks"] == 1
+    assert [c.comp_name for c in got.getAllComponents()] == ["u1", "u2"]
+    assert _state(got) == _state(py)
+    assert sum(msg.startswith("Load DEF file ") for msg in msgs) == 1
+    assert any(msg.startswith("Read DEF ") for msg in msgs)
+
+
+def test_heartbeat_and_net_sink_callback_block_fallback(tmp_path, monkeypatch):
+    path = tmp_path / "sink_late_unsupported.def"
+    path.write_text(
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nNETS 3 ;\n"
+        "- n1 ( u1 A ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
+        "- n2 ( u1 Z ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
+        "- n3 中 ( u2 A ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
+        "END NETS\nEND DESIGN\n")
+    monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
+    lines = path.read_text().splitlines(True)
+    seen = []
+    with pytest.raises(RuntimeError, match="def_parser='python'"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cparser.CDefParser(str(path), lines=lines, parse_net=True,
+                               sink=lambda net, *a: seen.append(net.net_name))
+    assert seen == ["n1"]                    # emitted once, fallback refused
+
+    # A late unsupported line after a component sink callback refuses fallback too.
+    comp_path = tmp_path / "comp_late_unsupported.def"
+    comp_path.write_text(
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
+        "- u1 C1 + PLACED ( 0 0 ) N ;\n"
+        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+    seen_comp = []
+    with pytest.raises(RuntimeError, match="def_parser='python'"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cparser.CDefParser(str(comp_path),
+                               lines=comp_path.read_text().splitlines(True),
+                               component_sink=lambda *a: seen_comp.append(a))
+    assert len(seen_comp) == 1

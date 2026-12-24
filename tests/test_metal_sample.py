@@ -205,3 +205,37 @@ def test_quickstart_check_forwards_the_layer_range(quickstart, capsys):
     listed = [line.split()[0] for line in printed.splitlines()
               if len(line) > 7 and line[6] == " " and line[7] in "HV"]
     assert listed == ["M4", "M5", "M6"]
+
+
+def test_quickstart_cparser_switch_reaches_the_cli(quickstart, monkeypatch):
+    import vlsi_viewer.cli as cli
+
+    seen = {}
+
+    def fake_main(argv):
+        seen["argv"] = list(argv)
+        return 0
+
+    monkeypatch.setattr(cli, "main", fake_main)
+    assert quickstart.main(["--cparser"]) == 0
+    argv = seen["argv"]
+    assert argv[argv.index("--def-parser") + 1] == "c"
+
+
+@pytest.mark.parametrize("flag", [["--cparser"], ["--def-parser", "c"]])
+def test_quickstart_check_forwards_cparser_to_build_metal(quickstart, monkeypatch, flag):
+    import vlsi_viewer.metal as metal
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake_build_metal(*args, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(metal, "build_metal", fake_build_metal)
+    with pytest.raises(Stop):
+        quickstart.main(["--check"] + flag)
+    assert seen.get("def_parser") == "c"

@@ -2,7 +2,7 @@
 
 ## Summary
 
-Implemented the full CPython C-extension DEF parser as an **opt-in beta feature**, keeping the
+Implemented the CPython C-extension DEF parser as an **opt-in beta feature**, keeping the
 pure-Python `DefParser` and all existing call signatures as the default:
 
 - New streaming portable C parser `vlsi_viewer/parsers/DEF/_def_parser_c.c` and API-compatible
@@ -15,56 +15,158 @@ pure-Python `DefParser` and all existing call signatures as the default:
 - C input is consumed as bounded text chunks (file / `.gz` / `lines=`), stops at the last enabled
   section (so component-only modes stop at `END COMPONENTS`), and preserves warnings, heartbeat,
   cancel, streaming sinks and stats.
-- Unsupported syntax falls back to pure Python only before side effects; after callbacks have
-  emitted, the beta path raises a clear error instead of double-emitting. Requesting `c` without
-  a built extension fails with a build hint.
+- Unsupported syntax falls back to pure Python only before data side effects; after
+  sink/component callbacks have emitted, the beta path raises a clear error instead of
+  double-emitting. Requesting `c` without a built extension fails with a build hint.
+
+### Hardening and performance pass (after external review + independent analysis)
+
+- **Fixed a real C NDR defect found during independent review:** `parse_ndr_statement` used the
+  rule-name string after decref in its no-layer warning and leaked `DefNdrLayer`/rule objects on
+  early `UnsupportedDef` returns. The reference is now kept until the warning, and every failure
+  path routes through one cleanup label that releases `rname`, `rule`, `layers`, `unparsed` and
+  the in-progress layer. Regression tests verify warning parity, fallback and stable instance
+  counts/refcounts over repeated good and malformed parses.
+- **Split fallback side-effect tracking:** logging/progress output (`puts` warnings, heartbeats)
+  no longer blocks safe fallback; only data callbacks (`component_sink`/`sink`) do. A late
+  unsupported construct after a routine heartbeat or warning now falls back to Python (duplicating
+  only log lines, not data), while the same case after sink output still raises the beta error.
+  Fallback logs a visible warning with the reason and suppresses the duplicate `Load DEF file` line.
+- **Reduced C allocation overhead and input copies:** layer/rule/width/shape Python objects are
+  built once per wiring form and reused across all its segments/rectangles, and shape strings
+  are module-level interned constants. Concrete list/tuple `lines=` inputs are consumed directly
+  by the C reader (each element is one line, including no-trailing-newline lists) without the
+  previous list copy plus `"".join` chunk pass; generic iterators are snapshotted for safe
+  fallback.
+- **Differential coverage:** expanded `tests/test_def_c_parser.py` (17 tests) and added
+  `tests/test_def_c_parser_parity.py` (27 tests): tiny file/gz chunk boundaries, deterministic
+  random chunk splits with empty chunks, tokens/`;`/`VIRTUAL`/`RECT`/`VIA`/glued `*`/multi-line
+  statements split across chunks, EOF without `;`, malformed input exception parity, non-ASCII
+  fallback, warnings/puts, component/net sinks, `lines=` lists/tuples/generators/no-newline lists,
+  cancel and heartbeat behavior.
+- **ShapeStream fast path:** `ShapeStream.add_net` now handles common rectilinear regular/special
+  wires and inline `RECT`s inline with cached layer metadata/rule resolution and direct bucket
+  appends, delegating diagonals, polygons, unknown/filtered/unusable layers, NDR edge cases and
+  complex forms to the original methods. Counters, sink batches, frame placement and `on_batch`
+  are byte-for-byte identical to the previous implementation across fixtures/options.
+- **C source organization:** kept the single translation unit required by `deploy_def_c_ext.py`
+  and added a top-level section index plus numbered section headers.
+- **Tracked reproducible benchmark:** added `sample_data/bench_def_c_parser.py` (deterministic
+  temporary fixtures, fresh subprocesses, parity digests, timings, throughput, fallback counts,
+  peak working set; optional `--include-jobs --jobs N`) and documented it in README/PARSERS.
 
 ## Verification
 
-- `python deploy_def_c_ext.py --cc "<zig> cc -target x86_64-windows-gnu"` built and smoke-imported
-  `_def_parser_c` on Python 3.9.7. On this dev machine the default setuptools/distutils path
-  reports a clean error because no MSVC compiler is installed; on deployment machines with a
-  system compiler/MSVC it uses the normal `build_ext` path.
-- Full repository test suite: **1064 passed** with the built extension present (pure-Python paths
-  untouched); new `tests/test_def_c_parser.py`: **11 passed** (parity, `.gz`, `lines`, tiny chunk
-  boundaries, callbacks/filters, convert/routing/metal sequential + `--jobs`, fallback safety,
-  missing-extension hint).
-- Default pure-Python runs never import `_def_parser_c` (verified by module inspection).
-- C outputs/stats/sinks matched Python exactly on all local benchmark cases; zero C fallbacks.
+- Rebuilt with
+  `python deploy_def_c_ext.py --cc "<zig> cc -target x86_64-windows-gnu"` on Python 3.9.7
+  (smoke import passed). On this dev host the default setuptools/distutils path reports a clean
+  error because no MSVC compiler is installed; deployment hosts with a system compiler/MSVC use
+  the normal `build_ext` path, and the Linux/CentOS `--cc gcc`/devtoolset commands in
+  `PARSERS.md` remain valid.
+- Full repository test suite: **1097 passed** with the built extension present; pure-Python paths
+  are unchanged and default runs never import `_def_parser_c`.
+- C parser test modules: **44 passed** (`tests/test_def_c_parser.py` 17 +
+  `tests/test_def_c_parser_parity.py` 27).
+- Routing/metal regression subset after the ShapeStream fast path: **188 passed**
+  (`test_routing`, `test_metal_sample`, `test_metal_metric`, `test_metal_db`,
+  `test_metal_diagnostics`, `test_metal_parallel`).
+- ShapeStream old-vs-new equivalence checked on `edge_cases`, `sub.def`, `gcd_nangate45.def`,
+  `routed_mixed` and `giant_specialnet` with default/small batches, frames, `on_batch`,
+  `min_segment=0`/custom: counters, sink arrays, batch payloads and pending state were exactly
+  equal in every case.
+- Local differential probe over 800 deterministic whitespace/comment/semicolon mutations across
+  file, `lines=` (with/without newlines) and chunked modes reported 0 mismatches and 0 unexpected
+  errors (202 safe fallbacks, all state-equal to Python).
 
-## Local benchmark (production backend)
+## ShapeStream profiling and fast path
 
-Measured with `_def_c_bench_tmp/bench_prod.py` (fresh subprocess per implementation/workload,
-warmup then 3–5 GC-controlled repeats; full details in `_def_c_bench_tmp/results_prod.md`).
-Speedup is Python median / C median.
+Profiling `parse_def(..., def_parser="c", stream=ShapeStream)` on `routed_mixed` showed the
+ShapeStream Python layer dominating after C parse acceleration: method-call chains through
+`add_net -> _add_regular/_add_special -> _add_wire -> _add_box -> _emit`, property calls
+(`RouteLayer.is_horizontal`), layer/rule lookups and per-shape list/dict work. A conservative
+fast path was added in `ShapeStream.add_net` rather than rewriting ShapeStream in C:
 
-| Workload | Python median s | C median s | Speedup | C fallbacks |
-|---|---:|---:|---:|---:|
-| `components_200k_parse` | 0.5000 | 0.2169 | **2.31x** | 0 |
-| `components_200k_convert` | 0.5599 | 0.2920 | **1.92x** | 0 |
-| `sub_parse_all` | 0.2491 | 0.0661 | **3.77x** | 0 |
-| `gcd_parse_all` | 0.0435 | 0.0075 | **5.77x** | 0 |
-| `routed_mixed_parse` | 3.0949 | 0.5841 | **5.30x** | 0 |
-| `giant_specialnet_parse` | 2.9090 | 0.3736 | **7.79x** | 0 |
-| `sub_stream` | 0.2179 | 0.0542 | **4.02x** | 0 |
-| `gcd_stream` | 0.0411 | 0.0065 | **6.33x** | 0 |
-| `routed_mixed_stream` | 3.0008 | 0.5219 | **5.75x** | 0 |
-| `giant_specialnet_stream` | 2.9171 | 0.3680 | **7.93x** | 0 |
-| `sub_parse_def_stream` (ShapeStream) | 0.3501 | 0.1216 | **2.88x** | 0 |
-| `gcd_parse_def_stream` (ShapeStream) | 0.0424 | 0.0083 | **5.14x** | 0 |
-| `routed_mixed_parse_def_stream` (ShapeStream) | 4.7480 | 1.6946 | **2.80x** | 0 |
-| `metal_sample` (`build_metal` on sample) | 0.4659 | 0.2210 | **2.11x** | 0 |
+- caches usable-layer metadata (index, direction, horizontal flag, width, spacing, pitch,
+  half-spacing) in `_fast_layers`; unknown/filtered/unusable layers still go through `_layer()`
+  so diagnostic counters stay exact;
+- inlines default-rule lookup (NDR overrides cached per layer/rule per net), jog filtering,
+  bookkeeping and rectilinear box expansion/bucket appends;
+- preserves batch flush thresholds, frame placement counts, `on_batch` delivery, sink ordering,
+  and all counters; complex cases sync local state and call the existing methods.
 
-Peak working set (process peak, MB, Python/C) in the same runs: components 252/286,
-convert 209/213, sub parse 88/96, routed mixed parse 452/505, giant parse 210/256,
-sub parse_def 38/42, routed parse_def 69/78. Streaming avoids a whole-file buffer in the C
-layer, but C objects/statements still have a modest overhead over Python's memory footprint.
+Same-session A/B on the production `routed_mixed` fixture (old `add_net` from git HEAD vs new,
+C parser feeding both): median `parse_def` + ShapeStream **2.361 s -> 1.194 s (~1.98x)** with
+exact equality of counters and sink contents. Tracked small-fixture benchmark shows
+`routed_mixed_parse_def_stream` at **3.31x** Python/C (0.1686 s -> 0.0510 s) and `metal_sample`
+at **2.29x**. This materially reduces the remaining Python metal-stage cost, so a full C batch
+ShapeStream rewrite is deferred; if profiling on the real design still shows ShapeStream
+dominating after this path, the next step is a narrow packed-rectangle batch interface
+(`bytes`/buffer, no NumPy headers in C) with per-net complex-case fallback as described in the
+plan, not a duplicate full ShapeStream implementation.
 
-### `--jobs` interaction (production backend)
+## Memory and leak checks
 
-`_def_c_bench_tmp/jobs_interaction_prod.py` uses the repository `Reader` stride partition and a
-`ProcessPoolExecutor` (parser-only, replacing `ShapeStream` with a counting sink; Windows spawn
-on this host):
+- Repeated C parses of `sample_data/metal/sub.def` (4 iterations, `tracemalloc`): traced current
+  memory after each parse + GC stayed at 0.00–0.01 MB, i.e. no per-parse retention; C `lines=`
+  peak was 26.13 MB vs 28.74 MB for file input (and 25.34 MB Python `lines=`), consistent with
+  removing the list copy/join pass.
+- NDR regression tests run 20 good + 10 malformed parses and assert live `DefNdrRule`/
+  `DefNdrLayer` counts and class refcounts are unchanged; the malformed path includes the
+  value-too-long failure after a `DefNdrLayer` allocation that previously leaked.
+- Selected production-fixture spot checks after hardening (same host; peak working set MB,
+  Python/C): `components_200k_parse` 252/286 (unchanged), `routed_mixed_parse` 452/476
+  (previously 452/505), `giant_specialnet_parse` 209/225 (previously 210/256),
+  `routed_mixed_parse_def_stream` 69/75 (previously 69/78). Per-form object reuse removed
+  roughly 25–30 MB of transient Python-object high-water marks on the routed/giant fixtures.
+
+## Local benchmark (tracked, reproducible)
+
+`python sample_data/bench_def_c_parser.py` generates deterministic temporary fixtures
+(components 20k / 1,404,147 bytes; routed_mixed 2k nets / 323,768 bytes; giant_specialnet 20k
+forms / 896,813 bytes), runs each backend in a fresh subprocess after warmup and reports
+median/min–max timings, parity, throughput, fallbacks and peak working set. Final default run
+(Python 3.9.7, Windows):
+
+| Workload | Python median s | C median s | Speedup | Parity | Fallbacks | Peak WS py/c MB |
+|---|---:|---:|---:|:---:|---:|---:|
+| `components_parse` | 0.1165 | 0.0449 | **2.59x** | OK | 0 | 64/60 |
+| `components_convert` | 0.1432 | 0.0637 | **2.25x** | OK | 0 | 54/54 |
+| `routed_mixed_parse` | 0.1408 | 0.0240 | **5.88x** | OK | 0 | 52/48 |
+| `routed_mixed_stream` | 0.1341 | 0.0214 | **6.27x** | OK | 0 | 33/34 |
+| `routed_mixed_parse_def_stream` | 0.1686 | 0.0510 | **3.31x** | OK | 0 | 36/37 |
+| `giant_specialnet_parse` | 0.2225 | 0.0256 | **8.69x** | OK | 0 | 47/44 |
+| `metal_sample` | 0.8083 | 0.3528 | **2.29x** | OK | 0 | 77/80 |
+
+All workload parity digests matched; C fallbacks = 0. The script supports `--reps N`,
+`--workloads` filtering, `--json PATH`, and an opt-in `--include-jobs --jobs N` workload (on the
+small sample metal input, process startup dominates so it demonstrates the integrated path and
+parity rather than scaling).
+
+## Production fixture spot checks (selected, post-hardening)
+
+Measured with the retained production fixtures and `_def_c_bench_tmp/bench_prod.py` worker
+protocol (fresh subprocess, warmup + GC-controlled repeats). The host was under a slower load
+than the initial beta run (Python parser times roughly 1.8x higher), so compare speedup ratios
+and memory rather than absolute seconds to the initial table:
+
+| Workload | Python median s | C median s | Speedup | Fallbacks | Peak WS py/c MB |
+|---|---:|---:|---:|---:|---:|
+| `components_200k_parse` | 1.0750 | 0.3484 | **3.09x** | 0 | 252/286 |
+| `routed_mixed_parse` | 5.9349 | 1.0237 | **5.80x** | 0 | 452/476 |
+| `giant_specialnet_parse` | 5.2956 | 0.5730 | **9.24x** | 0 | 209/225 |
+| `routed_mixed_parse_def_stream` | 7.5983 | 2.1861 | **3.48x** | 0 | 69/75 |
+
+Initial beta full-set results (for historical comparison) were: components parse 2.31x,
+convert 1.92x, sub parse 3.77x, gcd parse 5.77x, routed parse 5.30x, giant parse 7.79x, sub
+stream 4.02x, gcd stream 6.33x, routed stream 5.75x, giant stream 7.93x, sub parse_def 2.88x,
+gcd parse_def 5.14x, routed parse_def 2.80x, metal sample 2.11x, all with 0 fallbacks.
+
+### `--jobs` interaction
+
+The extension works in each process worker, but wall-clock speedup attenuates with `--jobs`
+because the Python `Reader` statement scan, chunk assembly, process startup and ShapeStream
+remain; the single giant statement cannot be split across workers at all. The production
+interaction table from the initial run (parser-only counting sink, Windows spawn):
 
 | Fixture | jobs | Python wall s | C wall s | wall speedup | Python max worker s | C max worker s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -77,9 +179,8 @@ on this host):
 | `giant_specialnet` | 4 | 3.756 | 1.301 | 2.89x | 3.178 | 0.819 |
 | `giant_specialnet` | 8 | 3.884 | 1.519 | 2.56x | 3.216 | 0.905 |
 
-The C extension works in each process worker, but wall-clock speedup attenuates with `--jobs`
-because Reader/file scanning, chunk assembly, process startup and `ShapeStream` remain; the
-single giant statement cannot be split across workers at all.
+`Reader` scan acceleration and giant-statement splitting are separate follow-ups and remain
+deferred (out of scope for this pass).
 
 ## Real-case estimation (not a live real-design run)
 
@@ -87,27 +188,28 @@ Inputs from `dev_plan/issues/` logs: 284,908,802 lines, 373,423,631 points, 3,35
 physical/def parse ~25–27 s; metal routing 5,940.63 s single-core, ~1,696.70–1,780.64 s at
 `--jobs 8`; ~909.78 s largest giant-chunk read (54% of the 09-16 stage); ~211 s per-worker scan.
 
-- **Single-core parser-only estimate:** local parser/streaming speedups of 5.30–7.93x applied to
-  the 5,940.63 s routing stage give **~750–1,120 s** (~12.5–18.7 min), roughly 4–4.8x saved
-  wall-clock. This assumes the parser-only ratio applies to the whole stage.
-- **Single-core end-to-end (with ShapeStream):** local `parse_def` + `ShapeStream` speedups are
-  2.80–5.14x; applying that range gives **~1,160–2,120 s** (~19–35 min). The lower end is more
-  realistic for wire-heavy routed DEFs because `ShapeStream`/NumPy/Shapely work is not
-  accelerated by the C parser.
-- **Physical/def component mode:** local component parse/convert speedups 1.92–2.31x applied to
-  the ~25–27 s DEF read give **~11–14 s** for the DEF-parsing portion (downstream tree/heat-map
+- **Single-core parser-only estimate:** local parser/streaming speedups of ~5.3–9.2x apply to
+  the 5,940.63 s routing stage, giving roughly **~650–1,120 s** (~11–19 min), 4–9x saved
+  wall-clock if the parser-only ratio held for the whole stage.
+- **Single-core end-to-end (with ShapeStream):** local `parse_def` + ShapeStream ratios are now
+  2.9–5.1x (initial) and 3.31–3.48x on the routed mixed workloads after the ShapeStream fast
+  path; applying ~2.9–5.1x gives **~1,160–2,050 s** (~19–34 min). The lower end is more
+  realistic for wire-heavy routed DEFs, and the ShapeStream fast path further reduces the
+  Python geometry share on rectilinear routing.
+- **Physical/def component mode:** local component parse/convert speedups 1.9–3.1x applied to
+  the ~25–27 s DEF read give **~9–14 s** for the DEF-parsing portion (downstream tree/heat-map
   construction unchanged).
 - **`--jobs 8` estimate:** the routing stage is already ~1,697–1,781 s; the ~910 s power-net
   chunk is atomic and each worker spends ~211 s scanning statements. The C parser can reduce the
-  parse portion in every worker, but fixed critical-path terms and `ShapeStream` cap the effect.
-  A reasonable estimate is **~1.5–2.5x further wall reduction on the 8-worker stage**, i.e.
-  roughly **~680–1,130 s** (~11–19 min), rather than the 5–8x single-core parser ratio. This is
-  an estimate; the exact result needs a run on the real 2.1 GB DEF with `--jobs 8` and full
-  `ShapeStream`. Enabling byte-range work units or splitting the giant statement remains a
-  separate, complementary opportunity.
-- **Memory note:** the streaming facade avoids whole-file buffering, but the C parser still
-  holds statements/objects of the same order as Python; real 2.1 GB gzipped DEF behavior and
-  peak RSS must be checked in the deployment environment.
+  parse portion in every worker, but fixed critical-path terms and ShapeStream cap the effect.
+  A reasonable estimate remains **~1.5–2.5x further wall reduction on the 8-worker stage**,
+  roughly **~680–1,130 s** (~11–19 min). This is an estimate; the exact result needs a run on the
+  real 2.1 GB DEF with `--jobs 8` and full ShapeStream. Byte-range work units or giant-statement
+  splitting remain complementary opportunities.
+- **Memory note:** streaming avoids whole-file buffering; after per-form allocation reuse,
+  routed/giant spot-check peak working sets are ~25–30 MB lower than initial beta runs, but the
+  real 2.1 GB gzipped DEF behavior and peak RSS must still be checked in the deployment
+  environment.
 
 ## Known limits / next steps
 
@@ -115,7 +217,14 @@ physical/def parse ~25–27 s; metal routing 5,940.63 s single-core, ~1,696.70�
   `Reader`'s Python statement scan (~211 s/worker on the real design) is not accelerated here.
 - Giant power-net statements are atomic for `--jobs`; splitting them is a separate parser/reader
   design change.
+- Fallback after warnings/heartbeats is safe for data but may repeat warning/progress log lines;
+  the baseline's duplicate `Load DEF file` line is suppressed. Fallback after any sink/component
+  data callback still raises the beta error.
+- Full C batch ShapeStream rewrite is intentionally not done in this pass: the Python fast path
+  preserved exact semantics and gave ~2x on the stream stage. If real-design profiling shows the
+  remaining Python ShapeStream cost still matters, add a narrow packed-rectangle batch interface
+  (buffer/`bytes` batches, per-net complex-case fallback) rather than duplicating all rules in C.
 - The beta C parser is ASCII-fast-path with conservative fallback; non-ASCII/unsupported syntax
-  falls back only before side effects, otherwise raises a descriptive beta error.
+  falls back safely only before data side effects.
 - The extension must be rebuilt per platform/Python ABI with `deploy_def_c_ext.py`; validate on
   the real deployment host and real DEF before promoting beyond beta.

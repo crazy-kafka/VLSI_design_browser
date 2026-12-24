@@ -8,6 +8,7 @@ the same public API as the Python class.  The extension is built on demand by
 """
 from __future__ import annotations
 
+import logging
 import time
 
 from . import defParser as dp
@@ -21,6 +22,8 @@ _PATTERNS = ("re_special_wiring_form", "re_regular_wiring_form", "re_wire_token"
 _CHUNK_CHARS = 1 << 20
 _CHUNK_BYTES = 1 << 20
 _LINES_CHUNK_LINES = 4096
+
+logger = logging.getLogger(__name__)
 
 STATS = {"c_parses": 0, "fallbacks": 0, "last_reason": None, "reasons": {}}
 _EXT = None
@@ -145,10 +148,11 @@ class CDefParser:
         self._section_started_at = self._started_at
         self._section_start_count = 0
         self._cancel = cancel
-        self._side_effects = False
-        if lines is not None:
-            # Match DefParser.__init__, which snapshots the line sequence before parsing;
-            # this also makes a safe fallback replay possible for an iterable input.
+        self._data_side_effects = False
+        self._log_side_effects = False
+        if lines is not None and not isinstance(lines, (list, tuple)):
+            # Snapshot generic iterables so a safe fallback can replay them; concrete
+            # list/tuple inputs are already random-access and are consumed directly.
             lines = list(lines)
         self._lines = lines
         self.CURRENT_LINE_CNT = 0
@@ -180,15 +184,15 @@ class CDefParser:
         self.layers_used = set()
 
         def component_sink_wrapper(*args):
-            self._side_effects = True
+            self._data_side_effects = True
             return component_sink(*args)
 
         def sink_wrapper(*args):
-            self._side_effects = True
+            self._data_side_effects = True
             return sink(*args)
 
         def c_puts(msg, *args, **kwargs):
-            self._side_effects = True
+            self._log_side_effects = True
             return self.puts(msg, *args, **kwargs)
 
         try:
@@ -196,22 +200,29 @@ class CDefParser:
                     dp.CompiledRe.re_regular_wiring_form is not _ORIG_REGULAR_FORM or
                     dp.CompiledRe.re_wire_token is not _ORIG_WIRE_TOKEN):
                 raise ext.UnsupportedDef("swapped regex pattern")
+            if self._lines is not None:
+                source, lines_mode = self._lines, True
+            else:
+                source, lines_mode = _chunks_for(def_file, None), False
             result = ext.parse_chunks(
-                _chunks_for(def_file, self._lines), bool(skip_comp), bool(parse_pin),
+                source, bool(skip_comp), bool(parse_pin),
                 bool(parse_blockage), bool(parse_net), bool(parse_specialnet),
                 bool(parse_ndr), bool(self.IGNORE_PHY), bool(self.IGNORE_FILLER),
                 component_sink_wrapper if component_sink is not None else None,
                 sink_wrapper if sink is not None else None,
-                c_puts, cancel, self._heartbeat, float(self.HEARTBEAT_SECONDS))
+                c_puts, cancel, self._heartbeat, float(self.HEARTBEAT_SECONDS),
+                lines_mode)
         except ext.UnsupportedDef as exc:
             reason = str(exc)
-            if self._side_effects:
+            if self._data_side_effects:
                 raise RuntimeError(
                     f"C DEF parser could not parse this input ({reason}) after emitting "
-                    "output; use def_parser='python' / --def-parser python") from exc
+                    "sink/component output; use def_parser='python' / --def-parser python") from exc
             STATS["fallbacks"] += 1
             STATS["last_reason"] = reason
             STATS["reasons"][reason] = STATS["reasons"].get(reason, 0) + 1
+            logger.warning("DEF C parser fell back to pure Python for %s: %s",
+                           def_file, reason)
             self._fallback = BASE_DEF_PARSER(
                 def_file, skip_comp=skip_comp, parse_pin=parse_pin,
                 batch_mode=batch_mode, parse_net=parse_net,
@@ -229,7 +240,7 @@ class CDefParser:
 
     def _heartbeat(self, line_count, section_id, n_nets, declared_nets,
                    n_special_nets, declared_special_nets):
-        self._side_effects = True
+        self._log_side_effects = True
         now = time.time()
         self.CURRENT_LINE_CNT = line_count
         self.n_nets = n_nets

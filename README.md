@@ -59,8 +59,17 @@ python quickstart.py metal      # per-layer routing utilisation of a routed DEF
 | `metal` | `sample_data/metal/*.def` + `cells.lef` + `tech.lef` | per-layer routing density |
 
 `python quickstart.py` lists all five shortcuts; extra flags pass through to the real CLI
-(`python quickstart.py def --grid_size 2.0`). `python -m vlsi_viewer …` and
-`python main.py …` are equivalent; `--version` works at the top level.
+(`python quickstart.py def --grid_size 2.0`). On the DEF-reading shortcuts, `--cparser` is a
+shortcut for `--def-parser c` (build the extension first with `deploy_def_c_ext.py`):
+
+```bash
+python quickstart.py def --cparser
+python quickstart.py metal --cparser
+python sample_data/metal/quickstart.py --check --cparser
+```
+
+`python -m vlsi_viewer …` and `python main.py …` are equivalent; `--version` works at the
+top level.
 
 **What gets written:** `def`/`verilog` convert in memory and write nothing unless `--out`
 is given; `metal` writes only with `--dump-db`/`--profile`. Non-physical `json` runs keep a
@@ -239,9 +248,21 @@ internal threads, so process-level jobs remain the multi-core mechanism. The C p
 streams bounded input chunks, stops at `END COMPONENTS` in component-only modes, and
 reuses the existing Python object model and streaming sinks. Requesting `--def-parser c`
 without building the extension is an error; unsupported syntax falls back to the
-pure-Python parser when no output has been emitted yet (otherwise the beta path raises an
-error instead of double-emitting callbacks). See [PARSERS.md](PARSERS.md) for the
+pure-Python parser as long as no sink/component callback has emitted data (a warning,
+heartbeat or progress line may be repeated; once data callbacks have emitted, the beta path
+raises an error instead of double-emitting). See [PARSERS.md](PARSERS.md) for the
 parser-level API and limitations.
+
+To reproduce the parser/convert/stream/metal timings and parity checks locally:
+
+```bash
+python sample_data/bench_def_c_parser.py                 # deterministic small fixtures
+python sample_data/bench_def_c_parser.py --reps 5 --json bench.json
+python sample_data/bench_def_c_parser.py --include-jobs --jobs 2
+```
+
+The script generates fixtures in a temporary directory, compares Python vs C outputs,
+and reports median/min–max timings, throughput, fallback counts and peak working set.
 
 ## Input format
 
@@ -787,9 +808,11 @@ metric/db/parallel/CLI/GUI suites. Metal and GUI tests build the sample map with
 module-scoped fixtures (so the build happens once per module, not once per test); the
 metal-metric tests use tiny synthetic DEF/LEF fixtures.
 
-The optional C-parser tests (`tests/test_def_c_parser.py`) run when the extension has been built
-with `deploy_def_c_ext.py` and skip cleanly otherwise; the default suite always exercises the
-pure-Python path.
+The optional C-parser tests (`tests/test_def_c_parser.py` and
+`tests/test_def_c_parser_parity.py`) run when the extension has been built with
+`deploy_def_c_ext.py` and skip cleanly otherwise; the default suite always exercises the
+pure-Python path. Reproducible C-vs-Python benchmark timings live in
+`sample_data/bench_def_c_parser.py`.
 
 **One known problem with `-n`:** a worker hosting `tests/test_metal_gui.py` *after*
 another GUI module can die silently (no traceback or failed assertion, just a lost

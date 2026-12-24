@@ -11,13 +11,27 @@ static PyObject *py_newref(PyObject *o) { Py_INCREF(o); return o; }
 #define Py_NewRef(o) py_newref((PyObject *)(o))
 #endif
 
-/* Full C DEF parser prototype.
+/* C DEF parser extension (beta) — single translation unit.
  *
- * Parses the common DEF grammar in C (components, tracks, NDR rules, pins,
- * blockages, specialnets, nets) and builds the existing Python data objects.
- * On any construct whose semantics are not reproduced exactly, it raises
+ * Kept in one file on purpose: deploy_def_c_ext.py compiles this source directly
+ * (setuptools or a direct gcc/clang/zig driver) without a generated build system.
+ *
+ * Section index (top to bottom):
+ *   1. Constants, limits and lexical helpers (whitespace/name/number checks)
+ *   2. Tiny buffers and token vectors (Buf, Point, ViaName, Rect, TokVec)
+ *   3. Parser context, streaming input reader and progress/cancel hooks (Ctx)
+ *   4. Python object construction helpers and net builder (DefNet and friends)
+ *   5. Wiring-tail token scanner (points, vias, rectangles, virtual points)
+ *   6. Wiring form grammar (regular/special prefixes and boundaries)
+ *   7. Statement reader (multi-line statements up to ';' or END marker)
+ *   8. Section helpers and handlers (DESIGN, UNITS, DIEAREA, TRACKS, NDR,
+ *      COMPONENTS, PINS, BLOCKAGES, SPECIALNETS, NETS)
+ *   9. Main parser loop, result assembly and Python entry point (parse_chunks)
+ *
+ * Parses the common DEF grammar and builds the existing Python data objects.
+ * On any construct whose semantics are not reproduced exactly it raises
  * UnsupportedDef; the Python facade then reruns the input with the baseline
- * Python parser.
+ * parser when no data callbacks have emitted.
  */
 
 static PyObject *UnsupportedException = NULL;
@@ -32,6 +46,9 @@ static PyObject *Class_DefWire = NULL;
 static PyObject *Class_DefSWire = NULL;
 static PyObject *Class_DefSPolygon = NULL;
 static PyObject *Str_default = NULL;
+static PyObject *Str_PATH = NULL;
+static PyObject *Str_RECT = NULL;
+static PyObject *Str_POLYGON = NULL;
 
 static const char *WIRE_KEYWORDS[] = {
     "COVER", "FIXED", "ROUTED", "NOSHIELD", "SHIELD", "NEW", "POLYGON",
@@ -162,7 +179,7 @@ static int buf_append_char(Buf *b, char c) {
 }
 static void buf_free(Buf *b) { free(b->data); b->data = NULL; b->len = b->cap = 0; }
 
-/* ---- tiny vectors ---- */
+/* ---------------- 2. tiny vectors ---------------- */
 typedef struct {
     int is_vpt;
     int64_t x, y;
@@ -233,8 +250,12 @@ static int tokvec_rect(TokVec *tv, Rect r) {
     return 0;
 }
 
+/* ---------------- 3. parser context and streaming input ---------------- */
 typedef struct {
     PyObject *chunk_iter;    /* Python iterator yielding bounded str chunks */
+    PyObject *line_seq;      /* concrete list/tuple of lines in lines= mode */
+    Py_ssize_t line_pos, line_total;
+    int lines_mode;
     Buf inbuf;               /* unconsumed input bytes */
     size_t in_pos;           /* consumed prefix of inbuf */
     Buf linebuf;             /* reusable storage for the current Line */
@@ -372,6 +393,40 @@ static int read_line(Ctx *c, Line *out) {
         c->reported_at = now;
         if (heartbeat_fire(c) < 0) return -1;
     }
+    if (c->lines_mode) {
+        if (c->line_pos >= c->line_total) {
+            out->p = NULL;
+            out->n = 0;
+            return 0;
+        }
+        PyObject *item = PyList_Check(c->line_seq)
+            ? PyList_GET_ITEM(c->line_seq, c->line_pos)
+            : PyTuple_GET_ITEM(c->line_seq, c->line_pos);
+        c->line_pos++;
+        if (!PyUnicode_Check(item)) {
+            if (PyList_Check(c->line_seq))
+                PyErr_SetString(PyExc_TypeError, "DEF lines must contain str");
+            else
+                PyErr_SetString(PyExc_TypeError, "DEF lines must contain str");
+            c->failed = 1;
+            return -1;
+        }
+        if (!PyUnicode_IS_ASCII(item)) return unsup(c, "non-ascii DEF");
+        Py_ssize_t n = 0;
+        const char *bytes = PyUnicode_AsUTF8AndSize(item, &n);
+        if (!bytes) { c->failed = 1; return -1; }
+        c->linebuf.len = 0;
+        if (n > 0 && buf_append(&c->linebuf, bytes, (size_t)n) < 0)
+            return pymem(c);
+        if (n == 0) {
+            out->p = NULL;
+            out->n = 0;
+            return 0;
+        }
+        out->p = c->linebuf.data;
+        out->n = (size_t)n;
+        return 0;
+    }
     for (;;) {
         if (c->in_pos < c->inbuf.len) {
             const char *base = c->inbuf.data + c->in_pos;
@@ -395,7 +450,7 @@ static int read_line(Ctx *c, Line *out) {
     }
 }
 
-/* ---- Python object construction helpers ---- */
+/* ---------------- 4. Python object construction helpers ---------------- */
 static PyObject *mk_str(const char *p, size_t n) {
     return PyUnicode_FromStringAndSize(p, (Py_ssize_t)n);
 }
@@ -454,60 +509,37 @@ static PyObject *mk_pair(int64_t x, int64_t y) {
     return t;
 }
 
-static PyObject *make_wire(const char *layer, size_t llen, PyObject *rule,
+static PyObject *make_wire(PyObject *layer, PyObject *rule,
                            int64_t x0, int64_t y0, int64_t x1, int64_t y1,
                            const ViaName *via) {
-    PyObject *lay = mk_str(layer, llen);
-    if (!lay) return NULL;
     PyObject *p0 = mk_pair(x0, y0), *p1 = mk_pair(x1, y1);
-    if (!p0 || !p1) { Py_DECREF(lay); Py_XDECREF(p0); Py_XDECREF(p1); return NULL; }
-    PyObject *vname = NULL, *vori = NULL;
-    if (via && via->name) {
-        vname = mk_str(via->name, via->name_len);
-    } else {
-        vname = Py_NewRef(Py_None);
-    }
-    if (via && via->has_orient) {
-        vori = mk_str(via->orient, via->orient_len);
-    } else {
-        vori = Py_NewRef(Py_None);
-    }
+    if (!p0 || !p1) { Py_XDECREF(p0); Py_XDECREF(p1); return NULL; }
+    PyObject *vname = (via && via->name) ? mk_str(via->name, via->name_len)
+                                         : Py_NewRef(Py_None);
+    PyObject *vori = (via && via->has_orient) ? mk_str(via->orient, via->orient_len)
+                                              : Py_NewRef(Py_None);
     if (!vname || !vori) {
-        Py_DECREF(lay); Py_DECREF(p0); Py_DECREF(p1);
+        Py_DECREF(p0); Py_DECREF(p1);
         Py_XDECREF(vname); Py_XDECREF(vori);
         return NULL;
     }
     PyObject *res = PyObject_CallFunctionObjArgs(
-        Class_DefWire, lay, rule, p0, p1, vname, vori, NULL);
-    Py_DECREF(lay); Py_DECREF(p0); Py_DECREF(p1);
+        Class_DefWire, layer, rule, p0, p1, vname, vori, NULL);
+    Py_DECREF(p0); Py_DECREF(p1);
     Py_DECREF(vname); Py_DECREF(vori);
     return res;
 }
 
-static PyObject *make_swire(const char *layer, size_t llen,
-                            const char *width, size_t wlen, int has_width,
+static PyObject *make_swire(PyObject *layer, PyObject *width_obj,
                             int64_t x0, int64_t y0, int64_t e0,
                             int64_t x1, int64_t y1, int64_t e1,
-                            const ViaName *via, const char *shape) {
-    PyObject *lay = mk_str(layer, llen);
-    if (!lay) return NULL;
-    PyObject *wo = NULL;
-    if (has_width) {
-        int64_t w = 0;
-        if (!parse_uint_slice(width, wlen, &w)) {
-            Py_DECREF(lay);
-            PyErr_SetString(UnsupportedException, "width parse");
-            return NULL;
-        }
-        wo = mk_int(w);
-    } else {
-        wo = Py_NewRef(Py_None);
-    }
-    PyObject *vname = (via && via->name) ? mk_str(via->name, via->name_len) : Py_NewRef(Py_None);
-    PyObject *vori = (via && via->has_orient) ? mk_str(via->orient, via->orient_len) : Py_NewRef(Py_None);
-    PyObject *sh = PyUnicode_FromString(shape);
-    if (!wo || !vname || !vori || !sh) {
-        Py_DECREF(lay); Py_XDECREF(wo); Py_XDECREF(vname); Py_XDECREF(vori); Py_XDECREF(sh);
+                            const ViaName *via, PyObject *shape_obj) {
+    PyObject *vname = (via && via->name) ? mk_str(via->name, via->name_len)
+                                         : Py_NewRef(Py_None);
+    PyObject *vori = (via && via->has_orient) ? mk_str(via->orient, via->orient_len)
+                                              : Py_NewRef(Py_None);
+    if (!vname || !vori) {
+        Py_XDECREF(vname); Py_XDECREF(vori);
         return NULL;
     }
     PyObject *n0 = mk_int(x0), *n1 = mk_int(y0), *n2 = mk_int(e0);
@@ -515,10 +547,10 @@ static PyObject *make_swire(const char *layer, size_t llen,
     PyObject *res = NULL;
     if (n0 && n1 && n2 && n3 && n4 && n5) {
         res = PyObject_CallFunctionObjArgs(
-            Class_DefSWire, lay, wo, n0, n1, n2, n3, n4, n5,
-            vname, vori, sh, NULL);
+            Class_DefSWire, layer, width_obj, n0, n1, n2, n3, n4, n5,
+            vname, vori, shape_obj, NULL);
     }
-    Py_DECREF(lay); Py_DECREF(wo); Py_DECREF(vname); Py_DECREF(vori); Py_DECREF(sh);
+    Py_DECREF(vname); Py_DECREF(vori);
     Py_XDECREF(n0); Py_XDECREF(n1); Py_XDECREF(n2);
     Py_XDECREF(n3); Py_XDECREF(n4); Py_XDECREF(n5);
     return res;
@@ -545,7 +577,7 @@ typedef struct {
     TokVec tv;
 } NetBuild;
 
-/* ---------------- token scanner on a wiring tail ---------------- */
+/* ---------------- 5. token scanner on a wiring tail ---------------- */
 
 typedef struct {
     const char *s;
@@ -796,7 +828,7 @@ static const ViaName *via_get(const TokVec *tv, size_t idx) {
     return NULL;
 }
 
-/* ---------------- form parsing ---------------- */
+/* ---------------- 6. form parsing ---------------- */
 
 typedef struct {
     int kind; /* 0 regular, 1 special */
@@ -1133,18 +1165,25 @@ static int find_non_wiring_clause(const char *s, size_t n, size_t from, size_t *
     return 0;
 }
 
-/* ---------------- net builder ---------------- */
+/* ---------------- 4b. net builder ---------------- */
 
-static int nb_add_rect(NetBuild *nb, const char *layer, size_t llen, int has_layer,
-                       int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
-    PyObject *lay = has_layer ? mk_str(layer, llen) : Py_NewRef(Py_None);
+static int nb_add_rect_obj(NetBuild *nb, PyObject *layer_obj,
+                           int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
     PyObject *t = PyTuple_New(5);
-    if (!t || !lay) { Py_XDECREF(t); Py_XDECREF(lay); return -1; }
-    PyTuple_SET_ITEM(t, 0, lay);
-    PyTuple_SET_ITEM(t, 1, mk_int(x0));
-    PyTuple_SET_ITEM(t, 2, mk_int(y0));
-    PyTuple_SET_ITEM(t, 3, mk_int(x1));
-    PyTuple_SET_ITEM(t, 4, mk_int(y1));
+    PyObject *v0 = layer_obj ? Py_NewRef(layer_obj) : Py_NewRef(Py_None);
+    PyObject *v1 = mk_int(x0), *v2 = mk_int(y0);
+    PyObject *v3 = mk_int(x1), *v4 = mk_int(y1);
+    if (!t || !v0 || !v1 || !v2 || !v3 || !v4) {
+        Py_XDECREF(t); Py_XDECREF(v0); Py_XDECREF(v1);
+        Py_XDECREF(v2); Py_XDECREF(v3); Py_XDECREF(v4);
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        return -1;
+    }
+    PyTuple_SET_ITEM(t, 0, v0);
+    PyTuple_SET_ITEM(t, 1, v1);
+    PyTuple_SET_ITEM(t, 2, v2);
+    PyTuple_SET_ITEM(t, 3, v3);
+    PyTuple_SET_ITEM(t, 4, v4);
     int rc = PyList_Append(nb->rects, t);
     Py_DECREF(t);
     return rc;
@@ -1161,68 +1200,100 @@ static int nb_emit_special(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv)
     size_t np = tv->len;
     if (fi->has_via) {
         nb->via_points += (long long)np;
+        PyObject *lay = NULL;
         if (fi->has_layer) {
-            PyObject *lay = mk_str(fi->layer, fi->layer_len);
+            lay = mk_str(fi->layer, fi->layer_len);
             if (!lay) return -1;
             PyObject *old = PyDict_GetItem(nb->via_by_layer, lay);
             long long cnt = old ? PyLong_AsLongLong(old) : 0;
             PyObject *nv = mk_int(cnt + (long long)np);
-            int rc = PyDict_SetItem(nb->via_by_layer, lay, nv);
-            Py_DECREF(nv); Py_DECREF(lay);
-            if (rc < 0) return -1;
+            int rc = nv ? PyDict_SetItem(nb->via_by_layer, lay, nv) : -1;
+            Py_XDECREF(nv);
+            if (rc < 0) { Py_DECREF(lay); return -1; }
         }
         /* rects still recorded using the width-branch layer (None for a via form) */
         for (size_t i = 0; i < tv->rects_len; i++) {
             Rect *r = &tv->rects[i];
-            if (nb_add_rect(nb, fi->layer, fi->layer_len, fi->has_layer,
-                            r->x0, r->y0, r->x1, r->y1) < 0) return -1;
+            if (nb_add_rect_obj(nb, fi->has_layer ? lay : NULL,
+                                r->x0, r->y0, r->x1, r->y1) < 0) {
+                Py_XDECREF(lay);
+                return -1;
+            }
         }
         c->n_rects += (long long)tv->rects_len;
+        Py_XDECREF(lay);
         return 0;
     }
-    const char *layer = NULL; size_t llen = 0; int has_layer = 0;
-    const char *shape = "PATH";
+    const char *layer = NULL; size_t llen = 0;
+    PyObject *shape_obj = NULL;
     if (fi->has_rect_layer) {
-        layer = fi->rect_layer; llen = fi->rect_layer_len; has_layer = 1; shape = "RECT";
+        layer = fi->rect_layer; llen = fi->rect_layer_len;
+        shape_obj = Py_NewRef(Str_RECT);
     } else if (fi->has_poly_layer) {
-        layer = fi->poly_layer; llen = fi->poly_layer_len; has_layer = 1; shape = "POLYGON";
+        layer = fi->poly_layer; llen = fi->poly_layer_len;
+        shape_obj = Py_NewRef(Str_POLYGON);
     } else if (fi->has_layer) {
-        layer = fi->layer; llen = fi->layer_len; has_layer = 1;
+        layer = fi->layer; llen = fi->layer_len;
+        shape_obj = Py_NewRef(Str_PATH);
     } else {
         return unsup(c, "special form has neither layer nor shape branch");
     }
+    PyObject *lay = mk_str(layer, llen);
+    if (!lay) { Py_DECREF(shape_obj); return -1; }
+    PyObject *width_obj = NULL;
+    if (fi->has_width) {
+        int64_t w = 0;
+        if (!parse_uint_slice(fi->width, fi->width_len, &w)) {
+            Py_DECREF(lay); Py_DECREF(shape_obj);
+            unsup(c, "width parse");
+            return -1;
+        }
+        width_obj = mk_int(w);
+    } else {
+        width_obj = Py_NewRef(Py_None);
+    }
+    if (!width_obj || !shape_obj) {
+        Py_XDECREF(lay); Py_XDECREF(width_obj); Py_XDECREF(shape_obj);
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        return -1;
+    }
+    int rc = 0;
     /* For rects, the reference code appends the layer group (None unless width branch). */
+    PyObject *rect_layer_obj = fi->has_layer ? lay : NULL;
     for (size_t i = 0; i < tv->rects_len; i++) {
         Rect *r = &tv->rects[i];
-        if (nb_add_rect(nb, fi->layer, fi->layer_len, fi->has_layer,
-                        r->x0, r->y0, r->x1, r->y1) < 0) return -1;
+        if (nb_add_rect_obj(nb, rect_layer_obj, r->x0, r->y0, r->x1, r->y1) < 0) {
+            rc = -1; goto done;
+        }
     }
     c->n_rects += (long long)tv->rects_len;
     if (fi->has_poly_layer && np >= 3) {
         PyObject *pts = PyList_New(0);
-        if (!pts) return -1;
+        if (!pts) { rc = -1; goto done; }
         for (size_t i = 0; i < np; i++) {
             PyObject *pair = mk_pair(tv->v[i].x, tv->v[i].y);
-            if (!pair || PyList_Append(pts, pair) < 0) { Py_XDECREF(pair); Py_DECREF(pts); return -1; }
+            if (!pair || PyList_Append(pts, pair) < 0) {
+                Py_XDECREF(pair); Py_DECREF(pts); rc = -1; goto done;
+            }
             Py_DECREF(pair);
         }
-        PyObject *lay = mk_str(layer, llen);
-        PyObject *poly = lay ? PyObject_CallFunctionObjArgs(Class_DefSPolygon, lay, pts, NULL) : NULL;
-        Py_DECREF(lay); Py_DECREF(pts);
-        if (nb_append_list(nb->polygons, poly) < 0) return -1;
+        PyObject *poly = PyObject_CallFunctionObjArgs(Class_DefSPolygon, lay, pts, NULL);
+        Py_DECREF(pts);
+        if (nb_append_list(nb->polygons, poly) < 0) { rc = -1; goto done; }
     }
     if (np == 1) {
-        if (tv->v[0].is_vpt) return 0;
+        if (tv->v[0].is_vpt) goto done;
         const ViaName *via = via_get(tv, 0);
         int64_t e0 = tv->v[0].has_ext ? tv->v[0].ext : 0;
-        PyObject *w = make_swire(layer, llen, fi->width, fi->width_len, fi->has_width,
+        PyObject *w = make_swire(lay, width_obj,
                                  tv->v[0].x, tv->v[0].y, e0,
-                                 tv->v[0].x, tv->v[0].y, e0, via, shape);
+                                 tv->v[0].x, tv->v[0].y, e0, via, shape_obj);
         if (!w) {
             if (!PyErr_Occurred()) PyErr_NoMemory();
-            return -1;
+            rc = -1; goto done;
         }
-        return nb_append_list(nb->swiring, w);
+        rc = nb_append_list(nb->swiring, w);
+        goto done;
     }
     for (size_t i = 0; i + 1 < np; i++) {
         if (tv->v[i + 1].is_vpt) {
@@ -1234,46 +1305,55 @@ static int nb_emit_special(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv)
         const ViaName *via = via_get(tv, i);
         int64_t e0 = a->has_ext ? a->ext : 0;
         int64_t e1 = b->has_ext ? b->ext : 0;
-        PyObject *w = make_swire(layer, llen, fi->width, fi->width_len, fi->has_width,
-                                 a->x, a->y, e0, b->x, b->y, e1, via, shape);
+        PyObject *w = make_swire(lay, width_obj,
+                                 a->x, a->y, e0, b->x, b->y, e1, via, shape_obj);
         if (!w) {
             if (!PyErr_Occurred()) PyErr_NoMemory();
-            return -1;
+            rc = -1; goto done;
         }
-        if (nb_append_list(nb->swiring, w) < 0) return -1;
+        if (nb_append_list(nb->swiring, w) < 0) { rc = -1; goto done; }
     }
-    return 0;
+done:
+    Py_DECREF(lay);
+    Py_DECREF(width_obj);
+    Py_DECREF(shape_obj);
+    return rc;
 }
 
 static int nb_emit_regular(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv,
                            PyObject *net_rule, const char *tail, size_t tail_len) {
-    PyObject *rule = NULL;
-    if (fi->has_taper) {
-        rule = mk_str(fi->taper_rule, fi->taper_len);
-    } else {
-        rule = Py_NewRef(net_rule);
-    }
-    if (!rule) return -1;
+    PyObject *rule = fi->has_taper ? mk_str(fi->taper_rule, fi->taper_len)
+                                   : Py_NewRef(net_rule);
     PyObject *lay = mk_str(fi->layer, fi->layer_len);
-    if (!lay) { Py_DECREF(rule); return -1; }
-    if (PySet_Add(c->layers_used, lay) < 0) { Py_DECREF(rule); Py_DECREF(lay); return -1; }
-    Py_DECREF(lay);
+    if (!rule || !lay) {
+        Py_XDECREF(rule); Py_XDECREF(lay);
+        if (!PyErr_Occurred()) PyErr_NoMemory();
+        return -1;
+    }
+    if (PySet_Add(c->layers_used, lay) < 0) {
+        Py_DECREF(rule); Py_DECREF(lay);
+        return -1;
+    }
+    int rc = 0;
     size_t np = tv->len;
     for (size_t i = 0; i < tv->rects_len; i++) {
         Rect *r = &tv->rects[i];
-        if (nb_add_rect(nb, fi->layer, fi->layer_len, 1, r->x0, r->y0, r->x1, r->y1) < 0) {
-            Py_DECREF(rule); return -1;
+        if (nb_add_rect_obj(nb, lay, r->x0, r->y0, r->x1, r->y1) < 0) {
+            rc = -1; goto done;
         }
     }
     c->n_rects += (long long)tv->rects_len;
     if (np == 1) {
-        if (tv->v[0].is_vpt) { Py_DECREF(rule); return 0; }
+        if (tv->v[0].is_vpt) goto done;
         const ViaName *via = via_get(tv, 0);
-        PyObject *w = make_wire(fi->layer, fi->layer_len, rule,
+        PyObject *w = make_wire(lay, rule,
                                 tv->v[0].x, tv->v[0].y, tv->v[0].x, tv->v[0].y, via);
-        Py_DECREF(rule);
-        if (!w) { if (!PyErr_Occurred()) PyErr_NoMemory(); return -1; }
-        return nb_append_list(nb->wiring, w);
+        if (!w) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            rc = -1; goto done;
+        }
+        rc = nb_append_list(nb->wiring, w);
+        goto done;
     }
     for (size_t i = 0; i + 1 < np; i++) {
         if (tv->v[i + 1].is_vpt) {
@@ -1288,7 +1368,7 @@ static int nb_emit_regular(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv,
             int uses_star = memchr(tail, '*', tail_len) != NULL;
             size_t cap = 256 + fi->layer_len + nb->net_name_len + shown;
             char *tmp = (char *)malloc(cap);
-            if (!tmp) { Py_DECREF(rule); return pymem(c); }
+            if (!tmp) { pymem(c); rc = -1; goto done; }
             int nw = snprintf(tmp, cap,
                 "NOTE: non-orthogonal segment on %.*s in net %.*s: (%lld %lld) -> (%lld %lld)%s from: %.*s",
                 (int)fi->layer_len, fi->layer,
@@ -1298,20 +1378,24 @@ static int nb_emit_regular(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv,
                 (int)shown, tail);
             PyObject *msg = (nw >= 0) ? mk_str(tmp, (size_t)nw) : NULL;
             free(tmp);
-            if (!msg) { Py_DECREF(rule); return -1; }
+            if (!msg) { rc = -1; goto done; }
             PyObject *pres = PyObject_CallFunctionObjArgs(c->puts, msg, NULL);
             Py_DECREF(msg);
-            if (!pres) { Py_DECREF(rule); return -1; }
+            if (!pres) { rc = -1; goto done; }
             Py_DECREF(pres);
         }
         const ViaName *via = via_get(tv, i);
-        PyObject *w = make_wire(fi->layer, fi->layer_len, rule,
-                                a->x, a->y, b->x, b->y, via);
-        if (!w) { Py_DECREF(rule); if (!PyErr_Occurred()) PyErr_NoMemory(); return -1; }
-        if (nb_append_list(nb->wiring, w) < 0) { Py_DECREF(rule); return -1; }
+        PyObject *w = make_wire(lay, rule, a->x, a->y, b->x, b->y, via);
+        if (!w) {
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            rc = -1; goto done;
+        }
+        if (nb_append_list(nb->wiring, w) < 0) { rc = -1; goto done; }
     }
+done:
     Py_DECREF(rule);
-    return 0;
+    Py_DECREF(lay);
+    return rc;
 }
 
 /* Parse one net statement (already joined C string). */
@@ -1460,6 +1544,7 @@ static int parse_net_statement(Ctx *c, const char *stmt, size_t n, int special) 
                 if (r > vs && in_list(stmt + vs, r - vs, USE_LIST)) {
                     Py_CLEAR(nb.use);
                     nb.use = mk_str(stmt + vs, r - vs);
+                    if (!nb.use) goto fail_net;
                     nb.has_use = 1;
                     break;
                 }
@@ -1585,7 +1670,7 @@ fail_net:
     return -1;
 }
 
-/* ---------------- statement reader ---------------- */
+/* ---------------- 7. statement reader ---------------- */
 
 static int read_statement(Ctx *c, Line first, Buf *out, Line *next_line) {
     out->data = NULL; out->len = out->cap = 0;
@@ -1622,7 +1707,7 @@ static int read_statement(Ctx *c, Line first, Buf *out, Line *next_line) {
     }
 }
 
-/* ---------------- section helpers ---------------- */
+/* ---------------- 8. section helpers and handlers ---------------- */
 
 static int parse_design_line(Ctx *c, Line line) {
     size_t p = 6; /* DESIGN */
@@ -1851,13 +1936,16 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
     if (p == rs) return unsup(c, "NDR rule name");
     size_t rlen = p - rs;
     PyObject *rname = mk_str(s + rs, rlen);
+    PyObject *rule = NULL;
+    PyObject *layers = NULL;
+    PyObject *unparsed = NULL;
+    PyObject *lo = NULL;
     if (!rname) return -1;
-    PyObject *rule = PyObject_CallFunctionObjArgs(Class_DefNdrRule, rname, NULL);
-    Py_DECREF(rname);
-    if (!rule) return -1;
-    PyObject *layers = PyDict_New();
-    PyObject *unparsed = PyList_New(0);
-    if (!layers || !unparsed) { Py_XDECREF(layers); Py_XDECREF(unparsed); Py_DECREF(rule); return -1; }
+    rule = PyObject_CallFunctionObjArgs(Class_DefNdrRule, rname, NULL);
+    if (!rule) goto fail;
+    layers = PyDict_New();
+    unparsed = PyList_New(0);
+    if (!layers || !unparsed) goto fail;
     int hardspacing = 0;
     /* Has HARDSPACING? search + HARDSPACING\b */
     for (size_t i = 0; i < n; i++) {
@@ -1894,10 +1982,10 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
         if (!(q + 5 <= n && memcmp(s + q, "LAYER", 5) == 0 &&
               (q + 5 == n || is_ws((unsigned char)s[q + 5])))) continue;
         q += 5;
-        if (!(q < n && is_ws((unsigned char)s[q]))) return unsup(c, "NDR LAYER ws");
+        if (!(q < n && is_ws((unsigned char)s[q]))) { unsup(c, "NDR LAYER ws"); goto fail; }
         while (q < n && is_ws((unsigned char)s[q])) q++;
         const char *ly; size_t lylen;
-        if (!parse_wire_layer(s, n, &q, &ly, &lylen)) return unsup(c, "NDR layer name");
+        if (!parse_wire_layer(s, n, &q, &ly, &lylen)) { unsup(c, "NDR layer name"); goto fail; }
         size_t body_s = q;
         size_t body_e = n;
         /* find next clause starting '+' followed by keyword list */
@@ -1916,7 +2004,7 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
         }
         PyObject *lname = mk_str(ly, lylen);
         if (!lname) goto fail;
-        PyObject *lo = PyObject_CallFunctionObjArgs(Class_DefNdrLayer, lname, NULL);
+        lo = PyObject_CallFunctionObjArgs(Class_DefNdrLayer, lname, NULL);
         Py_DECREF(lname);
         if (!lo) goto fail;
         /* fields within body: DIAGWIDTH|SPACING|WIREEXT|WIDTH\s+value */
@@ -1946,7 +2034,7 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
                         if (has_digits) {
                             size_t vl = vp - vs;
                             char tmp[64];
-                            if (vl >= sizeof(tmp)) return unsup(c, "NDR value too long");
+                            if (vl >= sizeof(tmp)) { unsup(c, "NDR value too long"); goto fail; }
                             memcpy(tmp, s + vs, vl); tmp[vl] = '\0';
                             PyObject *val;
                             if (has_dot) {
@@ -1957,13 +2045,13 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
                                     val = PyFloat_FromDouble(dv);
                             } else {
                                 int64_t iv = 0;
-                                if (!parse_int_slice(tmp, vl, &iv)) return unsup(c, "NDR int");
+                                if (!parse_int_slice(tmp, vl, &iv)) { unsup(c, "NDR int"); goto fail; }
                                 val = mk_int(iv);
                             }
-                            if (!val) return -1;
+                            if (!val) goto fail;
                             int rc = PyObject_SetAttrString(lo, attrs[f], val);
                             Py_DECREF(val);
-                            if (rc < 0) { Py_DECREF(lo); goto fail; }
+                            if (rc < 0) goto fail;
                             bp = vp;
                             matched = 1;
                             break;
@@ -1974,19 +2062,20 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
             if (!matched) break;
         }
         PyObject *lkey = mk_str(ly, lylen);
-        if (!lkey) { Py_DECREF(lo); goto fail; }
-        if (PyDict_SetItem(layers, lkey, lo) < 0) { Py_DECREF(lkey); Py_DECREF(lo); goto fail; }
-        Py_DECREF(lkey); Py_DECREF(lo);
+        if (!lkey) goto fail;
+        if (PyDict_SetItem(layers, lkey, lo) < 0) { Py_DECREF(lkey); goto fail; }
+        Py_DECREF(lkey);
+        Py_CLEAR(lo);
         i = (body_e > q ? body_e - 1 : q);
     }
     if (PyDict_Size(layers) == 0) {
         PyObject *msg = PyUnicode_FromFormat(
             "WARNING: non-default rule %R names no readable layer; nets using it fall back to the layer defaults",
             rname);
-        if (!msg) { Py_DECREF(layers); Py_DECREF(unparsed); Py_DECREF(rule); return -1; }
+        if (!msg) goto fail;
         PyObject *pres = PyObject_CallFunctionObjArgs(c->puts, msg, NULL);
         Py_DECREF(msg);
-        if (!pres) { Py_DECREF(layers); Py_DECREF(unparsed); Py_DECREF(rule); return -1; }
+        if (!pres) goto fail;
         Py_DECREF(pres);
         /* keep the empty rule, as the baseline does */
     }
@@ -2002,14 +2091,15 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
         if (PyDict_SetItem(c->ndrs, rn, rule) < 0) { Py_DECREF(rn); goto fail; }
         Py_DECREF(rn);
     }
-    Py_DECREF(layers); Py_DECREF(unparsed); Py_DECREF(rule);
+    Py_DECREF(rname); Py_DECREF(layers); Py_DECREF(unparsed); Py_DECREF(rule);
     return 0;
 fail:
-    Py_XDECREF(layers); Py_XDECREF(unparsed); Py_XDECREF(rule);
+    Py_XDECREF(lo);
+    Py_XDECREF(rname); Py_XDECREF(layers); Py_XDECREF(unparsed); Py_XDECREF(rule);
     return -1;
 }
 
-/* ---------------- section handlers ---------------- */
+/* ---------------- 8b. NDR/components/pins/net section handlers ---------------- */
 
 static int skip_property_section(Ctx *c, Line line) {
     Line cur = line;
@@ -2451,7 +2541,7 @@ static int extract_pins(Ctx *c, Line header) {
     return 0;
 }
 
-/* ---------------- main parser ---------------- */
+/* ---------------- 9. main parser loop and entry point ---------------- */
 
 static int parse_net_section(Ctx *c, Line header, int special) {
     /* declared count = first digit run anywhere in header */
@@ -2569,7 +2659,7 @@ static int extract_blockages(Ctx *c, Line header) {
                 PyObject *lay = mk_str(st + ls, ll);
                 PyObject *sh = mk_str(shape, shl);
                 PyObject *blk = (lay && sh) ? PyObject_CallFunctionObjArgs(Class_DefBlockage, lay, sh, pts, NULL) : NULL;
-                Py_DECREF(lay); Py_DECREF(sh); Py_DECREF(pts);
+                Py_XDECREF(lay); Py_XDECREF(sh); Py_DECREF(pts);
                 if (!blk) { buf_free(&content); return -1; }
                 int rc = PyList_Append(c->blockages, blk);
                 Py_DECREF(blk);
@@ -2601,18 +2691,34 @@ static PyObject *py_parse_chunks(PyObject *self, PyObject *args) {
     int ignore_phy, ignore_filler;
     PyObject *component_sink, *net_sink, *puts, *cancel, *heartbeat_cb;
     double heartbeat_seconds;
-    if (!PyArg_ParseTuple(args, "OppppppppOOOOOd",
+    int lines_mode = 0;
+    if (!PyArg_ParseTuple(args, "OppppppppOOOOOd|p",
                           &chunks_obj, &skip_comp, &parse_pin, &parse_blockage,
                           &parse_net, &parse_specialnet, &parse_ndr,
                           &ignore_phy, &ignore_filler,
                           &component_sink, &net_sink, &puts, &cancel,
-                          &heartbeat_cb, &heartbeat_seconds))
+                          &heartbeat_cb, &heartbeat_seconds, &lines_mode))
         return NULL;
-    PyObject *chunk_iter = PyObject_GetIter(chunks_obj);
-    if (!chunk_iter) return NULL;
+    PyObject *chunk_iter = NULL;
+    if (lines_mode) {
+        if (!PyList_Check(chunks_obj) && !PyTuple_Check(chunks_obj)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "lines mode expects a list or tuple of str lines");
+            return NULL;
+        }
+    } else {
+        chunk_iter = PyObject_GetIter(chunks_obj);
+        if (!chunk_iter) return NULL;
+    }
     Ctx c;
     memset(&c, 0, sizeof(c));
     c.chunk_iter = chunk_iter;
+    if (lines_mode) {
+        c.lines_mode = 1;
+        c.line_seq = Py_NewRef(chunks_obj);
+        c.line_total = PyList_Check(chunks_obj)
+            ? PyList_GET_SIZE(chunks_obj) : PyTuple_GET_SIZE(chunks_obj);
+    }
     c.db_unit = 2000;
     c.declared_nets = -1;
     c.declared_special_nets = -1;
@@ -2746,7 +2852,8 @@ done:
             c.declared_special_nets >= 0 ? PyLong_FromLongLong(c.declared_special_nets) : Py_NewRef(Py_None));
         rc |= dict_set_steal(res, "ended_at_last_type", PyBool_FromLong(c.ended_at_last_type));
         if (rc != 0) { Py_DECREF(res); goto fail; }
-        Py_CLEAR(c.chunk_iter); buf_free(&c.inbuf); buf_free(&c.linebuf);
+        Py_CLEAR(c.chunk_iter); Py_CLEAR(c.line_seq);
+        buf_free(&c.inbuf); buf_free(&c.linebuf);
         Py_DECREF(c.components); Py_DECREF(c.nets); Py_DECREF(c.pins); Py_DECREF(c.ndrs);
         Py_DECREF(c.blockages); Py_DECREF(c.tracks); Py_DECREF(c.die_area);
         Py_DECREF(c.shape); Py_DECREF(c.layers_used); Py_DECREF(c.design_name);
@@ -2755,7 +2862,7 @@ done:
     }
 
 fail:
-    Py_CLEAR(c.chunk_iter);
+    Py_CLEAR(c.chunk_iter); Py_CLEAR(c.line_seq);
     buf_free(&c.inbuf); buf_free(&c.linebuf);
     Py_XDECREF(c.components); Py_XDECREF(c.nets); Py_XDECREF(c.pins); Py_XDECREF(c.ndrs);
     Py_XDECREF(c.blockages); Py_XDECREF(c.tracks); Py_XDECREF(c.die_area);
@@ -2801,7 +2908,10 @@ PyMODINIT_FUNC PyInit__def_parser_c(void) {
     LOAD("vlsi_viewer.parsers.DEF.defSPolygon", "DefSPolygon", Class_DefSPolygon);
 #undef LOAD
     Str_default = PyUnicode_FromString("default");
-    if (!Str_default) { Py_DECREF(m); return NULL; }
+    Str_PATH = PyUnicode_FromString("PATH");
+    Str_RECT = PyUnicode_FromString("RECT");
+    Str_POLYGON = PyUnicode_FromString("POLYGON");
+    if (!Str_default || !Str_PATH || !Str_RECT || !Str_POLYGON) { Py_DECREF(m); return NULL; }
     if (PyModule_AddStringConstant(m, "protocol_version", "1") < 0) {
         Py_DECREF(m); return NULL;
     }
