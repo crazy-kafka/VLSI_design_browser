@@ -248,7 +248,12 @@ def _is_filler(comp_name, model_name, source, cells=None) -> bool:
     return bool(attrs.get("is_physical_only"))
 
 
-def instance_info_from_def(def_path, top=None, cells=None) -> dict:
+def _other_parser(def_parser):
+    from .DEF.cparser import parser_class
+    return parser_class(def_parser)
+
+
+def instance_info_from_def(def_path, top=None, cells=None, def_parser="python") -> dict:
     """``instance_info.json`` data from one DEF (placement).
 
     ``top`` overrides the DEF ``DESIGN`` name. Coordinates are converted from DEF
@@ -262,8 +267,13 @@ def instance_info_from_def(def_path, top=None, cells=None) -> dict:
 
     DEF carries no power data, so ``leakage_power``/``dynamic_power`` are left out and
     the loader defaults them to 0.0 - the leakage and dynamic heat maps come out empty.
+
+    ``def_parser`` selects the DEF parser backend: ``"python"`` (default, pure Python) or
+    ``"c"`` (beta CPython C extension, built with ``deploy_def_c_ext.py``).
     """
     from .DEF import DefParser
+
+    parser_cls = DefParser if def_parser == "python" else _other_parser(def_parser)
 
     instances = {}
     counts = [0, 0, 0]          # parsed components, dropped filler, skipped unplaced
@@ -285,7 +295,7 @@ def instance_info_from_def(def_path, top=None, cells=None) -> dict:
             "orient": orient,
         }
 
-    parser = DefParser(def_path, component_sink=sink)
+    parser = parser_cls(def_path, component_sink=sink)
     db_unit = parser.dbUnit()
     head = _read_head(def_path)
     if not re.search(r"UNITS\s+DISTANCE\s+MICRONS", head):

@@ -32,6 +32,9 @@ density on the other.
 - Python 3.9+
 - pandas, numpy, PyQt5
 - shapely (exact contour geometry)
+- Optional for the beta C DEF parser: a C compiler for your platform plus Python 3.9+
+  headers (ship with the official Windows installer; on Linux install `python3.9-dev` or
+  use an interpreter that includes `Python.h`)
 
 ```bash
 pip install -r requirements.txt
@@ -183,8 +186,8 @@ overrides the second design's name for `verilog`/`def` compare runs.
 |---|---|---|
 | `json` | `--cell_info`, `--block_info`, `--compare_block_info` | compare, `--physical_mode`; `--cache-dir`, `--force` |
 | `verilog` | `--verilog`, `--lef`, `--top`, `--compare_verilog`, `--compare_top`, `--out`, `--json` | compare only |
-| `def` | `--def`, `--lef`, `--top`, `--compare_def`, `--compare_top`, `--out`, `--json` | compare, `--physical_mode` |
-| `metal` | `--def`, `--lef`, `--tech-lef`, `--top` | `--grid-size`, `--min-layer`, `--max-layer`, `--macro-block-layers`, `--min-segment-length`, `--jobs`, `--profile`, `--dump-db`, `--db`, `--dump-only` |
+| `def` | `--def`, `--lef`, `--top`, `--compare_def`, `--compare_top`, `--out`, `--json` | compare, `--physical_mode`; `--def-parser {python,c}` |
+| `metal` | `--def`, `--lef`, `--tech-lef`, `--top` | `--grid-size`, `--min-layer`, `--max-layer`, `--macro-block-layers`, `--min-segment-length`, `--jobs`, `--profile`, `--dump-db`, `--db`, `--dump-only`; `--def-parser {python,c}` |
 
 `--verbose` is accepted by all four subcommands. `--min-instances` and `--include-macros`
 apply to the tree flows (`json`, `verilog`, `def`). `--cache-dir` and `--force` are
@@ -211,6 +214,34 @@ each worker re-reads and re-decompresses the whole DEF, so match `N` to the core
 were allocated (a small DEF is parsed in one process). A giant statement (for example a
 power net) is atomic in one worker and can cap the speedup. `--profile` prints where a
 build's time went.
+
+**Beta C DEF parser.** The pure-Python DEF parser remains the default. An optional
+CPython C extension can be built on demand with one portable script (Python 3.9 + a C
+compiler; no network or extra packages):
+
+```bash
+python deploy_def_c_ext.py                 # setuptools/distutils compiler (MSVC, gcc, clang)
+python deploy_def_c_ext.py --cc "gcc"     # or a direct gcc/clang/zig-style driver
+```
+
+Use the same Python interpreter that will run the viewer (the extension is ABI-specific; on
+CentOS 7 use `python3.9`, and build separately for 3.12 if that interpreter runs the tool).
+The script checks `Python.h`, builds the version-tagged `.so`/`.pyd` in place and smoke-imports
+it; see [PARSERS.md](PARSERS.md#optional-c-parser-beta) for Linux/CentOS and compiler fallback
+instructions.
+
+Then opt in per run with `--def-parser c` on `def` or `metal` (e.g.
+`python main.py metal --def chip.def ... --def-parser c --jobs 8`) or through the
+Python APIs (`instance_info_from_def(..., def_parser="c")`,
+`parse_def(..., def_parser="c")`, `build_metal(..., def_parser="c")`). With
+`--jobs > 1` each worker process uses the selected parser; the extension does not add
+internal threads, so process-level jobs remain the multi-core mechanism. The C path
+streams bounded input chunks, stops at `END COMPONENTS` in component-only modes, and
+reuses the existing Python object model and streaming sinks. Requesting `--def-parser c`
+without building the extension is an error; unsupported syntax falls back to the
+pure-Python parser when no output has been emitted yet (otherwise the beta path raises an
+error instead of double-emitting callbacks). See [PARSERS.md](PARSERS.md) for the
+parser-level API and limitations.
 
 ## Input format
 
@@ -755,6 +786,10 @@ generated JSON round-tripping, CLI parsing, quickstart shortcuts, and the metal
 metric/db/parallel/CLI/GUI suites. Metal and GUI tests build the sample map with
 module-scoped fixtures (so the build happens once per module, not once per test); the
 metal-metric tests use tiny synthetic DEF/LEF fixtures.
+
+The optional C-parser tests (`tests/test_def_c_parser.py`) run when the extension has been built
+with `deploy_def_c_ext.py` and skip cleanly otherwise; the default suite always exercises the
+pure-Python path.
 
 **One known problem with `-n`:** a worker hosting `tests/test_metal_gui.py` *after*
 another GUI module can die silently (no traceback or failed assertion, just a lost

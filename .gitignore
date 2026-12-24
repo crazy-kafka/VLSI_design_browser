@@ -1,3 +1,9 @@
 .pytest_cache
 .vlsi_cache
 __pycache__
+*.pyd
+*.so
+*.pdb
+*.lib
+build/
+*.egg-info/

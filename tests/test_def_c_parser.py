@@ -1,0 +1,320 @@
+"""Opt-in CPython C-extension DEF parser (beta) parity and integration tests.
+
+Skipped cleanly when the extension has not been built in this checkout
+(``python deploy_def_c_ext.py``).  The default pure-Python paths are covered by the
+existing DEF/metal test suites.
+"""
+import contextlib
+import gzip
+import inspect
+import io
+import re
+
+import numpy as np
+import pytest
+
+from vlsi_viewer.parsers.DEF import cparser
+from vlsi_viewer.parsers.DEF.compiledRe import CompiledRe
+from vlsi_viewer.parsers.DEF.defParser import DefParser
+
+pytestmark = pytest.mark.skipif(
+    not cparser.is_available(),
+    reason="C DEF parser extension is not built; run python deploy_def_c_ext.py")
+
+ALL = dict(parse_net=True, parse_specialnet=True, parse_ndr=True,
+           parse_pin=True, parse_blockage=True)
+
+EDGE = """\
+VERSION 5.8 ;
+DESIGN edge ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+TRACKS X 0 DO 10 STEP 100 MASK 1 SAMEMASK LAYER M1 M2 ;
+NONDEFAULTRULES 1 ;
+- RULE_A
+  + LAYER M1 WIDTH 100 SPACING 200 DIAGWIDTH 50 WIREEXT 10
+  + LAYER M2 WIDTH 120
+  ;
+END NONDEFAULTRULES
+COMPONENTS 4 ;
+- u1 INV_X1 + PLACED ( 100 200 ) N ;
+  - u2 BUF_X1 + SOURCE DIST + FIXED ( 300 400 ) FS ;
+- u3 FILL_8 + SOURCE DIST + COVER ( 500 600 ) W ;
+- u4 DCAP_4 + UNPLACED ;
+END COMPONENTS
+PINS 1 ;
+- p1 + NET n1 + DIRECTION INPUT + USE SIGNAL + LAYER M1 ( -10 -10 ) ( 10 10 ) + PLACED ( 100 100 ) N ;
+END PINS
+BLOCKAGES 1 ;
+- LAYER M1 RECT ( 100 100 ) ( 300 200 ) ;
+END BLOCKAGES
+SPECIALNETS 2 ;
+- VDD ( * VDD ) + USE POWER
+  + RECT M2 ( 0 0 ) ( 300 200 )
+  + POLYGON M3 ( 0 0 ) ( 100 0 ) ( 100 100 ) ( 0 100 )
+  + VIA via1 N ( 500 600 ) ( 700 800 )
+  + ROUTED M4 100 + SHAPE RING ( 0 0 ) ( 1000 0 ) ( * * ) ;
+- VSS ( * VSS ) + USE GROUND
+  + ROUTED M1 10 ( 0 0 ) VIRTUAL ( 100 0 ) ( 100 100 )
+  NEW M2 20 ( 200 200 ) RECT ( 10 20 30 40 ) ( 300 300 ) ;
+END SPECIALNETS
+NETS 3 ;
+- n1 ( u1 A ) ( u2 Z ) + NONDEFAULTRULE RULE_A
+  + ROUTED M1 ( 0 0 ) ( 100 0 ) ( 100 100 ) ;
+- n2 ( u1 Z ) ( u2 A ) + USE CLOCK
+  + ROUTED M2 ( -100 200 ) VIA1 N ( 300 200 ) ( * 400 )
+  NEW M1 ( 300 400 ) VIRTUAL ( 400 400 ) ( * 500 ) ;
+- n3 ( u2 Z ) + ROUTED M1 ( 0 0 ) ( 100 0 ) RECT ( 10 20 30 40 ) ( 200 0 ) ;
+END NETS
+END DESIGN
+"""
+
+
+def _quiet(fn, *args, **kwargs):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*args, **kwargs)
+
+
+def _state(p):
+    return {
+        "design": p.designName,
+        "db": p.dbUnit(),
+        "area": list(p.getDieArea()),
+        "shape": list(p.shape()),
+        "width": p.getWidth(),
+        "height": p.getHeight(),
+        "tracks": [(t.layer_name, t.direction, t.offset, t.step, t.mask, t.num_tracks)
+                   for t in p.getTracks()],
+        "ndrs": {k: (v.rule_name, v.hardspacing,
+                     {ln: (l.width, l.spacing, l.diagwidth, l.wireext)
+                      for ln, l in v.layers.items()},
+                     list(v.unparsed))
+                 for k, v in p.getNdrRules().items()},
+        "components": [(c.comp_name, c.model_name, c.source, c.pstatus,
+                        c.pos_x, c.pos_y, c.orient)
+                       for c in p.getAllComponents()],
+        "pins": [(x.pin_name, x.direction, x.layer, x.pstatus,
+                  x.pos_x, x.pos_y, x.orient) for x in p.getAllPins()],
+        "blockages": [(b.layer_name, b.shape_type, list(b.pts))
+                      for b in p.getBlockages()],
+        "nets": [(n.net_name, list(n.connect_pins), n.is_special, n.use,
+                  n.via_points, dict(n.via_points_by_layer), n.virtual_points,
+                  list(n.rects),
+                  [(w.layer_name, w.rule, w.from_pt, w.to_pt, w.via, w.via_orient)
+                   for w in n.wiring],
+                  [(s.layer_name, s.width, s.x0, s.y0, s.e0, s.x1, s.y1, s.e1,
+                    s.via, s.via_orient, s.shape) for s in n.swiring],
+                  [(q.layer_name, list(q.pts)) for q in n.polygons])
+                 for n in p.getAllNets()],
+        "stats": p.getStats(),
+        "n_nets": p.n_nets,
+        "n_special_nets": p.n_special_nets,
+        "declared_nets": p.declared_nets,
+        "declared_special_nets": p.declared_special_nets,
+    }
+
+
+def _params(cls):
+    return [(name, p.default, p.kind) for name, p in
+            inspect.signature(cls.__init__).parameters.items()]
+
+
+def test_public_api_matches_pure_python_class():
+    assert _params(cparser.CDefParser) == _params(DefParser)
+    expected = {n for n in dir(DefParser)
+                if not n.startswith("_") and callable(getattr(DefParser, n, None))}
+    got = {n for n in dir(cparser.CDefParser)
+           if not n.startswith("_") and callable(getattr(cparser.CDefParser, n, None))}
+    assert got == expected
+    assert cparser.parser_class("python") is DefParser
+    assert cparser.parser_class("c") is cparser.CDefParser
+    with pytest.raises(ValueError):
+        cparser.parser_class("unknown")
+
+
+@pytest.mark.parametrize("path, options", [
+    ("sample_data/eda/core.def", {}),
+    ("sample_data/metal/sub.def", ALL),
+    ("sample_data/real/nangate45/gcd_nangate45.def", ALL),
+])
+def test_c_parser_matches_python_on_committed_samples(path, options):
+    cparser.reset_stats()
+    base = _quiet(DefParser, path, **options)
+    got = _quiet(cparser.CDefParser, path, **options)
+    assert got.backend_used == "c"
+    assert cparser.get_stats()["fallbacks"] == 0
+    assert _state(got) == _state(base)
+
+
+def test_c_parser_matches_python_for_gz_lines_and_tiny_chunks(tmp_path, monkeypatch):
+    text = EDGE
+    path = tmp_path / "edge.def"
+    path.write_text(text)
+    gz = tmp_path / "edge.def.gz"
+    with gzip.open(gz, "wb") as fh:
+        fh.write(text.encode("utf-8"))
+    lines = text.splitlines(True)
+    # Force every chunk boundary to split lines and statements.
+    monkeypatch.setattr(cparser, "_CHUNK_CHARS", 11)
+    monkeypatch.setattr(cparser, "_CHUNK_BYTES", 7)
+    monkeypatch.setattr(cparser, "_LINES_CHUNK_LINES", 2)
+    base_state = _state(_quiet(DefParser, str(path), **ALL))
+    for target, kwargs in ((path, {}), (gz, {}), (path, {"lines": lines})):
+        got = _quiet(cparser.CDefParser, str(target), **ALL, **kwargs)
+        assert got.backend_used == "c"
+        assert _state(got) == base_state
+
+
+def test_c_parser_callbacks_filters_and_skip_components(tmp_path):
+    path = tmp_path / "filters.def"
+    path.write_text(EDGE)
+
+    def collect(backend):
+        calls = []
+        cls = DefParser if backend == "python" else cparser.CDefParser
+        with contextlib.redirect_stdout(io.StringIO()):
+            old_phy = cls.IGNORE_PHY
+            old_fill = cls.IGNORE_FILLER
+            cls.IGNORE_PHY = True
+            cls.IGNORE_FILLER = True
+            try:
+                parser = cls(str(path), component_sink=lambda *a: calls.append(a))
+            finally:
+                cls.IGNORE_PHY = old_phy
+                cls.IGNORE_FILLER = old_fill
+        return calls, parser
+
+    py_calls, _ = collect("python")
+    c_calls, c_parser = collect("c")
+    assert c_parser.backend_used == "c"
+    assert c_calls == py_calls
+
+    def net_calls(backend):
+        seen = []
+        cls = DefParser if backend == "python" else cparser.CDefParser
+        with contextlib.redirect_stdout(io.StringIO()):
+            cls(str(path), parse_net=True, parse_specialnet=True, parse_ndr=True,
+                skip_comp=True, sink=lambda net, dbu, ndrs: seen.append(
+                    (net.net_name, net.is_special, net.use, list(net.connect_pins),
+                     len(net.wiring), len(net.swiring), len(net.polygons),
+                     sorted(net.via_points_by_layer.items()))))
+        return seen
+
+    assert net_calls("c") == net_calls("python")
+
+
+def test_convert_routing_and_metal_accept_def_parser(tmp_path):
+    from vlsi_viewer.metal import SCOPE_ALL, build_metal
+    from vlsi_viewer.parsers.convert import instance_info_from_def
+    from vlsi_viewer.parsers.routing import TechRouting, parse_def
+
+    for path in ("sample_data/eda/core.def", "sample_data/metal/sub.def"):
+        assert (_quiet(instance_info_from_def, path, def_parser="c")
+                == _quiet(instance_info_from_def, path, def_parser="python"))
+
+    tech = _quiet(TechRouting.read, ["sample_data/metal/tech.lef"])
+    class Sink:
+        def __init__(self):
+            self.rects = 0
+            self.diagonals = 0
+            self.polygons = 0
+        def add_rects(self, *args):
+            self.rects += len(args[-1])
+        def add_diagonal(self, *args):
+            self.diagonals += 1
+        def add_polygon(self, *args):
+            self.polygons += 1
+
+    def routing_state(backend):
+        sink = Sink()
+        from vlsi_viewer.parsers.routing import ShapeStream
+        stream = ShapeStream(tech, sink)
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = parse_def("sample_data/real/nangate45/gcd_nangate45.def",
+                          stream=stream, skip_components=True, def_parser=backend)
+        stream.flush()
+        return (r.design_name, r.db_unit, r.boundary, r.stats,
+                sink.rects, sink.diagonals, sink.polygons)
+
+    assert routing_state("c") == routing_state("python")
+
+    def metal_state(backend):
+        with contextlib.redirect_stdout(io.StringIO()):
+            data = build_metal(
+                ["sample_data/metal/top.def", "sample_data/metal/sub.def"],
+                ["sample_data/metal/cells.lef"], ["sample_data/metal/tech.lef"],
+                grid_size=10.0, def_parser=backend)
+        data.set_scope(SCOPE_ALL)
+        layers = [layer.name for layer in data.layers]
+        return (data.totals, data.stats,
+                np.asarray(data.heat(data.group_kind(layers)), dtype=np.float64))
+
+    py_totals, py_stats, py_heat = metal_state("python")
+    c_totals, c_stats, c_heat = metal_state("c")
+    assert c_totals == py_totals
+    assert c_stats == py_stats
+    assert np.allclose(c_heat, py_heat, rtol=1e-6, atol=1e-6)
+
+
+def test_c_parser_works_in_metal_jobs_workers(monkeypatch):
+    from vlsi_viewer import parallel
+    from vlsi_viewer.metal import SCOPE_ALL, build_metal
+
+    monkeypatch.setattr(parallel, "BYTES_PER_WORKER", 0)
+    monkeypatch.setattr(parallel, "DEFAULT_CHUNK_STATEMENTS", 250)
+
+    def build(backend):
+        with contextlib.redirect_stdout(io.StringIO()):
+            data = build_metal(
+                ["sample_data/metal/sub.def"], ["sample_data/metal/cells.lef"],
+                ["sample_data/metal/tech.lef"], grid_size=10.0, jobs=2,
+                def_parser=backend)
+        data.set_scope(SCOPE_ALL)
+        layers = [layer.name for layer in data.layers]
+        return data.totals, data.stats, np.asarray(data.heat(data.group_kind(layers)),
+                                                   dtype=np.float64)
+
+    py_totals, py_stats, py_heat = build("python")
+    c_totals, c_stats, c_heat = build("c")
+    assert c_totals == py_totals
+    assert c_stats == py_stats
+    assert np.allclose(c_heat, py_heat, rtol=1e-6, atol=1e-6)
+
+
+def test_c_parser_falls_back_safely_on_swapped_regex(tmp_path):
+    path = tmp_path / "edge.def"
+    path.write_text(EDGE)
+    previous = CompiledRe.re_wire_token
+    swapped = re.compile("(?:" + previous.pattern + ")")
+    try:
+        CompiledRe.re_wire_token = swapped
+        cparser.reset_stats()
+        got = _quiet(cparser.CDefParser, str(path), **ALL)
+        assert got.backend_used == "python_fallback"
+        assert cparser.get_stats()["fallbacks"] == 1
+        assert _state(got) == _state(_quiet(DefParser, str(path), **ALL))
+    finally:
+        CompiledRe.re_wire_token = previous
+
+
+def test_fallback_is_refused_after_callbacks_have_emitted(tmp_path, monkeypatch):
+    path = tmp_path / "nonascii.def"
+    path.write_text(
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
+        "- u1 C1 + PLACED ( 0 0 ) N ;\n"
+        "# padding " + "x" * 120 + "\n"
+        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+    monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
+    sink = []
+    with pytest.raises(RuntimeError, match="def_parser='python'"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cparser.CDefParser(str(path), component_sink=lambda *a: sink.append(a))
+    assert len(sink) == 1                    # emitted once, not duplicated by a fallback
+
+
+def test_missing_extension_reports_build_hint(monkeypatch, tmp_path):
+    monkeypatch.setattr(cparser, "_EXT", None)
+    monkeypatch.setattr(cparser, "_EXT_ERROR", ImportError("simulated missing extension"))
+    with pytest.raises(RuntimeError, match="deploy_def_c_ext.py"):
+        cparser.parser_class("c")

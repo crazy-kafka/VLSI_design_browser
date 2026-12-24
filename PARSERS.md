@@ -127,6 +127,69 @@ extent), `polygons` (`DefSPolygon`, whole `+ POLYGON` rings — `swiring` holds 
 whose geometry nothing reads, and on a chip-level DEF they are most of the shapes), plus
 `n_virtual`.
 
+### Optional C parser (beta)
+
+The pure-Python `DefParser` above is the default and is unchanged. A CPython C extension
+provides the same public parser interface for large routed DEFs; it is opt-in and built
+locally with Python 3.9 headers plus a C compiler:
+
+```bash
+python deploy_def_c_ext.py                  # setuptools/distutils compiler discovery
+python deploy_def_c_ext.py --cc "gcc"      # or any gcc/clang/zig-style C99 driver
+```
+
+The script checks for `Python.h`, compiles `vlsi_viewer/parsers/DEF/_def_parser_c.c` into
+the package directory, and smoke-imports the result. Build artifacts (`*.pyd`, `*.so`) are
+ignored by git and must be rebuilt per platform/CPython ABI. On Linux, install
+`python3.9-dev` (or use an interpreter whose include directory has `Python.h`) and a C
+compiler; on Windows use MSVC Build Tools with `cl.exe` on `PATH`/discoverable by setuptools,
+or pass a MinGW/zig driver via `--cc` (e.g. `--cc "zig cc -target x86_64-windows-gnu"`).
+
+**CentOS 7 / Linux deployment.** Run the script with the exact interpreter that launches the
+viewer (a venv/custom prefix is fine; `Python.h` must be in that interpreter's
+`sysconfig.get_path("include")`):
+
+```bash
+python3.9 deploy_def_c_ext.py
+# If setuptools/distutils discovery fails, call the compiler explicitly:
+python3.9 deploy_def_c_ext.py --cc gcc
+# Older CentOS 7 GCC can use a devtoolset compiler:
+source /opt/rh/devtoolset-9/enable
+python3.9 deploy_def_c_ext.py --cc gcc
+# ...or point at it directly: --cc /opt/rh/devtoolset-9/root/usr/bin/gcc
+```
+
+The script writes the version-tagged extension (for example
+`_def_parser_c.cpython-39-x86_64-linux-gnu.so`) beside the C source and smoke-imports it.
+The package directory must be writable (or build in a writable checkout and copy the `.so`
+there). If both Python 3.9 and Python 3.12 are installed, each is a separate ABI: build and
+verify separately with the interpreter that will run the viewer (`python3.9 ...` and
+`python3.12 ...`); do not mix artifacts. The implementation has been tested under Python
+3.9; if Python 3.12 is used, verify its build/smoke import before enabling
+`--def-parser c`.
+
+Python callers opt in explicitly; the default stays pure Python:
+
+```python
+from vlsi_viewer.parsers.DEF.cparser import CDefParser, parser_class
+from vlsi_viewer.parsers.convert import instance_info_from_def
+from vlsi_viewer.parsers.routing import parse_def
+
+p = CDefParser("chip.def", parse_net=True, parse_specialnet=True, parse_ndr=True)
+block = instance_info_from_def("chip.def", def_parser="c")
+routing = parse_def("chip.def", def_parser="c")
+```
+
+The CLI exposes the same switch as `--def-parser {python,c}` on the `def` and `metal`
+subcommands; `build_metal(..., def_parser="c")` and `parse_parallel`/`parse_chunk` forward
+it to `--jobs` worker processes. The C parser consumes bounded text chunks through the
+same file / `.gz` / `lines=` inputs as `DefParser`, preserves the streaming sink and
+progress/cancel contracts, and raises `RuntimeError` if selected without a built
+extension. Unsupported syntax is detected conservatively: it falls back to the Python
+parser only before any sink or warning output has been emitted, and otherwise raises a
+clear beta error rather than emitting duplicate callbacks. It is single-threaded inside a
+worker process (no GIL release / internal thread pool); use `--jobs` for multi-core.
+
 ### `LefParser` / `TlefParser` — the cell library and the tech stack
 
 ```python
@@ -226,7 +289,7 @@ netlist = instance_info_from_verilog(["sample_data/eda/core.v"], "core")
 | function | notes |
 |---|---|
 | `cell_info_from_lef(lef_paths, with_obstructions=False, with_pins=False)` | the cell library. Every macro is emitted, filler and tap included (their size is what draws their area). With `with_pins` it returns `(cells, pins)` where `pins` is the signal-pin **centres** per cell — one `(x, y)` per pin, power and ground already dropped. With `with_obstructions` it returns `(cells, obstructions)` keyed by cell and then by layer, for macros that declare `OBS` only (a standard cell's `OBS` is pin access, not a keep-out). The two flags are mutually exclusive and raise. The name heuristics (buffer/inverter/Vt/bit count/drive size) are library conventions in one table at the top of `convert.py` — edit them for another library |
-| `instance_info_from_def(def_path, top=None, cells=None)` | one block per DEF. **Coordinates are converted to microns** (divided by the DEF's own database unit). `top` overrides the `DESIGN` name; without either, a DEF with no `DESIGN` raises. Filler is dropped (it tiles every row gap and would peg a density map at 100 %): a `FILL*` master always, or a `FILL*` instance leaf name when it is physical-only — `cells` is the `cell_info_from_lef` table whose `is_physical_only` is read, with the cell-name heuristic standing in when it is omitted — or the component is `+ SOURCE DIST`. `UNPLACED` components are skipped (the parser keeps them at (0, 0), which would pile them on the die origin) |
+| `instance_info_from_def(def_path, top=None, cells=None, def_parser="python")` | one block per DEF; `def_parser="c"` selects the beta C parser. **Coordinates are converted to microns** (divided by the DEF's own database unit). `top` overrides the `DESIGN` name; without either, a DEF with no `DESIGN` raises. Filler is dropped (it tiles every row gap and would peg a density map at 100 %): a `FILL*` master always, or a `FILL*` instance leaf name when it is physical-only — `cells` is the `cell_info_from_lef` table whose `is_physical_only` is read, with the cell-name heuristic standing in when it is omitted — or the component is `+ SOURCE DIST`. `UNPLACED` components are skipped (the parser keeps them at (0, 0), which would pile them on the die origin) |
 | `instance_info_from_verilog(verilog_paths, top)` | one block, flattened to instance-name paths, `cell_name` only — no `boundary`, hence no placement |
 | `fill_instances(blocks, json_paths)` | fills instance attributes from `instance_info.json` files into converted blocks, in place (leakage/dynamic power in practice), matching records by hierarchy path. Keys resolve through the whole key first, then every `/`-prefix longest first, so a block component may itself contain `/`. A file naming a sub-block fills the block definition (every placement); a file naming a design root fills placements, with power kept per placement on the root's `power_overrides` and structural values accepted only for a single-placement block. See `dev_plan/eda/power_json_fill.md` and `dev_plan/eda/power_fill_flattened_components.md` |
 

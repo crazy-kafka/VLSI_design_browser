@@ -184,3 +184,30 @@ def test_two_unrelated_defs_are_reported_not_drawn(capsys):
     err = capsys.readouterr().err
     assert "exactly one top-level" in err
     assert "ORPHAN" in err and "TOP" in err
+
+
+def test_metal_def_parser_defaults_and_reaches_builder(monkeypatch, capsys):
+    """The beta DEF parser backend is opt-in and forwarded through build_metal."""
+    assert parse_args(METAL_ARGS).def_parser == "python"
+    assert parse_args(METAL_ARGS + ["--def-parser", "c"]).def_parser == "c"
+    seen = {}
+
+    def fake(def_paths, lef_paths, tech_paths, **kwargs):
+        seen.update(kwargs)
+        raise ValueError("recorded")
+
+    monkeypatch.setattr("vlsi_viewer.metal.build_metal", fake)
+    assert main(METAL_ARGS + ["--def-parser", "c"]) == 1
+    assert seen["def_parser"] == "c"
+    assert "recorded" in capsys.readouterr().err
+
+
+def test_missing_c_parser_is_a_cli_error(monkeypatch, capsys):
+    """Explicitly asking for the beta backend without building it fails with a hint."""
+    from vlsi_viewer.parsers.DEF import cparser
+
+    monkeypatch.setattr(cparser, "_EXT", None)
+    monkeypatch.setattr(cparser, "_EXT_ERROR", ImportError("simulated missing extension"))
+    assert main(METAL_ARGS + ["--def-parser", "c"]) == 1
+    err = capsys.readouterr().err
+    assert "deploy_def_c_ext.py" in err and "error:" in err

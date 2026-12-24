@@ -649,7 +649,7 @@ def _watch(cancel, flag: _Flag, done: threading.Event) -> None:
             return
 
 
-def parse_chunk(chunk: Chunk, cancel=None, puts=None, writer=None):
+def parse_chunk(chunk: Chunk, cancel=None, puts=None, writer=None, def_parser="python"):
     """Parse one chunk into grids. Runs in a worker process, so it takes nothing on trust.
 
     A cancel is not an error here: the parser stops at a line boundary and everything it had
@@ -675,7 +675,7 @@ def parse_chunk(chunk: Chunk, cancel=None, puts=None, writer=None):
     routing = None
     try:
         routing = parse_def(chunk.design, stream=stream, skip_components=True, lines=text,
-                            cancel=cancel, puts=puts)
+                            cancel=cancel, puts=puts, def_parser=def_parser)
     except Cancelled:
         pass
     stream.flush()
@@ -788,7 +788,7 @@ def _worker(task):
     raising: the caller folds those partial grids like any others.
     """
     (path, design, tech, frames, min_segment, extent, grid_size, index, stride,
-     chunk_statements, flag, ranges, header, geometry_prefix) = task
+     chunk_statements, flag, ranges, header, geometry_prefix, def_parser) = task
     # A `_Flag` is callable, and the parsers only ever ask `cancel()`, so everything below this
     # line is the same whether the stop signal came from another process or from this one.
     cancel = flag
@@ -818,7 +818,8 @@ def _worker(task):
     try:
         for chunk in chunks:
             (counters, chunk_stats, chunk_grids, chunk_ndrs, chunk_stopped,
-             chunk_layers) = parse_chunk(chunk, cancel=cancel, puts=puts, writer=writer)
+             chunk_layers) = parse_chunk(chunk, cancel=cancel, puts=puts, writer=writer,
+                                         def_parser=def_parser)
             merge_layer_stats(layers, chunk_layers)
             for name, value in counters.items():
                 totals[name] += value
@@ -879,7 +880,8 @@ def parse_parallel(path: str, design: str, tech: TechRouting, frames, min_segmen
                    grid_size: float, sink: _GridSink, jobs: int,
                    chunk_statements: Optional[int] = None, text_stats: Dict = None,
                    cancel=None, pool=None, work_dir: Optional[str] = None,
-                   geometry_prefix: Optional[str] = None) -> Tuple[Dict, Dict, dict]:
+                   geometry_prefix: Optional[str] = None,
+                   def_parser: str = "python") -> Tuple[Dict, Dict, dict]:
     """Stream one DEF's wiring into ``sink`` across ``jobs`` processes.
 
     Returns the counters, the input characterisation and a header parse, the same things the
@@ -898,6 +900,10 @@ def parse_parallel(path: str, design: str, tech: TechRouting, frames, min_segmen
     no counter describes, which is a worse answer than either. A pool the caller brings has to be
     built with ``initializer=ignore_interrupts``, or a terminal ^C kills its workers instead.
     """
+    from .parsers.DEF.cparser import parser_class, validate_def_parser
+    validate_def_parser(def_parser)
+    if def_parser == "c":
+        parser_class("c")               # fail in the parent before spawning workers
     # Resolved here rather than as a default argument, which would be bound when this was
     # defined and so ignore a caller - or a test - that sets the module constant.
     if chunk_statements is None:
@@ -932,7 +938,7 @@ def parse_parallel(path: str, design: str, tech: TechRouting, frames, min_segmen
     def task_for(index: int, share) -> Tuple:
         # Positional, and appended to: the unpack in `_worker` has to move with it.
         return (read_path, design, tech, tuple(frames), min_segment, extent, grid_size, index,
-                jobs, chunk_statements, flag, share, units, geometry_prefix)
+                jobs, chunk_statements, flag, share, units, geometry_prefix, def_parser)
 
     if units is None:
         tasks = [task_for(index, None) for index in range(jobs)]

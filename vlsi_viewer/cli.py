@@ -56,6 +56,15 @@ def _add_pipeline(parser):
                         help="ignore cache and re-preprocess")
 
 
+def _add_def_parser(parser):
+    """DEF parser backend selector, for the subcommands that parse DEF."""
+    parser.add_argument(
+        "--def-parser", choices=("python", "c"), default="python",
+        help="DEF parser backend: 'python' (default, pure Python) or 'c' (beta CPython C "
+             "extension; build it first with 'python deploy_def_c_ext.py'). With metal "
+             "--jobs > 1 every worker process uses the selected parser")
+
+
 def _add_json_fill(parser, netlist: bool = False):
     """The `--json` fill, only for the subcommands whose inputs carry no attributes of their own.
 
@@ -164,6 +173,7 @@ def parse_args(argv=None):
     _add_json_fill(p)
     _add_physical(p)
     _add_pipeline(p)
+    _add_def_parser(p)
     _add_shared(p)
 
     p = sub.add_parser("metal", help="DEF + macro LEF + tech LEF: metal-density maps")
@@ -229,6 +239,7 @@ def parse_args(argv=None):
                         "the shapes it stored; with --def, only the DEFs that changed are")
     p.add_argument("--dump-only", "--dump_only", dest="dump_only", action="store_true",
                    help="write the dbs (with --dump-db) and exit without opening a window")
+    _add_def_parser(p)
     _add_shared(p)
 
     return parser.parse_args(argv)
@@ -305,9 +316,11 @@ def resolve_inputs(args):
     else:
         # Each DEF is a complete design, so they stay separate blocks. The LEF table is
         # what tells a FILL*-named instance whether its cell is physical-only.
-        blocks = [instance_info_from_def(path, args.top, cells=cells)
+        def_parser = getattr(args, "def_parser", "python")
+        extra = {"def_parser": def_parser} if def_parser != "python" else {}
+        blocks = [instance_info_from_def(path, args.top, cells=cells, **extra)
                   for path in args.def_files]
-        compare = ([instance_info_from_def(path, args.compare_top, cells=cells)
+        compare = ([instance_info_from_def(path, args.compare_top, cells=cells, **extra)
                     for path in args.compare_def] if args.compare_def else None)
 
     # Filled before the dump, so `--out` writes what the run measured rather than what the
@@ -436,7 +449,8 @@ def _run_metal(args):
                            on_progress=lambda message: logger.info("metal: %s", message),
                            cancel=stop.is_set, jobs=args.jobs,
                            min_layer=args.min_layer, max_layer=args.max_layer,
-                           db_paths=args.db_files, dump_db=args.dump_db)
+                           db_paths=args.db_files, dump_db=args.dump_db,
+                           def_parser=args.def_parser)
     except Exception as exc:  # surface load errors on the CLI, no window needed
         print(f"error: {exc}", file=sys.stderr)
         return 1

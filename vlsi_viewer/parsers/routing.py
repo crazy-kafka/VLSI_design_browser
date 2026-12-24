@@ -831,7 +831,7 @@ class DefRouting:
 
 def parse_def(def_path: AnyStr, stream: Optional[ShapeStream] = None,
               top=None, skip_components: bool = False, cancel=None, lines=None,
-              puts=None) -> DefRouting:
+              puts=None, def_parser: str = "python") -> DefRouting:
     """Parse one DEF, streaming its wiring into ``stream`` if one is given.
 
     Net, special-net and rule parsing are always enabled: the metal flow needs all three,
@@ -856,9 +856,14 @@ def parse_def(def_path: AnyStr, stream: Optional[ShapeStream] = None,
 
     # `cancel` is consulted once per heartbeat; returning True from it raises `Cancelled`,
     # which abandons the parse and leaves whatever was already handed to the sink in place.
-    parser = DefParser(def_path, parse_net=True, parse_specialnet=True, parse_ndr=True,
-                       skip_comp=skip_components, cancel=cancel, lines=lines, puts=puts,
-                       sink=None if stream is None else sink)
+    if def_parser == "python":
+        parser_cls = DefParser
+    else:
+        from .DEF.cparser import parser_class
+        parser_cls = parser_class(def_parser)
+    parser = parser_cls(def_path, parse_net=True, parse_specialnet=True, parse_ndr=True,
+                        skip_comp=skip_components, cancel=cancel, lines=lines, puts=puts,
+                        sink=None if stream is None else sink)
     db_unit = parser.dbUnit()
     boundary = [[x / db_unit, y / db_unit] for x, y in parser.shape()]
 

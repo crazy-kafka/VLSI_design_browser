@@ -817,7 +817,7 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
                 top: AnyStr = None, on_progress=None, cancel=None,
                 jobs: int = 1, min_layer: int = None, max_layer: int = None,
                 work_dir: AnyStr = None, db_paths: Sequence[AnyStr] = None,
-                dump_db: AnyStr = None) -> MetalData:
+                dump_db: AnyStr = None, def_parser: str = "python") -> MetalData:
     """Build the per-layer utilisation grids for a DEF hierarchy.
 
     The DEFs are read twice, deliberately. The first pass takes only the components and the
@@ -849,7 +849,16 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
     not parsed at all, and one whose DEF changed in place is re-parsed while the others are not.
     ``dump_db`` writes one db per DEF input into that directory, after the build has finished -
     never from a cancelled one, whose grids are a prefix rather than a measurement.
+
+    ``def_parser`` selects the DEF parser backend: ``"python"`` (default, pure Python) or
+    ``"c"`` (beta CPython C extension, built with ``deploy_def_c_ext.py``). It is passed to
+    both DEF passes and to every ``--jobs`` worker process.
     """
+    from .parsers.DEF.cparser import parser_class, validate_def_parser
+    validate_def_parser(def_parser)
+    if def_parser == "c":
+        parser_class("c")               # fail before reading anything if it is not built
+        logger.info("metal: DEF parser: c (beta CPython extension)")
     grid_size = config.DEFAULT_METAL_GRID_SIZE if grid_size is None else float(grid_size)
     if macro_block_layers is None:
         macro_block_layers = config.DEFAULT_MACRO_BLOCK_LAYERS
@@ -950,7 +959,8 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
                 skipped.append(db.block)
                 continue
             logger.info("metal: db for %s not used: %s", db.block, reason)
-        data = instance_info_from_def(path, top)
+        data = (instance_info_from_def(path, top, def_parser=def_parser)
+                if def_parser != "python" else instance_info_from_def(path, top))
         from .loader import load_block
         name, instances, boundary = load_block(data)
         # `data` is the decoded DEF and `instances` the block it was turned into; only the
@@ -1259,7 +1269,7 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
             counters, _stats, note = parse_parallel(
                 path, name, tech, frames, min_segment, extent, grid_size, block_sink, jobs,
                 text_stats=block_text, cancel=cancel, pool=pool, work_dir=work_dir,
-                geometry_prefix=_part_prefix(path, dump_db))
+                geometry_prefix=_part_prefix(path, dump_db), def_parser=def_parser)
             # Folded before the stop is raised, and in that order: the counters and the grids
             # have to tell the same story, or the run reports having measured nothing on top of
             # the partial map it did measure.
@@ -1281,7 +1291,10 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
         # The components were read in pass 1; this pass wants the wiring, and re-building
         # three million DefComponents that nothing reads costs memory for nothing.
         try:
-            routing = parse_def(path, stream=stream, skip_components=True, cancel=cancel)
+            routing = (parse_def(path, stream=stream, skip_components=True, cancel=cancel,
+                                 def_parser=def_parser)
+                       if def_parser != "python" else
+                       parse_def(path, stream=stream, skip_components=True, cancel=cancel))
         except Cancelled:
             # Keep what was read: the geometry is already in this block's own sink, and with a
             # sink per block rather than one shared one, dropping it here would lose the

@@ -710,3 +710,25 @@ def test_fill_report_handles_zero_denominators(caplog):
     assert "annotated 0 of 0 design instance(s)" in caplog.text
     assert "low annotation coverage" not in caplog.text
     assert "high JSON/DEF mismatch" not in caplog.text
+
+
+def test_def_parser_flag_defaults_and_reaches_conversion(monkeypatch):
+    """`--def-parser` defaults to pure Python and is forwarded to the converter."""
+    import vlsi_viewer.parsers.convert as convert
+
+    assert parse_args(DEF_ARGS).def_parser == "python"
+    assert parse_args(DEF_ARGS + ["--def-parser", "c"]).def_parser == "c"
+
+    seen = []
+
+    def fake_cells(lefs, with_pins=False):
+        return ({}, None) if with_pins else {}
+
+    def fake_def(path, top=None, cells=None, def_parser="python"):
+        seen.append(def_parser)
+        return {"top_name": "core", "instances": {}}
+
+    monkeypatch.setattr(convert, "cell_info_from_lef", fake_cells)
+    monkeypatch.setattr(convert, "instance_info_from_def", fake_def)
+    resolve_inputs(parse_args(DEF_ARGS + ["--def-parser", "c"]))
+    assert seen == ["c"]
