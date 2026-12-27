@@ -142,10 +142,14 @@ def main(argv=None) -> int:
         return 2
 
     if args.check:
-        return check(grid_size=args.grid_size,
-                     macro_block_layers=args.macro_block_layers, top=args.top,
-                     min_layer=args.min_layer, max_layer=args.max_layer,
-                     def_parser=args.def_parser or "python")
+        try:
+            return check(grid_size=args.grid_size,
+                         macro_block_layers=args.macro_block_layers, top=args.top,
+                         min_layer=args.min_layer, max_layer=args.max_layer,
+                         def_parser=args.def_parser or "python")
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
 
     forwarded = list(extra)
     if args.grid_size is not None:

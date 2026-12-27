@@ -317,9 +317,13 @@ def instance_info_from_def(def_path, top=None, cells=None, def_parser="python") 
         raise ValueError(f"DEF {def_path} has no DESIGN name; pass --top")
 
     boundary = [[x / db_unit, y / db_unit] for x, y in parser.shape()]
+    from . import parser_log
+    effective = parser_log.effective_backend(parser, def_parser)
+    tag = parser_log.parser_tag(def_parser, effective=effective,
+                                reason=parser_log.fallback_reason(parser))
     logger.info("def: %s -> %d instance(s) (dropped %d filler, skipped %d unplaced), "
-                "%d boundary point(s)", def_path, len(instances), dropped_fill,
-                unplaced, len(boundary))
+                "%d boundary point(s) [parser=%s]", def_path, len(instances),
+                dropped_fill, unplaced, len(boundary), tag)
     return {"top_name": name, "boundary": boundary, "instances": instances}
 
 

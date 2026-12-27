@@ -247,11 +247,13 @@ Python APIs (`instance_info_from_def(..., def_parser="c")`,
 internal threads, so process-level jobs remain the multi-core mechanism. The C path
 streams bounded input chunks, stops at `END COMPONENTS` in component-only modes, and
 reuses the existing Python object model and streaming sinks. Requesting `--def-parser c`
-without building the extension is an error; unsupported syntax falls back to the
-pure-Python parser as long as no sink/component callback has emitted data (a warning,
-heartbeat or progress line may be repeated; once data callbacks have emitted, the beta path
-raises an error instead of double-emitting). See [PARSERS.md](PARSERS.md) for the
-parser-level API and limitations.
+without a built, protocol-compatible extension is an error with a rebuild hint (the
+extension is checked when loaded, so stale binaries from an earlier build are rejected).
+Unsupported syntax falls back to the pure-Python parser; warnings/heartbeats may be
+repeated, while any sink/component callbacks already emitted by C are skipped during the
+fallback replay so outputs are never duplicated. DEF/metal flows and `--jobs` workers log
+the selected and effective parser type, extension protocol, fallback reasons and counts.
+See [PARSERS.md](PARSERS.md) for the parser-level API and limitations.
 
 To reproduce the parser/convert/stream/metal timings and parity checks locally:
 

@@ -60,7 +60,7 @@ from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from .metal import _GridSink, resident_mb
 from .metal_db import SectionWriter, batch_hook
-from .parsers import Cancelled
+from .parsers import Cancelled, parser_log
 from .parsers.routing import (LAYER_COLUMNS, PER_PLACEMENT_COLUMNS, SHAPE_COUNTERS,
                               ShapeStream, TechRouting, parse_def)
 
@@ -796,6 +796,9 @@ def _worker(task):
     # own log records through the handler the second call installs.
     puts = _tagged_puts(index)
     _tag_logging(index)
+    worker_logger = logging.getLogger(__name__ + ".worker")
+    worker_logger.setLevel(logging.INFO)
+    parser_log.log_parser_info(worker_logger, "parallel worker", def_parser)
     started = time.perf_counter()
     reader = Reader(path, cancel=cancel, index=index, stride=stride, ranges=ranges,
                     header=header)
@@ -858,6 +861,13 @@ def _worker(task):
         reader.check_counts()
     if flag is not None:
         flag.close()              # this process's mapping; the parent owns the segment
+    if def_parser == "c":
+        from .parsers.DEF import cparser as _cparser
+        outcome = parser_log.parser_stats_delta({}, _cparser.get_stats())
+        parser_log.log_parser_outcome(worker_logger, "parallel worker", def_parser, outcome,
+                                      protocol=_cparser._PROTOCOL_VERSION)
+    else:
+        parser_log.log_parser_outcome(worker_logger, "parallel worker", def_parser)
     return totals, stats, sink.grids(), {
         "ndrs": ndrs, "stopped": stopped,
         # What this worker cost and what it read, for sizing a pool rather than guessing at it.
@@ -904,6 +914,7 @@ def parse_parallel(path: str, design: str, tech: TechRouting, frames, min_segmen
     validate_def_parser(def_parser)
     if def_parser == "c":
         parser_class("c")               # fail in the parent before spawning workers
+    parser_log.log_parser_info(logger, "parallel", def_parser)
     # Resolved here rather than as a default argument, which would be bound when this was
     # defined and so ignore a caller - or a test - that sets the module constant.
     if chunk_statements is None:

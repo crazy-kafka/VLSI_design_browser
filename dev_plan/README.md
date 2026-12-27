@@ -135,6 +135,7 @@ under `metal/`.
 | [pooled_reader_stride.md](performance/pooled_reader_stride.md) | Workers read only their stride; the final `--jobs` blocker (Phase 21). | historical |
 | [mode_performance_review.md](performance/mode_performance_review.md) | Cross-mode performance review and hot-path fix plan (UI, startup, metrics). | current |
 | [def_parsing_review.md](performance/def_parsing_review.md) | DEF component parsing review across modes; fast shared parse/convert/load pipeline. | current |
+| [code_and_def_c_parser_review.md](performance/code_and_def_c_parser_review.md) | Comprehensive project code review (bugs/perf) plus DEF C parser deep-dive for future decisions. | current |
 
 ## Sample data (`samples/`)
 

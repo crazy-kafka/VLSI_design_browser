@@ -15,9 +15,9 @@ pure-Python `DefParser` and all existing call signatures as the default:
 - C input is consumed as bounded text chunks (file / `.gz` / `lines=`), stops at the last enabled
   section (so component-only modes stop at `END COMPONENTS`), and preserves warnings, heartbeat,
   cancel, streaming sinks and stats.
-- Unsupported syntax falls back to pure Python only before data side effects; after
-  sink/component callbacks have emitted, the beta path raises a clear error instead of
-  double-emitting. Requesting `c` without a built extension fails with a build hint.
+- Unsupported syntax falls back safely to pure Python; any sink/component callbacks already
+  emitted by C are skipped during the fallback replay so outputs are never duplicated.
+  Requesting `c` without a built, protocol-compatible extension fails with a rebuild hint.
 
 ### Hardening and performance pass (after external review + independent analysis)
 
@@ -28,9 +28,9 @@ pure-Python `DefParser` and all existing call signatures as the default:
   the in-progress layer. Regression tests verify warning parity, fallback and stable instance
   counts/refcounts over repeated good and malformed parses.
 - **Split fallback side-effect tracking:** logging/progress output (`puts` warnings, heartbeats)
-  no longer blocks safe fallback; only data callbacks (`component_sink`/`sink`) do. A late
-  unsupported construct after a routine heartbeat or warning now falls back to Python (duplicating
-  only log lines, not data), while the same case after sink output still raises the beta error.
+  no longer blocks safe fallback. A late unsupported construct after a routine heartbeat or
+  warning falls back to Python (duplicating only log lines, not data). The later launch-hardening
+  pass below extends this to callbacks emitted before fallback via prefix-skipping replay.
   Fallback logs a visible warning with the reason and suppresses the duplicate `Load DEF file` line.
 - **Reduced C allocation overhead and input copies:** layer/rule/width/shape Python objects are
   built once per wiring form and reused across all its segments/rectangles, and shape strings
@@ -38,8 +38,8 @@ pure-Python `DefParser` and all existing call signatures as the default:
   by the C reader (each element is one line, including no-trailing-newline lists) without the
   previous list copy plus `"".join` chunk pass; generic iterators are snapshotted for safe
   fallback.
-- **Differential coverage:** expanded `tests/test_def_c_parser.py` (17 tests) and added
-  `tests/test_def_c_parser_parity.py` (27 tests): tiny file/gz chunk boundaries, deterministic
+- **Differential coverage:** expanded `tests/test_def_c_parser.py` (now 22 tests) and added
+  `tests/test_def_c_parser_parity.py` (now 42 tests): tiny file/gz chunk boundaries, deterministic
   random chunk splits with empty chunks, tokens/`;`/`VIRTUAL`/`RECT`/`VIA`/glued `*`/multi-line
   statements split across chunks, EOF without `;`, malformed input exception parity, non-ASCII
   fallback, warnings/puts, component/net sinks, `lines=` lists/tuples/generators/no-newline lists,
@@ -55,6 +55,39 @@ pure-Python `DefParser` and all existing call signatures as the default:
   temporary fixtures, fresh subprocesses, parity digests, timings, throughput, fallback counts,
   peak working set; optional `--include-jobs --jobs N`) and documented it in README/PARSERS.
 
+
+### Issue #14 and launch-hardening pass
+
+- **Multiline DIEAREA (Issue #14):** `parse_diearea_line()` now accumulates raw physical lines
+  through the first line containing `;` using `read_line()` (preserving line counts, heartbeat,
+  cancel and `Cancelled` behavior), then scans points with a `CompiledRe.re_pt`-equivalent scanner
+  over the whole collected text. Multiline 8/10-point polygons now parse in C with
+  `backend_used == "c"` and 0 fallbacks. The scanner also fixes the existing single-line parity
+  gap where Python includes points after `;` on the final line while C stopped at `;`. Malformed
+  cases (`DIEAREA` alone, one point, unclosed EOF/END DESIGN) fall back or raise with exact
+  Python parity.
+- **Extension protocol/launch check:** protocol version bumped to `"2"`; `cparser._extension()`
+  validates protocol on fresh and cached modules and raises a rebuild-hint `RuntimeError` for
+  stale/incompatible binaries instead of letting a signature mismatch surface as raw `TypeError`.
+  `deploy_def_c_ext.py` smoke test now asserts protocol 2 and actually launches `CDefParser` on a
+  tiny in-memory DEF through the list/tuple `lines=` path; extension replacement failures from a
+  loaded artifact report a close-running-viewer/rebuild message. `sample_data/metal/quickstart.py
+  --check --cparser` catches missing-extension `RuntimeError` and reports it cleanly.
+- **Prefix-skipping fallback after data callbacks:** `CDefParser` tracks emitted component/net
+  callbacks; on `UnsupportedDef` the pure-Python replay skips the already-emitted prefix and
+  forwards the remaining callbacks once. A C/Python prefix mismatch raises a clear `RuntimeError`.
+  Late non-ASCII/malformed input after sink output now succeeds via fallback with no duplicate
+  callbacks instead of aborting the run.
+- **Parser-type logging utility:** new `vlsi_viewer/parsers/parser_log.py` formats selected vs
+  effective backend, extension protocol, fallback reason and fallback summaries. `convert`
+  summaries include `[parser=...]`; `parse_def` records `DefRouting.parser_backend` and logs parser
+  type; `build_metal` logs selected parser even for the Python default and logs outcome/fallback
+  counts; parallel parent/workers report selected/effective parser through the existing `[wN]`
+  tagged logging.
+- **New tests:** 8/10-point multiline DIEAREA across file/gz/lines/tiny/random chunks and edge/
+  error/heartbeat cases; protocol mismatch, deploy smoke/replace-target and quickstart launch-error
+  tests; late callback replay tests; parser-log unit/integration tests.
+
 ## Verification
 
 - Rebuilt with
@@ -63,10 +96,12 @@ pure-Python `DefParser` and all existing call signatures as the default:
   error because no MSVC compiler is installed; deployment hosts with a system compiler/MSVC use
   the normal `build_ext` path, and the Linux/CentOS `--cc gcc`/devtoolset commands in
   `PARSERS.md` remain valid.
-- Full repository test suite: **1097 passed** with the built extension present; pure-Python paths
+- Full repository test suite: **1132 passed** with the built extension present; pure-Python paths
   are unchanged and default runs never import `_def_parser_c`.
-- C parser test modules: **44 passed** (`tests/test_def_c_parser.py` 17 +
-  `tests/test_def_c_parser_parity.py` 27).
+- C parser test modules: **64 passed** (`tests/test_def_c_parser.py` 22 +
+  `tests/test_def_c_parser_parity.py` 42); deploy/launch tests: 3 passed; parser-log tests: 7
+  passed. Benchmark sanity after the fixes: `routed_mixed_parse` parity OK / 0 fallbacks
+  (4.72x), `routed_mixed_parse_def_stream` parity OK / 0 fallbacks (3.67x).
 - Routing/metal regression subset after the ShapeStream fast path: **188 passed**
   (`test_routing`, `test_metal_sample`, `test_metal_metric`, `test_metal_db`,
   `test_metal_diagnostics`, `test_metal_parallel`).
@@ -217,9 +252,9 @@ physical/def parse ~25â€“27 s; metal routing 5,940.63 s single-core, ~1,696.70â€
   `Reader`'s Python statement scan (~211 s/worker on the real design) is not accelerated here.
 - Giant power-net statements are atomic for `--jobs`; splitting them is a separate parser/reader
   design change.
-- Fallback after warnings/heartbeats is safe for data but may repeat warning/progress log lines;
-  the baseline's duplicate `Load DEF file` line is suppressed. Fallback after any sink/component
-  data callback still raises the beta error.
+- Fallback after warnings/heartbeats may repeat warning/progress log lines; the baseline's
+  duplicate `Load DEF file` line is suppressed. Fallback after sink/component callbacks uses
+  prefix-skipping replay (no duplicate callbacks); a C/Python prefix mismatch raises an error.
 - Full C batch ShapeStream rewrite is intentionally not done in this pass: the Python fast path
   preserved exact semantics and gave ~2x on the stream stage. If real-design profiling shows the
   remaining Python ShapeStream cost still matters, add a narrow packed-rectangle batch interface

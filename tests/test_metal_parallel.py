@@ -578,7 +578,8 @@ END DESIGN
     handlers = root.handlers[:]          # `_worker` installs its own, as it must in a child
     try:
         captured = io.StringIO()
-        with contextlib.redirect_stdout(captured):
+        logged = io.StringIO()
+        with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(logged):
             _worker(task)
     finally:
         root.handlers[:] = handlers
@@ -588,6 +589,12 @@ END DESIGN
     assert lines[1].startswith("[w3] End DEF parsing in ")
     # Nothing this worker writes escapes the tag, whichever of the two paths it came from.
     assert all(line.startswith("[w3] ") for line in lines)
+    log_lines = logged.getvalue().splitlines()
+    assert any(line.startswith("[w3] INFO vlsi_viewer.parallel.worker: "
+                              "parallel worker: DEF parser: ")
+               and "effective=python" in line for line in log_lines)
+    assert any("parallel worker: DEF parser outcome:" in line and "effective=python" in line
+               for line in log_lines)
 
 
 # -- byte-range work units (the prototype, off by default) ----------------------------

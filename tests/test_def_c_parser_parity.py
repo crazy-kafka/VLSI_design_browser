@@ -381,3 +381,219 @@ def test_fallback_after_log_only_keeps_state_and_logs_reason(tmp_path, caplog):
     assert _state(got) == _state(py)
     assert any("fell back to pure Python" in rec.getMessage()
                for rec in caplog.records)
+    assert any("effective=python_fallback" in rec.getMessage()
+               for rec in caplog.records)
+
+# -- multiline DIEAREA (Issue #14) -------------------------------------------------
+
+MULTILINE_AREA_8 = (
+    "DIEAREA ( 0 0 ) ( 1000 0 )\n"
+    "  ( 1000 400 ) ( 800 400 )\n"
+    "  ( 800 800 ) ( 200 800 )\n"
+    "  ( 200 400 ) ( 0 400 ) ;\n"
+)
+MULTILINE_AREA_10 = (
+    "DIEAREA ( 2580960 3962640 ) ( 1577760 3962640 )\n"
+    "( 1577760 3871440 ) ( 1003200 3871440 )\n"
+    "( 1003200 3962640 ) ( 0 3962640 )\n"
+    "( 0 0 ) ( 1263120 0 )\n"
+    "( 1263120 100320 ) ( 2580960 100320 ) ;\n"
+)
+
+
+def _area_def(area_text):
+    return ("VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+            + area_text +
+            "COMPONENTS 0 ;\nEND COMPONENTS\nEND DESIGN\n")
+
+
+def test_multiline_diearea_parity_across_inputs_and_chunks(tmp_path, monkeypatch):
+    for idx, area in enumerate((MULTILINE_AREA_8, MULTILINE_AREA_10)):
+        text = _area_def(area)
+        path = tmp_path / f"multi_{idx}.def"
+        path.write_text(text)
+        py, py_msgs = _capture(DefParser, str(path), **ALL)
+        expected = _state(py)
+        monkeypatch.setattr(cparser, "_CHUNK_CHARS", 1 << 20)
+        monkeypatch.setattr(cparser, "_CHUNK_BYTES", 1 << 20)
+        for size in (1, 2, 3, 5, 7, 11, 13, 17, 31, 64):
+            monkeypatch.setattr(cparser, "_CHUNK_CHARS", size)
+            monkeypatch.setattr(cparser, "_CHUNK_BYTES", size)
+            got = _capture(cparser.CDefParser, str(path), **ALL)[0]
+            assert got.backend_used == "c"
+            assert _state(got) == expected
+        for mode in ("lines", "nonl", "tuple", "gen"):
+            got = _run_compare(tmp_path, text, mode=mode)[1]
+            assert got.backend_used == "c"
+            assert _state(got) == expected
+        gz = tmp_path / f"multi_{idx}.def.gz"
+        with gzip.open(gz, "wb") as fh:
+            fh.write(text.encode("utf-8"))
+        for size in (1, 3, 7, 13):
+            monkeypatch.setattr(cparser, "_CHUNK_BYTES", size)
+            got = _capture(cparser.CDefParser, str(gz), **ALL)[0]
+            assert got.backend_used == "c"
+            assert _state(got) == expected
+
+
+@pytest.mark.parametrize("name, area, expect_backend", [
+    ("two_point", "DIEAREA ( 0 0 )\n  ( 100 100 ) ;\n", "c"),
+    ("semicolon_own_line", "DIEAREA ( 0 0 ) ( 100 100 )\n ;\n", "c"),
+    ("blank_lines", "DIEAREA ( 0 0 ) ( 100 0 )\n\n ( 100 100 ) ( 0 100 ) ;\n", "c"),
+    ("split_inside_point",
+     "DIEAREA ( 0\n 0 ) ( 100\n 100 ) ;\n", "c"),
+    ("trailing_point_after_semicolon",
+     "DIEAREA ( 0 0 ) ( 100 100 ) ; ( 200 200 )\n", "c"),
+    ("garbage_between_points",
+     "DIEAREA ( 0 0 ) ( 100 0 ) FOO\n ( 100 100 ) ( 0 100 ) ;\n", "c"),
+])
+def test_multiline_diearea_edge_parity(tmp_path, name, area, expect_backend):
+    text = _area_def(area)
+    path = tmp_path / f"{name}.def"
+    path.write_text(text)
+    py, _ = _capture(DefParser, str(path), **ALL)
+    got, _ = _capture(cparser.CDefParser, str(path), **ALL)
+    assert got.backend_used == expect_backend
+    assert _state(got) == _state(py)
+
+
+@pytest.mark.parametrize("name, area", [
+    ("diearea_alone_line", "DIEAREA\n( 0 0 ) ( 100 100 ) ;\n"),
+    ("one_point", "DIEAREA ( 0 0 ) ;\n"),
+])
+def test_multiline_diearea_error_parity(tmp_path, name, area):
+    text = _area_def(area)
+    path = tmp_path / f"{name}.def"
+    path.write_text(text)
+
+    def outcome(cls):
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                p = cls(str(path), **ALL)
+                return ("ok", _state(p))
+            except Exception as exc:  # noqa: BLE001
+                return ("exc", type(exc), str(exc))
+
+    assert outcome(cparser.CDefParser) == outcome(DefParser)
+
+
+@pytest.mark.parametrize("name, tail", [
+    ("unclosed_eof", ""),
+    ("unclosed_end_design", "END DESIGN\n"),
+])
+def test_diearea_without_semicolon_falls_back_to_baseline(tmp_path, name, tail):
+    text = ("VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+            "DIEAREA ( 0 0 ) ( 100 100 )\n" + tail)
+    path = tmp_path / f"{name}.def"
+    path.write_text(text)
+    py, py_msgs = _capture(DefParser, str(path), **ALL)
+    got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
+    assert got.backend_used == "python_fallback"
+    assert _state(got) == _state(py)
+
+
+def test_multiline_diearea_heartbeat_and_cancel_line_tracking(tmp_path, monkeypatch):
+    text = _area_def(MULTILINE_AREA_8)
+    path = tmp_path / "hb.def"
+    path.write_text(text)
+    monkeypatch.setattr(DefParser, "HEARTBEAT_SECONDS", 0.0)
+    monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
+    outcomes = []
+    for cls in (DefParser, cparser.CDefParser):
+        beats = []
+
+        def cancel():
+            beats.append(1)
+            return len(beats) >= 4
+
+        msgs = []
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                cls(str(path), cancel=cancel,
+                    puts=lambda msg, *a, **k: msgs.append(msg), **ALL)
+            except Exception as exc:  # noqa: BLE001
+                outcomes.append((type(exc), str(exc),
+                                 sum(m.startswith("Read DEF ") for m in msgs)))
+            else:
+                outcomes.append(("no exception", None,
+                                 sum(m.startswith("Read DEF ") for m in msgs)))
+    assert outcomes[0][0] is Cancelled
+    assert outcomes[1][0] is Cancelled
+    assert outcomes[0][1] == outcomes[1][1]
+    assert outcomes[0][2] == outcomes[1][2] and outcomes[1][2] >= 4
+
+
+# -- late fallback after data callbacks ---------------------------------------------
+
+LATE_COMPONENT_DEF = (
+    "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+    "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
+    "- u1 C1 + PLACED ( 0 0 ) N ;\n"
+    "# padding " + "x" * 160 + "\n"
+    "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n"
+)
+LATE_NET_DEF = (
+    "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+    "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nNETS 3 ;\n"
+    "- n1 ( u1 A ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
+    "- n2 ( u1 Z ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
+    "# padding " + "x" * 160 + "\n"
+    "- n3 中 ( u2 A ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
+    "END NETS\nEND DESIGN\n"
+)
+
+
+@pytest.mark.parametrize("mode", ["file", "gz", "lines"])
+def test_late_nonascii_after_component_and_net_sinks(tmp_path, monkeypatch, mode):
+    path = tmp_path / "late_comp.def"
+    net_path = tmp_path / "late_net.def"
+    if mode == "gz":
+        path = tmp_path / "late_comp.def.gz"
+        net_path = tmp_path / "late_net.def.gz"
+        with gzip.open(path, "wb") as fh:
+            fh.write(LATE_COMPONENT_DEF.encode("utf-8"))
+        with gzip.open(net_path, "wb") as fh:
+            fh.write(LATE_NET_DEF.encode("utf-8"))
+        monkeypatch.setattr(cparser, "_CHUNK_BYTES", 24)
+    else:
+        path.write_text(LATE_COMPONENT_DEF)
+        net_path.write_text(LATE_NET_DEF)
+        monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
+        monkeypatch.setattr(cparser, "_CHUNK_BYTES", 24)
+
+    def kwargs_for(extra):
+        if mode == "lines":
+            return dict(lines=LATE_COMPONENT_DEF.splitlines(True), **extra)
+        return dict(**extra)
+
+    def run_component(cls):
+        calls = []
+        kw = kwargs_for(dict(component_sink=lambda *a: calls.append(a)))
+        with contextlib.redirect_stdout(io.StringIO()):
+            parser = cls(str(path), **kw)
+        return parser, calls
+
+    py, py_calls = run_component(DefParser)
+    got, c_calls = run_component(cparser.CDefParser)
+    assert got.backend_used == "python_fallback"
+    assert [c[0] for c in c_calls] == ["u1", "u2"]
+    assert c_calls == py_calls
+    assert _state(got) == _state(py)
+
+    def run_net(cls):
+        calls = []
+        if mode == "lines":
+            lines = LATE_NET_DEF.splitlines(True)
+        else:
+            lines = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            parser = cls(str(net_path), parse_net=True, lines=lines,
+                         sink=lambda net, dbu, ndrs: calls.append(_net_record(net)))
+        return parser, calls
+
+    py_net, py_net_calls = run_net(DefParser)
+    got_net, c_net_calls = run_net(cparser.CDefParser)
+    assert got_net.backend_used == "python_fallback"
+    assert [r[0] for r in c_net_calls] == ["n1", "n2", "n3"]
+    assert c_net_calls == py_net_calls
+    assert _state(got_net) == _state(py_net)

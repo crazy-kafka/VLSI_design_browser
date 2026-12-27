@@ -239,3 +239,16 @@ def test_quickstart_check_forwards_cparser_to_build_metal(quickstart, monkeypatc
     with pytest.raises(Stop):
         quickstart.main(["--check"] + flag)
     assert seen.get("def_parser") == "c"
+
+
+def test_quickstart_check_reports_cparser_launch_error(quickstart, monkeypatch, capsys):
+    import vlsi_viewer.metal as metal
+
+    def missing(*args, **kwargs):
+        raise RuntimeError(
+            "The C DEF parser extension is not built. Build it with deploy_def_c_ext.py")
+
+    monkeypatch.setattr(metal, "build_metal", missing)
+    assert quickstart.main(["--check", "--cparser"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("error: ") and "deploy_def_c_ext.py" in err

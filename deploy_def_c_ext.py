@@ -32,11 +32,53 @@ ROOT = Path(__file__).resolve().parent
 PACKAGE_DIR = ROOT / "vlsi_viewer" / "parsers" / "DEF"
 SOURCE = PACKAGE_DIR / "_def_parser_c.c"
 MODULE_NAME = "vlsi_viewer.parsers.DEF._def_parser_c"
+PROTOCOL_VERSION = "2"
+SMOKE_DEF = (
+    "VERSION 5.8 ;\nDESIGN smoke ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+    "DIEAREA ( 0 0 ) ( 10 10 ) ;\nCOMPONENTS 0 ;\nEND COMPONENTS\nEND DESIGN\n"
+)
 SMOKE_CODE = (
     "import vlsi_viewer.parsers.DEF._def_parser_c as ext; "
-    "assert getattr(ext, 'protocol_version', None) == '1'; "
+    "assert getattr(ext, 'protocol_version', None) == %r; "
+    "from vlsi_viewer.parsers.DEF.cparser import CDefParser; "
+    "text = %r; "
+    "p = CDefParser('smoke.def', lines=text.splitlines(True), puts=lambda *a, **k: None); "
+    "assert p.backend_used == 'c' and p.designName == 'smoke'; "
     "print('smoke import ok')"
-)
+) % (PROTOCOL_VERSION, SMOKE_DEF)
+
+
+class _TargetWriteError(RuntimeError):
+    """The built extension could not replace the installed artifact."""
+
+
+def _target_path():
+    package_dir = PACKAGE_DIR
+    target = package_dir / ("_def_parser_c" + _extension_suffix())
+    return target
+
+
+def _replace_target(tmp_output, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.with_name(target.name + ".tmp")
+    try:
+        try:
+            shutil.copy2(str(tmp_output), str(staging))
+            os.replace(str(staging), str(target))
+        except PermissionError as exc:
+            raise _TargetWriteError(
+                f"could not replace {target}: {exc}. Close any running viewer/process "
+                "that has loaded the extension and rerun deploy_def_c_ext.py") from exc
+        except OSError as exc:
+            raise _TargetWriteError(
+                f"could not write extension to {target}: {exc}. Check that the package "
+                "directory is writable") from exc
+    finally:
+        if staging.exists():
+            try:
+                staging.unlink()
+            except OSError:
+                pass
 
 
 def _extension_suffix():
@@ -67,26 +109,6 @@ def _check_source_and_headers():
             "error: Python.h was not found in the interpreter's include paths "
             f"({', '.join(str(d) for d in includes) or 'none'}); {hint}")
     return includes
-
-
-def _target_path():
-    package_dir = PACKAGE_DIR
-    target = package_dir / ("_def_parser_c" + _extension_suffix())
-    return target
-
-
-def _replace_target(tmp_output, target):
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staging = target.with_name(target.name + ".tmp")
-    try:
-        shutil.copy2(str(tmp_output), str(staging))
-        os.replace(str(staging), str(target))
-    finally:
-        if staging.exists():
-            try:
-                staging.unlink()
-            except OSError:
-                pass
 
 
 def _build_with_distutils(target, includes):
@@ -222,9 +244,12 @@ def main(argv=None):
         return 0
     except SystemExit:
         raise
+    except _TargetWriteError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
-        print("hint: install a C compiler for this platform and ensure the Python 3.9 "
+        print("hint: install a C compiler for this platform and ensure the Python "
               "headers are present, or pass --cc for a portable gcc/clang/zig driver.",
               file=sys.stderr)
         return 1

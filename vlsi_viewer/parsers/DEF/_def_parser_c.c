@@ -1747,41 +1747,94 @@ static int parse_units_line(Ctx *c, Line line) {
     return 0;
 }
 
+#define DIEAREA_MAX_BYTES (1u << 20)
+
 static int parse_diearea_line(Ctx *c, Line line) {
-    if (!contains(line.p, line.n, ";")) return unsup(c, "multiline DIEAREA");
+    /* Mirrors DefParser.__extractDieSize: the initial line must contain
+     * DIEAREA followed by whitespace and '(', then raw physical lines are
+     * concatenated through the first line containing ';'. Points are scanned
+     * like re_pt.findall over the whole collected text (including anything
+     * after ';' on the terminator line). */
     size_t p = 7; /* DIEAREA */
-    if (!(p < line.n && is_ws((unsigned char)line.p[p]))) return unsup(c, "bad DIEAREA");
+    if (!(p < line.n && is_ws((unsigned char)line.p[p])))
+        return unsup(c, "bad DIEAREA");
+    if (contains_end_design(line.p, line.n))
+        return unsup(c, "bad DIEAREA");
+    while (p < line.n && is_ws((unsigned char)line.p[p])) p++;
+    if (!(p < line.n && line.p[p] == '('))
+        return unsup(c, "bad DIEAREA");
+    if (line.n > DIEAREA_MAX_BYTES)
+        return unsup(c, "oversized DIEAREA");
+
+    Buf content = {0};
+    if (buf_append(&content, line.p, line.n) < 0)
+        return pymem(c);
+    int has_semi = memchr(line.p, ';', line.n) != NULL;
+    while (!has_semi) {
+        Line next;
+        if (read_line(c, &next) < 0) { buf_free(&content); return -1; }
+        if (next.n == 0 || contains_end_design(next.p, next.n)) {
+            buf_free(&content);
+            return unsup(c, "unterminated DIEAREA");
+        }
+        if (next.n > DIEAREA_MAX_BYTES || content.len > DIEAREA_MAX_BYTES - next.n) {
+            buf_free(&content);
+            return unsup(c, "oversized DIEAREA");
+        }
+        if (buf_append(&content, next.p, next.n) < 0) {
+            buf_free(&content);
+            return pymem(c);
+        }
+        has_semi = memchr(next.p, ';', next.n) != NULL;
+    }
+
     PyObject *pts = PyList_New(0);
-    if (!pts) return -1;
-    while (p < line.n) {
-        while (p < line.n && is_ws((unsigned char)line.p[p])) p++;
-        if (p >= line.n || line.p[p] == ';') break;
-        if (line.p[p] != '(') { Py_DECREF(pts); return unsup(c, "bad DIEAREA point"); }
-        p++;
-        if (!(p < line.n && is_ws((unsigned char)line.p[p]))) { Py_DECREF(pts); return unsup(c, "bad DIEAREA"); }
-        while (p < line.n && is_ws((unsigned char)line.p[p])) p++;
-        size_t xs = p;
-        if (p < line.n && line.p[p] == '-') p++;
-        while (p < line.n && is_digit((unsigned char)line.p[p])) p++;
-        size_t xl = p - xs;
-        if (!(p < line.n && is_ws((unsigned char)line.p[p]))) { Py_DECREF(pts); return unsup(c, "bad DIEAREA"); }
-        while (p < line.n && is_ws((unsigned char)line.p[p])) p++;
-        size_t ys = p;
-        if (p < line.n && line.p[p] == '-') p++;
-        while (p < line.n && is_digit((unsigned char)line.p[p])) p++;
-        size_t yl = p - ys;
-        if (!(p < line.n && is_ws((unsigned char)line.p[p]))) { Py_DECREF(pts); return unsup(c, "bad DIEAREA"); }
-        while (p < line.n && is_ws((unsigned char)line.p[p])) p++;
-        if (!(p < line.n && line.p[p] == ')')) { Py_DECREF(pts); return unsup(c, "bad DIEAREA"); }
-        p++;
-        int64_t x, y;
-        if (!parse_int_slice(line.p + xs, xl, &x) || !parse_int_slice(line.p + ys, yl, &y)) {
-            Py_DECREF(pts); return unsup(c, "bad DIEAREA coord");
+    if (!pts) { buf_free(&content); return -1; }
+    const char *s = content.data ? content.data : "";
+    size_t n = content.len;
+    size_t i = 0;
+    while (i < n) {
+        if (s[i] != '(') { i++; continue; }
+        size_t q = i + 1;
+        if (!(q < n && is_ws((unsigned char)s[q]))) { i++; continue; }
+        while (q < n && is_ws((unsigned char)s[q])) q++;
+        size_t xs = q;
+        if (q < n && s[q] == '-') q++;
+        size_t xd = q;
+        while (q < n && is_digit((unsigned char)s[q])) q++;
+        if (q == xd) { i++; continue; }
+        if (!(q < n && is_ws((unsigned char)s[q]))) { i++; continue; }
+        size_t xl = q - xs;
+        while (q < n && is_ws((unsigned char)s[q])) q++;
+        size_t ys = q;
+        if (q < n && s[q] == '-') q++;
+        size_t yd = q;
+        while (q < n && is_digit((unsigned char)s[q])) q++;
+        if (q == yd) { i++; continue; }
+        if (!(q < n && is_ws((unsigned char)s[q]))) { i++; continue; }
+        size_t yl = q - ys;
+        while (q < n && is_ws((unsigned char)s[q])) q++;
+        if (!(q < n && s[q] == ')')) { i++; continue; }
+        int64_t x = 0, y = 0;
+        if (!parse_int_slice(s + xs, xl, &x) ||
+            !parse_int_slice(s + ys, yl, &y)) {
+            Py_DECREF(pts);
+            buf_free(&content);
+            return unsup(c, "bad DIEAREA coord");
         }
         PyObject *pair = mk_pair(x, y);
-        if (!pair || PyList_Append(pts, pair) < 0) { Py_XDECREF(pair); Py_DECREF(pts); return -1; }
+        if (!pair || PyList_Append(pts, pair) < 0) {
+            Py_XDECREF(pair);
+            Py_DECREF(pts);
+            buf_free(&content);
+            if (!PyErr_Occurred()) PyErr_NoMemory();
+            return -1;
+        }
         Py_DECREF(pair);
+        i = q + 1;
     }
+    buf_free(&content);
+
     Py_ssize_t np = PyList_GET_SIZE(pts);
     if (np < 2) { Py_DECREF(pts); return unsup(c, "too few DIEAREA points"); }
     /* compute width/height from min/max */
@@ -1796,20 +1849,24 @@ static int parse_diearea_line(Ctx *c, Line line) {
         shape = PyList_New(0);
         if (!shape) { Py_DECREF(pts); return -1; }
         int64_t coords[4][2] = {{x0, y0}, {x0, y1}, {x1, y1}, {x1, y0}};
-        for (int i = 0; i < 4; i++) {
-            PyObject *pair = mk_pair(coords[i][0], coords[i][1]);
-            if (!pair || PyList_Append(shape, pair) < 0) { Py_XDECREF(pair); Py_DECREF(shape); Py_DECREF(pts); return -1; }
+        for (int k = 0; k < 4; k++) {
+            PyObject *pair = mk_pair(coords[k][0], coords[k][1]);
+            if (!pair || PyList_Append(shape, pair) < 0) {
+                Py_XDECREF(pair); Py_DECREF(shape); Py_DECREF(pts);
+                if (!PyErr_Occurred()) PyErr_NoMemory();
+                return -1;
+            }
             Py_DECREF(pair);
         }
         minx = x0 < x1 ? x0 : x1; maxx = x0 > x1 ? x0 : x1;
         miny = y0 < y1 ? y0 : y1; maxy = y0 > y1 ? y0 : y1;
     } else {
         shape = Py_NewRef(pts);
-        for (Py_ssize_t i = 0; i < np; i++) {
-            PyObject *pair = PyList_GET_ITEM(pts, i);
+        for (Py_ssize_t k = 0; k < np; k++) {
+            PyObject *pair = PyList_GET_ITEM(pts, k);
             int64_t x = PyLong_AsLongLong(PyTuple_GET_ITEM(pair, 0));
             int64_t y = PyLong_AsLongLong(PyTuple_GET_ITEM(pair, 1));
-            if (i == 0) { minx = maxx = x; miny = maxy = y; }
+            if (k == 0) { minx = maxx = x; miny = maxy = y; }
             else {
                 if (x < minx) minx = x; if (x > maxx) maxx = x;
                 if (y < miny) miny = y; if (y > maxy) maxy = y;
@@ -2912,7 +2969,7 @@ PyMODINIT_FUNC PyInit__def_parser_c(void) {
     Str_RECT = PyUnicode_FromString("RECT");
     Str_POLYGON = PyUnicode_FromString("POLYGON");
     if (!Str_default || !Str_PATH || !Str_RECT || !Str_POLYGON) { Py_DECREF(m); return NULL; }
-    if (PyModule_AddStringConstant(m, "protocol_version", "1") < 0) {
+    if (PyModule_AddStringConstant(m, "protocol_version", "2") < 0) {
         Py_DECREF(m); return NULL;
     }
     return m;

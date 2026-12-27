@@ -12,6 +12,7 @@ import logging
 import time
 
 from . import defParser as dp
+from .. import parser_log
 from .._util import Cancelled, Print
 
 BASE_DEF_PARSER = dp.DefParser
@@ -22,6 +23,7 @@ _PATTERNS = ("re_special_wiring_form", "re_regular_wiring_form", "re_wire_token"
 _CHUNK_CHARS = 1 << 20
 _CHUNK_BYTES = 1 << 20
 _LINES_CHUNK_LINES = 4096
+_PROTOCOL_VERSION = "2"
 
 logger = logging.getLogger(__name__)
 
@@ -31,21 +33,40 @@ _EXT_ERROR = None
 _BUILD_HINT = (
     "The C DEF parser extension is not built. Build it in this environment with:\n"
     "    python deploy_def_c_ext.py\n"
-    "(requires Python 3.9 headers and a C compiler; see README.md / PARSERS.md)"
+    "(requires Python headers and a C compiler; see README.md / PARSERS.md)"
 )
+
+
+def _check_protocol(ext):
+    version = getattr(ext, "protocol_version", None)
+    if version == _PROTOCOL_VERSION:
+        return
+    raise RuntimeError(
+        "The C DEF parser extension is outdated or incompatible with this source tree "
+        f"(found protocol {version!r}, need {_PROTOCOL_VERSION!r}). Rebuild it in this "
+        "environment with:\n    python deploy_def_c_ext.py\n"
+        "(requires Python headers and a C compiler; see README.md / PARSERS.md)")
 
 
 def _extension():
     global _EXT, _EXT_ERROR
     if _EXT is not None:
+        _check_protocol(_EXT)
         return _EXT
     if _EXT_ERROR is not None:
+        if isinstance(_EXT_ERROR, RuntimeError):
+            raise RuntimeError(str(_EXT_ERROR)) from _EXT_ERROR
         raise RuntimeError(_BUILD_HINT) from _EXT_ERROR
     try:
         from . import _def_parser_c as ext
     except Exception as exc:  # ImportError or a broken binary for this ABI
         _EXT_ERROR = exc
         raise RuntimeError(_BUILD_HINT) from exc
+    try:
+        _check_protocol(ext)
+    except RuntimeError as exc:
+        _EXT_ERROR = exc
+        raise
     _EXT = ext
     return ext
 
@@ -150,6 +171,10 @@ class CDefParser:
         self._cancel = cancel
         self._data_side_effects = False
         self._log_side_effects = False
+        self._components_emitted = 0
+        self._nets_emitted = 0
+        self.fallback_reason = None
+        self.backend_protocol = _PROTOCOL_VERSION
         if lines is not None and not isinstance(lines, (list, tuple)):
             # Snapshot generic iterables so a safe fallback can replay them; concrete
             # list/tuple inputs are already random-access and are consumed directly.
@@ -184,12 +209,16 @@ class CDefParser:
         self.layers_used = set()
 
         def component_sink_wrapper(*args):
+            result = component_sink(*args)
+            self._components_emitted += 1
             self._data_side_effects = True
-            return component_sink(*args)
+            return result
 
         def sink_wrapper(*args):
+            result = sink(*args)
+            self._nets_emitted += 1
             self._data_side_effects = True
-            return sink(*args)
+            return result
 
         def c_puts(msg, *args, **kwargs):
             self._log_side_effects = True
@@ -214,22 +243,51 @@ class CDefParser:
                 lines_mode)
         except ext.UnsupportedDef as exc:
             reason = str(exc)
-            if self._data_side_effects:
-                raise RuntimeError(
-                    f"C DEF parser could not parse this input ({reason}) after emitting "
-                    "sink/component output; use def_parser='python' / --def-parser python") from exc
             STATS["fallbacks"] += 1
             STATS["last_reason"] = reason
             STATS["reasons"][reason] = STATS["reasons"].get(reason, 0) + 1
-            logger.warning("DEF C parser fell back to pure Python for %s: %s",
-                           def_file, reason)
-            self._fallback = BASE_DEF_PARSER(
+            logger.warning(
+                "DEF C parser fell back to pure Python for %s: %s (%s)",
+                def_file, reason,
+                parser_log.describe_parser(
+                    "c", effective="python_fallback", reason=reason,
+                    protocol=_PROTOCOL_VERSION))
+            skip_components = self._components_emitted
+            skip_nets = self._nets_emitted
+            comp_left = [skip_components]
+            net_left = [skip_nets]
+
+            def fallback_component_sink(*args):
+                if comp_left[0] > 0:
+                    comp_left[0] -= 1
+                    return None
+                return component_sink(*args)
+
+            def fallback_sink(*args):
+                if net_left[0] > 0:
+                    net_left[0] -= 1
+                    return None
+                return sink(*args)
+
+            fallback = BASE_DEF_PARSER(
                 def_file, skip_comp=skip_comp, parse_pin=parse_pin,
                 batch_mode=batch_mode, parse_net=parse_net,
                 parse_blockage=parse_blockage, parse_specialnet=parse_specialnet,
-                parse_ndr=parse_ndr, sink=sink, cancel=cancel, lines=self._lines,
-                puts=_SkipFirstLoad(self.puts), component_sink=component_sink)
+                parse_ndr=parse_ndr,
+                sink=fallback_sink if sink is not None else None,
+                cancel=cancel, lines=self._lines,
+                puts=_SkipFirstLoad(self.puts),
+                component_sink=(fallback_component_sink
+                                if component_sink is not None else None))
+            if comp_left[0] or net_left[0]:
+                raise RuntimeError(
+                    f"C DEF parser emitted {skip_components} component and {skip_nets} net "
+                    f"callback(s) before falling back ({reason}), but the pure-Python "
+                    f"fallback did not reproduce that prefix (missing {comp_left[0]} "
+                    f"component and {net_left[0]} net callback(s))")
+            self._fallback = fallback
             self.backend_used = "python_fallback"
+            self.fallback_reason = reason
             self._copy_fallback_stats()
             return
         STATS["c_parses"] += 1

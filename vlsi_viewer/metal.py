@@ -55,7 +55,7 @@ import numpy as np
 
 from . import __version__, config, metal_db
 from .assembly import Frame, HierarchyAssembler, find_single_top, placement_origin
-from .parsers import Cancelled
+from .parsers import Cancelled, parser_log
 from .parsers.convert import cell_info_from_lef, instance_info_from_def
 from .parsers.routing import (LAYER_COLUMNS, L_DEGENERATE, L_DIAGONALS, L_JOGS, L_POWER,
                               L_SHAPES, L_SIGNAL, L_UNUSABLE, L_VIAS, PER_PLACEMENT_COUNTERS,
@@ -856,9 +856,12 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
     """
     from .parsers.DEF.cparser import parser_class, validate_def_parser
     validate_def_parser(def_parser)
+    parser_stats_before = None
     if def_parser == "c":
         parser_class("c")               # fail before reading anything if it is not built
-        logger.info("metal: DEF parser: c (beta CPython extension)")
+        from .parsers.DEF import cparser as _cparser
+        parser_stats_before = _cparser.get_stats()
+    parser_log.log_parser_info(logger, "metal", def_parser)
     grid_size = config.DEFAULT_METAL_GRID_SIZE if grid_size is None else float(grid_size)
     if macro_block_layers is None:
         macro_block_layers = config.DEFAULT_MACRO_BLOCK_LAYERS
@@ -1417,6 +1420,13 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
                       reused=reused, replayed=replayed)
     _log_layer_table(built)
     _check_layer_totals(built)
+    if def_parser == "c":
+        from .parsers.DEF import cparser as _cparser
+        delta = parser_log.parser_stats_delta(parser_stats_before, _cparser.get_stats())
+        parser_log.log_parser_outcome(logger, "metal", def_parser, delta,
+                                      protocol=_cparser._PROTOCOL_VERSION)
+    else:
+        parser_log.log_parser_outcome(logger, "metal", def_parser)
     db_notes = [_file_note(path) for path in (db_paths or ())]
     _log_summary({
         "design": root,

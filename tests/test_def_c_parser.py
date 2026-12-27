@@ -12,6 +12,7 @@ import io
 import logging
 import re
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -301,7 +302,7 @@ def test_c_parser_falls_back_safely_on_swapped_regex(tmp_path):
         CompiledRe.re_wire_token = previous
 
 
-def test_fallback_is_refused_after_callbacks_have_emitted(tmp_path, monkeypatch):
+def test_fallback_after_component_callbacks_replays_without_duplicates(tmp_path, monkeypatch):
     path = tmp_path / "nonascii.def"
     path.write_text(
         "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
@@ -311,10 +312,16 @@ def test_fallback_is_refused_after_callbacks_have_emitted(tmp_path, monkeypatch)
         "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
     monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
     sink = []
-    with pytest.raises(RuntimeError, match="def_parser='python'"):
-        with contextlib.redirect_stdout(io.StringIO()):
-            cparser.CDefParser(str(path), component_sink=lambda *a: sink.append(a))
-    assert len(sink) == 1                    # emitted once, not duplicated by a fallback
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = cparser.CDefParser(str(path), component_sink=lambda *a: sink.append(a))
+    py_sink = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        py = DefParser(str(path), component_sink=lambda *a: py_sink.append(a))
+    assert got.backend_used == "python_fallback"
+    assert got.fallback_reason == "non-ascii DEF"
+    assert sink == py_sink
+    assert [item[0] for item in sink] == ["u1", "u2"]   # each callback once, no duplicates
+    assert _state(got) == _state(py)
 
 
 def test_missing_extension_reports_build_hint(monkeypatch, tmp_path):
@@ -322,6 +329,69 @@ def test_missing_extension_reports_build_hint(monkeypatch, tmp_path):
     monkeypatch.setattr(cparser, "_EXT_ERROR", ImportError("simulated missing extension"))
     with pytest.raises(RuntimeError, match="deploy_def_c_ext.py"):
         cparser.parser_class("c")
+
+
+@pytest.mark.parametrize("fake", [
+    SimpleNamespace(protocol_version="1"),
+    SimpleNamespace(),
+])
+def test_extension_protocol_mismatch_reports_rebuild_hint(monkeypatch, fake):
+    monkeypatch.setattr(cparser, "_EXT", fake)
+    monkeypatch.setattr(cparser, "_EXT_ERROR", None)
+    assert not cparser.is_available()
+    with pytest.raises(RuntimeError, match="deploy_def_c_ext.py"):
+        cparser.parser_class("c")
+
+
+MULTILINE_DIEAREA = """\
+VERSION 5.8 ;
+DESIGN multiline ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 1000 0 )
+  ( 1000 400 ) ( 800 400 )
+  ( 800 800 ) ( 200 800 )
+  ( 200 400 ) ( 0 400 ) ;
+COMPONENTS 1 ;
+- u1 C1 + PLACED ( 0 0 ) N ;
+END COMPONENTS
+END DESIGN
+"""
+
+
+def test_multiline_diearea_parses_in_c_issue_14(tmp_path):
+    path = tmp_path / "multiline.def"
+    path.write_text(MULTILINE_DIEAREA)
+    py = _quiet(DefParser, str(path), **ALL)
+    cparser.reset_stats()
+    got = _quiet(cparser.CDefParser, str(path), **ALL)
+    assert got.backend_used == "c"
+    assert cparser.get_stats()["fallbacks"] == 0
+    assert cparser.get_stats()["c_parses"] == 1
+    assert got.getDieArea() == py.getDieArea()
+    assert got.shape() == py.shape()
+    assert got.getWidth() == py.getWidth() == 1000
+    assert got.getHeight() == py.getHeight() == 800
+    assert _state(got) == _state(py)
+
+
+def test_fallback_prefix_mismatch_is_reported(tmp_path, monkeypatch):
+    path = tmp_path / "nonascii.def"
+    path.write_text(
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
+        "- u1 C1 + PLACED ( 0 0 ) N ;\n"
+        "# padding " + "x" * 120 + "\n"
+        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+    monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
+
+    class FakeParser:
+        def __init__(self, *args, **kwargs):
+            self.designName = "fake"
+
+    monkeypatch.setattr(cparser, "BASE_DEF_PARSER", FakeParser)
+    with pytest.raises(RuntimeError, match="did not reproduce that prefix"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            cparser.CDefParser(str(path), component_sink=lambda *a: None)
 
 
 NDR_EDGE = """\
@@ -464,7 +534,7 @@ def test_heartbeat_or_warning_does_not_block_fallback(tmp_path, monkeypatch):
     assert any(msg.startswith("Read DEF ") for msg in msgs)
 
 
-def test_heartbeat_and_net_sink_callback_block_fallback(tmp_path, monkeypatch):
+def test_heartbeat_and_net_sink_fallback_replays_without_duplicates(tmp_path, monkeypatch):
     path = tmp_path / "sink_late_unsupported.def"
     path.write_text(
         "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
@@ -476,23 +546,54 @@ def test_heartbeat_and_net_sink_callback_block_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
     lines = path.read_text().splitlines(True)
     seen = []
-    with pytest.raises(RuntimeError, match="def_parser='python'"):
-        with contextlib.redirect_stdout(io.StringIO()):
-            cparser.CDefParser(str(path), lines=lines, parse_net=True,
-                               sink=lambda net, *a: seen.append(net.net_name))
-    assert seen == ["n1"]                    # emitted once, fallback refused
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = cparser.CDefParser(str(path), lines=lines, parse_net=True,
+                                 sink=lambda net, *a: seen.append(net.net_name))
+    py_seen = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        py = DefParser(str(path), lines=lines, parse_net=True,
+                       sink=lambda net, *a: py_seen.append(net.net_name))
+    assert got.backend_used == "python_fallback"
+    assert seen == py_seen == ["n1", "n2", "n3"]
+    assert _state(got) == _state(py)
 
-    # A late unsupported line after a component sink callback refuses fallback too.
+    # A late unsupported line after a component sink callback also replays the remainder.
     comp_path = tmp_path / "comp_late_unsupported.def"
     comp_path.write_text(
         "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
         "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
         "- u1 C1 + PLACED ( 0 0 ) N ;\n"
         "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+    lines = comp_path.read_text().splitlines(True)
     seen_comp = []
-    with pytest.raises(RuntimeError, match="def_parser='python'"):
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = cparser.CDefParser(str(comp_path), lines=lines,
+                                 component_sink=lambda *a: seen_comp.append(a))
+    py_comp = []
+    with contextlib.redirect_stdout(io.StringIO()):
+        py = DefParser(str(comp_path), lines=lines,
+                       component_sink=lambda *a: py_comp.append(a))
+    assert got.backend_used == "python_fallback"
+    assert seen_comp == py_comp
+    assert [item[0] for item in seen_comp] == ["u1", "u2"]
+    assert _state(got) == _state(py)
+
+
+def test_malformed_component_after_callback_matches_python_exception(tmp_path):
+    path = tmp_path / "bad_comp.def"
+    path.write_text(
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
+        "- u1 C1 + PLACED ( 0 0 ) N ;\n"
+        "- u2 C2 + PLACED ;\nEND COMPONENTS\nEND DESIGN\n")
+    outcomes = []
+    for cls in (DefParser, cparser.CDefParser):
+        calls = []
         with contextlib.redirect_stdout(io.StringIO()):
-            cparser.CDefParser(str(comp_path),
-                               lines=comp_path.read_text().splitlines(True),
-                               component_sink=lambda *a: seen_comp.append(a))
-    assert len(seen_comp) == 1
+            try:
+                cls(str(path), lines=path.read_text().splitlines(True),
+                    component_sink=lambda *a: calls.append(a))
+            except Exception as exc:  # noqa: BLE001 - compare failure policy
+                outcomes.append((type(exc), str(exc), [c[0] for c in calls]))
+    assert outcomes[0] == outcomes[1]
+    assert outcomes[1][2] == ["u1"]

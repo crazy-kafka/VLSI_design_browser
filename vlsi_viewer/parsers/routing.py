@@ -36,6 +36,7 @@ from typing import AnyStr, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import parser_log
 from .DEF import DefParser
 from .LEF import TlefParser
 
@@ -1140,7 +1141,7 @@ class DefRouting:
     """
 
     def __init__(self, path, design_name, db_unit, boundary, components, tracks, ndrs,
-                 stats: Dict = None):
+                 stats: Dict = None, parser_backend: str = "python"):
         self.path = path
         self.design_name = design_name
         self.db_unit = db_unit
@@ -1151,6 +1152,7 @@ class DefRouting:
         # What the text was like - statement sizes, points, layer names. See
         # `DefParser.getStats`.
         self.stats = dict(stats or {})
+        self.parser_backend = parser_backend
 
 
 def parse_def(def_path: AnyStr, stream: Optional[ShapeStream] = None,
@@ -1195,11 +1197,21 @@ def parse_def(def_path: AnyStr, stream: Optional[ShapeStream] = None,
     _warn_on_count_mismatch(def_path, "SPECIALNETS", parser.declared_special_nets,
                             parser.n_special_nets)
 
+    effective = parser_log.effective_backend(parser, def_parser)
+    if lines is None:
+        parser_log.log_parser_info(logger, "parse_def", def_parser, parser=parser,
+                                   path=def_path)
+    else:
+        logger.debug("parse_def: DEF parser: %s",
+                     parser_log.describe_parser(
+                         def_parser, effective=effective,
+                         reason=parser_log.fallback_reason(parser),
+                         protocol=getattr(parser, "backend_protocol", None)))
     return DefRouting(def_path, parser.designName or top, db_unit, boundary,
                       parser.getAllComponents(), parser.getTracks(),
                       {name: _scaled_rule(rule, db_unit)
                        for name, rule in parser.getNdrRules().items()},
-                      parser.getStats())
+                      parser.getStats(), parser_backend=effective)
 
 
 def _scaled_rule(rule, db_unit):

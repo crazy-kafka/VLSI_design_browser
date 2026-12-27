@@ -185,13 +185,16 @@ subcommands; `build_metal(..., def_parser="c")` and `parse_parallel`/`parse_chun
 it to `--jobs` worker processes. The C parser consumes bounded text chunks through the
 same file / `.gz` / `lines=` inputs as `DefParser` (concrete list/tuple `lines=` are
 consumed directly without a copy/join pass), preserves the streaming sink and
-progress/cancel contracts, and raises `RuntimeError` if selected without a built
-extension. Unsupported syntax is detected conservatively: it falls back to the Python
-parser as long as no sink/component callback has emitted data; warnings/progress lines
-(including a heartbeat before a late unsupported construct) do not block fallback and may
-be repeated, while fallback after data callbacks raises a clear beta error rather than
-emitting duplicate callbacks. It is single-threaded inside a worker process (no GIL
-release / internal thread pool); use `--jobs` for multi-core.
+progress/cancel contracts, and raises `RuntimeError` with a rebuild hint if selected
+without a built or protocol-compatible extension (stale binaries are rejected at load; the
+deploy script smoke-launches `CDefParser` on a tiny in-memory DEF). Unsupported syntax is
+detected conservatively and falls back to the Python parser; warnings/progress lines
+(including a heartbeat before a late unsupported construct) may be repeated, and any
+sink/component callbacks already emitted by C are skipped during the fallback replay so
+sinks receive each remaining callback exactly once. Logs from `def`, `metal`, `parse_def`
+and `--jobs` workers report the selected/effective parser type, extension protocol,
+fallback reason and fallback summary. It is single-threaded inside a worker process (no
+GIL release / internal thread pool); use `--jobs` for multi-core.
 
 Reproducible benchmark (generates deterministic temporary fixtures, checks Python/C parity,
 and reports timings, throughput, fallbacks and peak memory):
