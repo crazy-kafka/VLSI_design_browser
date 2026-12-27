@@ -245,3 +245,37 @@ Note: Deliberate baseline-parity behaviors documented in `def_c_parser_multiline
 | **P2** | Pure-Python `DefParser` / `VerilogParser` / `LefParser` grammar hardening | Bug | Medium–Large | Broad EDA dialect compatibility |
 | **P2** | Giant power-net streaming in C + `bytes`-chunk ingest + C packed-rect `ShapeStream` batching + `Reader` acceleration | Perf | Large | Multi-GB / `--jobs` real-chip turnaround |
 | **P2** | Spinbox debounce / tree expand restore / `SearchDialog` skip bars / `layout_map` `int32` acc | Perf | Small–Medium | Smoother UI and lower peak RAM |
+
+---
+
+## Resolution status (follow-up pass, 2026-12-27)
+
+**Implemented and verified** (full suite 1152 passed):
+- C extension safety: integer boundary/overflow fixes and `INT64_MIN`, NDR float range-check ordering and
+  safe fallback for out-of-range huge values, `snprintf` truncation clamping, `vias_setdefault` OOM
+  propagation, `buf_reserve` overflow guards, `lines=` list mutation detection, DIEAREA span overflow
+  fallback, component trailing-tab scan.
+- Facade/deploy: explicit UTF-8 DEF decoding across C/Python/parallel paths, Path support and file-handle
+  cleanup, per-worker parser stats deltas, `effective=none (no DEF parsed)` logging, Windows-safe `--cc`
+  splitting, and a lock around global C-parser stats.
+- General correctness: MetalPanel unusable-layer initialization, PhysicalData descendant slicing,
+  TlefParser skipTo/property/NONDEFAULTRULE/layer-name fixes, LefParser exact END matching/bounds/regexes,
+  ShapeStream per-end special-wire extensions + `add_batch` counters/flush + multipart polygons,
+  convert `_NAME_FLAGS` case/grouping fixes, Reader `END   ` guard/encoding/collision-safe unpacking, metal
+  writer cleanup on failure, genericView typo/import cleanup, and GUI worker-pool shutdown hooks.
+- C performance quick wins: monotonic via cursor, `find_next_form` candidate skip, first-form reuse,
+  combined `scan_tail` pass, length-bounded `memchr` `contains`, span copies in pins/blockages, and
+  heartbeat clock throttling (preserving `HEARTBEAT_SECONDS == 0` behavior). Benchmark sanity on
+  `routed_mixed`: parse 0.0122 s (5.08x), parse_def+ShapeStream 0.0250 s (3.91x), parity OK, 0 fallbacks.
+
+**Not reproduced / not applicable:**
+- Part A item A3 (`metrics._flatten` empty-design crash at cited lines): current `_build_hierarchy` and
+  `InstanceTable.flatten` handle empty designs (added regression test `test_empty_design_builds_without_flatten_crash`);
+  no metrics rewrite was made.
+
+**Deferred (P2 / needs separate design):**
+- Verilog parser grammar/comment/cycle rewrite; pure-Python DEF dialect overhaul; giant power-net
+  incremental streaming; C `bytes` chunk ingest; native C ShapeStream batches; Parallel Reader scan
+  acceleration; vectorized physical/assembler walks; layout-map memory bounds; fill sample-list bounds;
+  UI spinbox/tree perf; `_read_head` 64 KiB limit; macro/physical-only semantic redesign; single-point
+  `DefSWire` PATH classification (needs a reference-semantics test).

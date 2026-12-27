@@ -164,7 +164,6 @@ class MetalPanel(QWidget):
         for row, layer in enumerate(self.data.layers, start=1):
             check = QCheckBox(layer.name)
             check.setChecked(True)
-            check.stateChanged.connect(self._on_layers)
             if not layer.usable:
                 check.setChecked(False)
                 check.setEnabled(False)
@@ -181,6 +180,7 @@ class MetalPanel(QWidget):
                 cell.setToolTip(self._layer_tooltip(layer))
                 grid.addWidget(cell, row, column)
             self._boxes[layer.name] = (check, value)
+            check.stateChanged.connect(self._on_layers)
         grid.setRowStretch(len(self.data.layers) + 1, 1)
         # Leftover width goes to an empty column rather than to the last data column, so the
         # headings stay directly over the numbers they name.

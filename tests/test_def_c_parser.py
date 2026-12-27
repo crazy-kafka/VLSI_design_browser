@@ -154,7 +154,7 @@ def test_c_parser_matches_python_on_committed_samples(path, options):
 def test_c_parser_matches_python_for_gz_lines_and_tiny_chunks(tmp_path, monkeypatch):
     text = EDGE
     path = tmp_path / "edge.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     gz = tmp_path / "edge.def.gz"
     with gzip.open(gz, "wb") as fh:
         fh.write(text.encode("utf-8"))
@@ -172,7 +172,7 @@ def test_c_parser_matches_python_for_gz_lines_and_tiny_chunks(tmp_path, monkeypa
 
 def test_c_parser_callbacks_filters_and_skip_components(tmp_path):
     path = tmp_path / "filters.def"
-    path.write_text(EDGE)
+    path.write_text(EDGE, encoding="utf-8")
 
     def collect(backend):
         calls = []
@@ -288,7 +288,7 @@ def test_c_parser_works_in_metal_jobs_workers(monkeypatch):
 
 def test_c_parser_falls_back_safely_on_swapped_regex(tmp_path):
     path = tmp_path / "edge.def"
-    path.write_text(EDGE)
+    path.write_text(EDGE, encoding="utf-8")
     previous = CompiledRe.re_wire_token
     swapped = re.compile("(?:" + previous.pattern + ")")
     try:
@@ -309,7 +309,7 @@ def test_fallback_after_component_callbacks_replays_without_duplicates(tmp_path,
         "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
         "- u1 C1 + PLACED ( 0 0 ) N ;\n"
         "# padding " + "x" * 120 + "\n"
-        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n", encoding="utf-8")
     monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
     sink = []
     with contextlib.redirect_stdout(io.StringIO()):
@@ -360,7 +360,7 @@ END DESIGN
 
 def test_multiline_diearea_parses_in_c_issue_14(tmp_path):
     path = tmp_path / "multiline.def"
-    path.write_text(MULTILINE_DIEAREA)
+    path.write_text(MULTILINE_DIEAREA, encoding="utf-8")
     py = _quiet(DefParser, str(path), **ALL)
     cparser.reset_stats()
     got = _quiet(cparser.CDefParser, str(path), **ALL)
@@ -381,7 +381,7 @@ def test_fallback_prefix_mismatch_is_reported(tmp_path, monkeypatch):
         "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
         "- u1 C1 + PLACED ( 0 0 ) N ;\n"
         "# padding " + "x" * 120 + "\n"
-        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n", encoding="utf-8")
     monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
 
     class FakeParser:
@@ -427,7 +427,7 @@ def _capture(cls, *args, **kwargs):
 
 def test_ndr_without_layer_matches_python_warning_and_state(tmp_path):
     path = tmp_path / "ndr.def"
-    path.write_text(NDR_EDGE)
+    path.write_text(NDR_EDGE, encoding="utf-8")
     py, py_msgs = _capture(DefParser, str(path), **ALL)
     got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
     assert got.backend_used == "c"
@@ -444,7 +444,7 @@ def test_ndr_without_layer_matches_python_warning_and_state(tmp_path):
 ])
 def test_malformed_ndr_falls_back_safely(tmp_path, caplog, bad_clause):
     path = tmp_path / "bad_ndr.def"
-    path.write_text(NDR_EDGE.replace("+ LAYER M1 WIDTH 100 SPACING 20", bad_clause))
+    path.write_text(NDR_EDGE.replace("+ LAYER M1 WIDTH 100 SPACING 20", bad_clause), encoding="utf-8")
     cparser.reset_stats()
     with caplog.at_level(logging.WARNING, logger="vlsi_viewer.parsers.DEF.cparser"):
         got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
@@ -459,10 +459,10 @@ def test_malformed_ndr_falls_back_safely(tmp_path, caplog, bad_clause):
 
 def test_repeated_ndr_parses_do_not_leak_or_crash(tmp_path):
     good = tmp_path / "ndr_good.def"
-    good.write_text(NDR_EDGE)
+    good.write_text(NDR_EDGE, encoding="utf-8")
     bad = tmp_path / "ndr_bad.def"
     bad.write_text(NDR_EDGE.replace(
-        "+ LAYER M1 WIDTH 100 SPACING 20", "+ LAYER M1 WIDTH " + "9" * 80))
+        "+ LAYER M1 WIDTH 100 SPACING 20", "+ LAYER M1 WIDTH " + "9" * 80), encoding="utf-8")
     expected = _state(_capture(DefParser, str(good), **ALL)[0])
     # Warm up both success and fallback paths so module-level class caches exist
     # before measuring refcounts.
@@ -501,8 +501,8 @@ def test_heartbeat_or_warning_does_not_block_fallback(tmp_path, monkeypatch):
         NDR_EDGE.replace(
             "- u1 C1 + PLACED ( 0 0 ) N ;\n",
             "- u1 C1 + PLACED ( 0 0 ) N ;\n- u2 中 + PLACED ( 10 10 ) N ;\n")
-        .replace("COMPONENTS 1 ;", "COMPONENTS 2 ;"))
-    lines = path.read_text().splitlines(True)
+        .replace("COMPONENTS 1 ;", "COMPONENTS 2 ;"), encoding="utf-8")
+    lines = path.read_text(encoding="utf-8").splitlines(True)
     py, _ = _capture(DefParser, str(path), **ALL)
 
     # Warning-only (no heartbeat): C emits the NDR warning, then falls back.
@@ -542,9 +542,9 @@ def test_heartbeat_and_net_sink_fallback_replays_without_duplicates(tmp_path, mo
         "- n1 ( u1 A ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
         "- n2 ( u1 Z ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
         "- n3 中 ( u2 A ) + ROUTED M1 ( 0 0 ) ( 100 0 ) ;\n"
-        "END NETS\nEND DESIGN\n")
+        "END NETS\nEND DESIGN\n", encoding="utf-8")
     monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
-    lines = path.read_text().splitlines(True)
+    lines = path.read_text(encoding="utf-8").splitlines(True)
     seen = []
     with contextlib.redirect_stdout(io.StringIO()):
         got = cparser.CDefParser(str(path), lines=lines, parse_net=True,
@@ -563,8 +563,8 @@ def test_heartbeat_and_net_sink_fallback_replays_without_duplicates(tmp_path, mo
         "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
         "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
         "- u1 C1 + PLACED ( 0 0 ) N ;\n"
-        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
-    lines = comp_path.read_text().splitlines(True)
+        "- u2 中 + PLACED ( 10 10 ) N ;\nEND COMPONENTS\nEND DESIGN\n", encoding="utf-8")
+    lines = comp_path.read_text(encoding="utf-8").splitlines(True)
     seen_comp = []
     with contextlib.redirect_stdout(io.StringIO()):
         got = cparser.CDefParser(str(comp_path), lines=lines,
@@ -585,13 +585,13 @@ def test_malformed_component_after_callback_matches_python_exception(tmp_path):
         "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
         "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 2 ;\n"
         "- u1 C1 + PLACED ( 0 0 ) N ;\n"
-        "- u2 C2 + PLACED ;\nEND COMPONENTS\nEND DESIGN\n")
+        "- u2 C2 + PLACED ;\nEND COMPONENTS\nEND DESIGN\n", encoding="utf-8")
     outcomes = []
     for cls in (DefParser, cparser.CDefParser):
         calls = []
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                cls(str(path), lines=path.read_text().splitlines(True),
+                cls(str(path), lines=path.read_text(encoding="utf-8").splitlines(True),
                     component_sink=lambda *a: calls.append(a))
             except Exception as exc:  # noqa: BLE001 - compare failure policy
                 outcomes.append((type(exc), str(exc), [c[0] for c in calls]))

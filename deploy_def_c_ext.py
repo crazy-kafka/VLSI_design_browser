@@ -112,21 +112,12 @@ def _check_source_and_headers():
 
 
 def _build_with_distutils(target, includes):
-    if os.name == "nt":
-        # Standard setuptools/distutils MSVC path.
-        try:
-            from setuptools import Extension, Distribution
-            from setuptools.command.build_ext import build_ext
-        except ImportError:
-            from distutils.core import Extension, Distribution
-            from distutils.command.build_ext import build_ext
-    else:
-        try:
-            from setuptools import Extension, Distribution
-            from setuptools.command.build_ext import build_ext
-        except ImportError:
-            from distutils.core import Extension, Distribution
-            from distutils.command.build_ext import build_ext
+    try:
+        from setuptools import Extension, Distribution
+        from setuptools.command.build_ext import build_ext
+    except ImportError:
+        from distutils.core import Extension, Distribution
+        from distutils.command.build_ext import build_ext
 
     ext = Extension(MODULE_NAME, [str(SOURCE)])
     dist = Distribution({"name": "vlsi-viewer-def-c", "ext_modules": [ext]})
@@ -155,8 +146,25 @@ def _build_with_distutils(target, includes):
         _replace_target(candidates[0], target)
 
 
+def _split_cc_command(cc_command, windows=None):
+    """Split ``--cc`` preserving Windows backslash paths and quoted executable paths."""
+    if not isinstance(cc_command, str):
+        return list(cc_command)
+    if windows is None:
+        windows = os.name == "nt"
+    args = shlex.split(cc_command, posix=not windows)
+    if windows:
+        cleaned = []
+        for arg in args:
+            if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"'):
+                arg = arg[1:-1]
+            cleaned.append(arg)
+        return cleaned
+    return args
+
+
 def _build_with_cc(cc_command, target, includes):
-    args = shlex.split(cc_command, posix=True) if isinstance(cc_command, str) else list(cc_command)
+    args = _split_cc_command(cc_command)
     if not args:
         raise RuntimeError("empty --cc command")
     exe_name = Path(args[0]).name.lower()

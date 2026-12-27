@@ -144,10 +144,14 @@ class PhysicalData:
         cached = self._slice_cache.get(path)
         if cached is not None:
             return cached
-        # The upper bound includes the path separator so a sibling whose name
-        # merely extends the queried path (TOP/cpu vs TOP/cpu_aux) is excluded.
-        left = int(np.searchsorted(self._leaf_paths, path, side="left"))
-        right = int(np.searchsorted(self._leaf_paths, path + "/￿", side="left"))
+        # Descendants start after the separator so siblings such as TOP/cpu-0 or
+        # TOP/cpu.1 (characters sorting before '/') are excluded. An exact leaf path is
+        # included explicitly if present.
+        paths = self._leaf_paths
+        left = int(np.searchsorted(paths, path, side="left"))
+        if not (left < len(paths) and paths[left] == path):
+            left = int(np.searchsorted(paths, path + "/", side="left"))
+        right = int(np.searchsorted(paths, path + "/￿", side="left"))
         cached = slice(left, right)
         if len(self._slice_cache) < self._slice_cache_limit:
             self._slice_cache[path] = cached

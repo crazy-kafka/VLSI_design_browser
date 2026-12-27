@@ -759,4 +759,4 @@ def test_a_gzipped_def_is_unpacked_once_and_removed_again(tmp_path, monkeypatch)
                            [os.path.join(SAMPLE, "tech.lef")], grid_size=10.0, jobs=2,
                            work_dir=str(tmp_path))
     assert data.totals["emitted"] > 0
-    assert not (tmp_path / "sub.def.unpacked").exists()
+    assert not list(tmp_path.glob("*.unpacked"))

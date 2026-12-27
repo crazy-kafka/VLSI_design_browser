@@ -44,9 +44,11 @@ class TlefParser:
                 cursor = self.__skipTo(lines, cursor,
                                        pattern=CompiledRe.re_end_property_definitions)
             elif via_match := CompiledRe.re_via.search(lines[cursor]):
-                cursor = self.__skipTo(lines, cursor, f'END {via_match["VIA"]}')
+                cursor = self.__skipTo(lines, cursor, via_match["VIA"])
             elif via_rule_match := CompiledRe.re_via_rule.search(lines[cursor]):
-                cursor = self.__skipTo(lines, cursor, f'END {via_rule_match["VIARULE"]}')
+                cursor = self.__skipTo(lines, cursor, via_rule_match["VIARULE"])
+            elif nond_match := CompiledRe.re_nond_rule.search(lines[cursor]):
+                cursor = self.__skipTo(lines, cursor, nond_match["NOND"])
 
     @staticmethod
     def __skipTo(lines, cursor, end_text=None, pattern=None, raw=False) -> int:
@@ -175,10 +177,11 @@ class TlefParser:
         project uses; everything else is a mini-language belonging to its property.
         """
         if CompiledRe.re_property_one_line.search(lines[cursor]):
+            self.__applyProperty(layer, lines[cursor])
             return cursor
         text = lines[cursor]
         while cursor < len(lines) - 1:
-            if text.count('"') % 2 == 0 and ';' in text:
+            if self.__property_terminated(text):
                 break
             cursor += 1
             line = lines[cursor]
@@ -196,6 +199,17 @@ class TlefParser:
             text += line
         self.__applyProperty(layer, text)
         return cursor
+
+    @staticmethod
+    def __property_terminated(text: str) -> bool:
+        """Whether ``text`` has a semicolon outside quoted property strings."""
+        in_quote = False
+        for ch in text:
+            if ch == '"':
+                in_quote = not in_quote
+            elif ch == ';' and not in_quote:
+                return True
+        return False
 
     @staticmethod
     def __applyProperty(layer, text: str) -> None:
@@ -233,6 +247,11 @@ class TlefParser:
 
 
 class LefParser:
+    @staticmethod
+    def _end_matches(line: str, name: str) -> bool:
+        """True only for a standalone ``END <name>`` line (not END PORT / END AND2)."""
+        return re.match(rf'^\s*END\s+{re.escape(name)}\s*;?\s*$', line) is not None
+
 
     def __init__(self, lef_list: List[str]):
         Print(f'Start parsing Lef files')
@@ -272,7 +291,8 @@ class LefParser:
                 out_pin_num = 0
                 inout_pin_num = 0
                 cursor += 1
-                while cursor < self.lines_len and macro_end not in lef_lines[cursor]:
+                while cursor < self.lines_len and not self._end_matches(
+                        lef_lines[cursor], macro_name):
                     match_class = CompiledRe.re_class.search(lef_lines[cursor])
                     if match_class:
                         this_macro.setClassType(match_class.group(1))
@@ -295,7 +315,8 @@ class LefParser:
                             # drawn as several rectangles is still one point in the
                             # pin-density map. ``shape`` above keeps its last-RECT meaning.
                             union = None
-                            while pin_end not in lef_lines[cursor]:
+                            while cursor < self.lines_len and not self._end_matches(
+                                    lef_lines[cursor], pin_name):
                                 direction_match = CompiledRe.re_direction.search(lef_lines[cursor])
                                 if direction_match:
                                     direction = direction_match.group(1)
@@ -370,7 +391,7 @@ class LefParser:
         """
         layer = None
         cursor += 1
-        while cursor < self.lines_len - 1:
+        while cursor < self.lines_len:
             line = lef_lines[cursor]
             if CompiledRe.re_obs_end.search(line):
                 break

@@ -927,6 +927,17 @@ class LayoutView(QWidget):
         self._view.fit()
 
 
+    def shutdown_workers(self):
+        for name in ("_contour_worker", "_shadow_worker"):
+            worker = getattr(self, name, None)
+            if worker is not None:
+                worker.shutdown()
+
+    def closeEvent(self, event):
+        self.shutdown_workers()
+        super().closeEvent(event)
+
+
 class LegendWidget(QWidget):
     """A vertical thermal legend overlaid on the layout view.
 

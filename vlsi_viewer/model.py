@@ -175,6 +175,11 @@ class _LazyDensity(QObject):
         self._pending.discard(path)
         self.status.emit(len(self._pending))
 
+    def shutdown(self):
+        self._pool.clear()
+        self._pool.waitForDone()
+        self._pending.clear()
+
 
 class _ContourJob(QRunnable):
     """Compute one hierarchy's contour loops off the GUI thread."""
@@ -226,6 +231,11 @@ class ContourWorker(QObject):
     def invalidate(self):
         """Make every queued request stale (used when the contour is cleared)."""
         self._latest = None
+
+    def shutdown(self):
+        self._latest = None
+        self._pool.clear()
+        self._pool.waitForDone()
 
 
 class _ShadowJob(QRunnable):
@@ -286,6 +296,11 @@ class ShadowWorker(QObject):
     def invalidate(self):
         self._latest = None
 
+    def shutdown(self):
+        self._latest = None
+        self._pool.clear()
+        self._pool.waitForDone()
+
 
 class _RegionJob(QRunnable):
     """Build a RegionData (box scan + partial-overlap fractions) off the GUI thread."""
@@ -331,6 +346,11 @@ class RegionWorker(QObject):
 
     def invalidate(self):
         self._latest = None
+
+    def shutdown(self):
+        self._latest = None
+        self._pool.clear()
+        self._pool.waitForDone()
 
 
 def density_column(physical) -> Column:

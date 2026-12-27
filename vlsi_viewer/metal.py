@@ -1293,23 +1293,28 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
             stream.on_batch = metal_db.batch_hook(tech, writer)
         # The components were read in pass 1; this pass wants the wiring, and re-building
         # three million DefComponents that nothing reads costs memory for nothing.
+        failed = False
         try:
             routing = (parse_def(path, stream=stream, skip_components=True, cancel=cancel,
                                  def_parser=def_parser)
                        if def_parser != "python" else
                        parse_def(path, stream=stream, skip_components=True, cancel=cancel))
+            stream.flush()
         except Cancelled:
             # Keep what was read: the geometry is already in this block's own sink, and with a
             # sink per block rather than one shared one, dropping it here would lose the
             # partially measured block the interrupt is supposed to preserve.
             stream.flush()
-            if writer is not None:
-                writer.close()
             sink.add_grids(block_sink.grids())
             raise
-        stream.flush()
-        if writer is not None:
-            writer.close()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            if writer is not None:
+                writer.close()
+                if failed:
+                    _remove_parts([writer.path])
         stats = routing.stats
         for key in ("forms", "points", "lines", "rects", "statement_lines_max",
                     "statement_chars_max", "points_max"):

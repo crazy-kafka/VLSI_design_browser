@@ -554,15 +554,39 @@ class ShapeStream:
                 bucket = self._pending[(layer_index, scope)] = [[], [], [], []]
             for column in range(4):
                 bucket[column].append(values[:, column])
+            count = len(values)
+            if count:
+                placed = len(self.frames) or 1
+                row = self.by_layer[layer_index]
+                row[L_SHAPES] += count * placed
+                row[L_SIGNAL if scope == SIGNAL else L_POWER] += count * placed
+                self.n_emitted += count * placed
+                self._count += count
+                if self._count >= self.batch:
+                    self.flush()
             return
         if kind == "diagonals":
-            for x0, y0, x1, y1, half in values:
-                self._diagonals.append((layer_index, scope, x0, y0, x1, y1, half))
+            count = len(values)
+            if count:
+                placed = len(self.frames) or 1
+                row = self.by_layer[layer_index]
+                row[L_DIAGONALS] += count
+                row[L_SIGNAL if scope == SIGNAL else L_POWER] += count * placed
+                for x0, y0, x1, y1, half in values:
+                    self._diagonals.append((layer_index, scope, x0, y0, x1, y1, half))
+                if len(self._diagonals) >= self.batch:
+                    self.flush()
             return
         if kind == "polygons":
             # Rings are placed straight away, as the parser does: they are not buffered, so
             # there is nothing for `flush` to hand over later.
-            self._emit_polygon(self.tech.layers[layer_index], scope, values)
+            layer = self.tech.layers[layer_index]
+            self._emit_polygon(layer, scope, values)
+            placements = len(self.frames) or 1
+            self.n_emitted += placements
+            row = self.by_layer[layer.index]
+            row[L_SHAPES] += placements
+            row[L_SIGNAL if scope == SIGNAL else L_POWER] += placements
             return
         raise ValueError(f"unknown batch kind {kind!r}")
 
@@ -776,7 +800,8 @@ class ShapeStream:
                             row[L_JOGS] += 1
                             continue
                 half = width / 2.0
-                extension = max(swire.e0 or 0, swire.e1 or 0) / db_unit
+                ext0 = (swire.e0 or 0) / db_unit
+                ext1 = (swire.e1 or 0) / db_unit
                 if y0 == y1:
                     ya = y0 / db_unit
                     lo_y = ya - half
@@ -787,8 +812,12 @@ class ShapeStream:
                         lo_x, hi_x = xa, xb
                     else:
                         lo_x, hi_x = xb, xa
-                    lo_x -= extension
-                    hi_x += extension
+                    if x0 <= x1:
+                        lo_x -= ext0
+                        hi_x += ext1
+                    else:
+                        lo_x -= ext1
+                        hi_x += ext0
                 else:
                     xa = x0 / db_unit
                     lo_x = xa - half
@@ -799,8 +828,12 @@ class ShapeStream:
                         lo_y, hi_y = ya, yb
                     else:
                         lo_y, hi_y = yb, ya
-                    lo_y -= extension
-                    hi_y += extension
+                    if y0 <= y1:
+                        lo_y -= ext0
+                        hi_y += ext1
+                    else:
+                        lo_y -= ext1
+                        hi_y += ext0
                 if hi_x - lo_x <= 0 or hi_y - lo_y <= 0:
                     self.n_degenerate += 1
                     row[L_DEGENERATE] += 1
@@ -1012,11 +1045,13 @@ class ShapeStream:
             self.n_via += 1
             self.by_layer[layer.index][L_VIAS] += 1
             return
-        extension = max(swire.e0 or 0, swire.e1 or 0) / self.db_unit
+        e0 = (swire.e0 or 0) / self.db_unit
+        e1 = (swire.e1 or 0) / self.db_unit
         self._add_wire(layer, scope, swire.x0, swire.y0, swire.x1, swire.y1,
-                       swire.width / self.db_unit, layer.spacing, extension)
+                       swire.width / self.db_unit, layer.spacing, e0, e1)
 
-    def _add_wire(self, layer, scope, x0, y0, x1, y1, width, spacing, extension) -> None:
+    def _add_wire(self, layer, scope, x0, y0, x1, y1, width, spacing, extension,
+                  extension_end=None) -> None:
         """One wire segment, as its keep-out rectangle (or as a diagonal centre line)."""
         if width <= 0:
             self.n_usable_layer_missing += 1
@@ -1045,11 +1080,13 @@ class ShapeStream:
                 self.flush()
             return
         self._add_box(layer, scope, x0, y0, x1, y1, spacing, width=width,
-                      extension=extension)
+                      extension=extension, extension_end=extension_end)
 
     def _add_box(self, layer, scope, x0, y0, x1, y1, spacing, width=0.0,
-                 extension=0.0) -> None:
+                 extension=0.0, extension_end=None) -> None:
         """Axis-aligned footprint grown by half the spacing rule on every side."""
+        if extension_end is None:
+            extension_end = extension
         grow = spacing / 2.0
         lo_x, hi_x = sorted((x0 / self.db_unit, x1 / self.db_unit))
         lo_y, hi_y = sorted((y0 / self.db_unit, y1 / self.db_unit))
@@ -1058,13 +1095,21 @@ class ShapeStream:
             if x0 == x1:
                 lo_x -= width / 2.0
                 hi_x += width / 2.0
-                lo_y -= extension
-                hi_y += extension
+                if y0 <= y1:
+                    lo_y -= extension
+                    hi_y += extension_end
+                else:
+                    lo_y -= extension_end
+                    hi_y += extension
             else:
                 lo_y -= width / 2.0
                 hi_y += width / 2.0
-                lo_x -= extension
-                hi_x += extension
+                if x0 <= x1:
+                    lo_x -= extension
+                    hi_x += extension_end
+                else:
+                    lo_x -= extension_end
+                    hi_x += extension
         if hi_x - lo_x <= 0 or hi_y - lo_y <= 0:
             self.n_degenerate += 1
             self.by_layer[layer.index][L_DEGENERATE] += 1
@@ -1114,22 +1159,38 @@ class ShapeStream:
         if shape.is_empty or shape.area <= 0:
             return
         grow = layer.spacing / 2.0
+
+        def parts(geom):
+            if geom.is_empty:
+                return []
+            if hasattr(geom, "geoms"):
+                out = []
+                for part in geom.geoms:
+                    out.extend(parts(part))
+                return out
+            return [geom] if geom.geom_type == "Polygon" and geom.area > 0 else []
+
+        pieces = parts(shape)
         if grow > 0:
-            shape = shape.buffer(grow, join_style=2)
-        exterior = np.asarray(shape.exterior.coords, dtype=np.float64)
-        if self.on_batch is not None:
-            # One ring per call, in the block's own coordinates, before any frame. A ring is
-            # variable-length, so it travels as its own batch rather than as a column of one.
-            self.on_batch("polygons", layer.index, scope,
-                          np.round(exterior * self.db_unit).astype(np.int32))
-        self._emit_polygon(layer, scope, exterior)
-        # Counted where the screen counts it: the ring arrives once per placement, while its
-        # edges went to `n_polygon_edge` above.
+            grown = []
+            for piece in pieces:
+                grown.extend(parts(piece.buffer(grow, join_style=2)))
+            pieces = grown
         placements = len(self.frames) or 1
-        self.n_emitted += placements
         row = self.by_layer[layer.index]
-        row[L_SHAPES] += placements
-        row[L_SIGNAL if scope == SIGNAL else L_POWER] += placements
+        for piece in pieces:
+            exterior = np.asarray(piece.exterior.coords, dtype=np.float64)
+            if self.on_batch is not None:
+                # One ring per call, in the block's own coordinates, before any frame. A ring is
+                # variable-length, so it travels as its own batch rather than as a column of one.
+                self.on_batch("polygons", layer.index, scope,
+                              np.round(exterior * self.db_unit).astype(np.int32))
+            self._emit_polygon(layer, scope, exterior)
+            # Counted where the screen counts it: the ring arrives once per placement, while its
+            # edges went to `n_polygon_edge` above.
+            self.n_emitted += placements
+            row[L_SHAPES] += placements
+            row[L_SIGNAL if scope == SIGNAL else L_POWER] += placements
 
 
 class DefRouting:

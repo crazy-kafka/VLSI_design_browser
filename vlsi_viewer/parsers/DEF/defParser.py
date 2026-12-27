@@ -177,11 +177,11 @@ class DefParser:
         if lines is not None:
             self.fh = None
             self.fetchLine_method = self.fetchLineMemory
-        elif self.def_file.endswith('.gz'):
-            self.fh = gzip.open(self.def_file)
+        elif str(self.def_file).endswith('.gz'):
+            self.fh = gzip.open(self.def_file, 'rb')
             self.fetchLine_method = self.fetchLineGz
         else:
-            self.fh = open(self.def_file)
+            self.fh = open(self.def_file, 'r', encoding='utf-8')
             self.fetchLine_method = self.fetchLine
 
         self.__design_name = ''
@@ -206,13 +206,15 @@ class DefParser:
         self.declared_nets = None
         self.declared_special_nets = None
 
-        self.__parsingStart()
-
-        # A DEF handed over as text has no handle to close; `def_file` still names where it
-        # came from, which is what the log and the heartbeat use.
-        if self.fh is not None:
-            self.fh.close()
-        delattr(self, 'fh')
+        try:
+            self.__parsingStart()
+        finally:
+            # A DEF handed over as text has no handle to close; `def_file` still names where
+            # it came from, which is what the log and the heartbeat use.
+            if self.fh is not None:
+                self.fh.close()
+            if hasattr(self, 'fh'):
+                delattr(self, 'fh')
 
     def __parsingStart(self):
         t0 = time.time()
@@ -933,7 +935,7 @@ class DefParser:
 
     def fetchLineGz(self) -> AnyStr:
         self.__count_line()
-        return self.fh.readline().decode()
+        return self.fh.readline().decode('utf-8')
 
     def fetchLine(self) -> AnyStr:
         self.__count_line()

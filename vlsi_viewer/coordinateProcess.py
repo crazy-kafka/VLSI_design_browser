@@ -5,7 +5,7 @@ if TYPE_CHECKING:
     pass
 
 import numpy as np
-from utils import Print
+from .parsers._util import Print
 
 
 class Orient:

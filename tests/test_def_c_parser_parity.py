@@ -148,7 +148,7 @@ def _state(p):
 
 def _run_compare(tmp_path, text, options=None, mode="file"):
     path = tmp_path / "parity.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     opts = dict(ALL if options is None else options)
 
     def make_kwargs():
@@ -172,7 +172,7 @@ def _run_compare(tmp_path, text, options=None, mode="file"):
 
 def test_tiny_file_chunks_and_random_chunk_splits_match_python(tmp_path, monkeypatch):
     path = tmp_path / "parity.def"
-    path.write_text(PARITY_DEF)
+    path.write_text(PARITY_DEF, encoding="utf-8")
     base = _capture(DefParser, str(path), **ALL)[0]
     expected = _state(base)
 
@@ -211,7 +211,7 @@ def test_lines_forms_and_no_newline_lists_match_python(tmp_path):
     # A generator is snapshotted for a safe fallback when a late non-ASCII line arrives.
     text = PARITY_DEF.replace("DESIGN parity", "DESIGN parité")
     path = tmp_path / "nonascii.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     expected = _state(_capture(DefParser, str(path), lines=text.splitlines(True), **ALL)[0])
     got = _capture(cparser.CDefParser, str(path),
                    lines=(line for line in text.splitlines(True)), **ALL)[0]
@@ -244,7 +244,7 @@ def test_gz_tiny_byte_chunks_and_non_ascii_fallback(tmp_path, monkeypatch):
 
 def test_warnings_and_puts_match_python(tmp_path):
     path = tmp_path / "parity.def"
-    path.write_text(PARITY_DEF)
+    path.write_text(PARITY_DEF, encoding="utf-8")
     py, py_msgs = _capture(DefParser, str(path), **ALL)
     got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
     assert got.backend_used == "c"
@@ -260,7 +260,7 @@ def test_warnings_and_puts_match_python(tmp_path):
 
 def test_component_and_net_sink_callbacks_match_python(tmp_path):
     path = tmp_path / "parity.def"
-    path.write_text(PARITY_DEF)
+    path.write_text(PARITY_DEF, encoding="utf-8")
 
     def collect(cls):
         comps = []
@@ -318,7 +318,7 @@ def test_eof_and_multiline_statement_parity(tmp_path, name, text, mode):
 @pytest.mark.parametrize("mode", ["file", "lines"])
 def test_malformed_input_exception_parity(tmp_path, text, options, mode):
     path = tmp_path / "bad.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
     def outcome(cls):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -335,7 +335,7 @@ def test_malformed_input_exception_parity(tmp_path, text, options, mode):
 
 def test_cancel_and_heartbeat_parity(tmp_path, monkeypatch):
     path = tmp_path / "parity.def"
-    path.write_text(PARITY_DEF)
+    path.write_text(PARITY_DEF, encoding="utf-8")
     monkeypatch.setattr(DefParser, "HEARTBEAT_SECONDS", 0.0)
     monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
     results = []
@@ -371,7 +371,7 @@ def test_cancel_and_heartbeat_parity(tmp_path, monkeypatch):
 
 def test_fallback_after_log_only_keeps_state_and_logs_reason(tmp_path, caplog):
     path = tmp_path / "nonascii.def"
-    path.write_text(PARITY_DEF.replace("DESIGN parity", "DESIGN parité"))
+    path.write_text(PARITY_DEF.replace("DESIGN parity", "DESIGN parité"), encoding="utf-8")
     cparser.reset_stats()
     with caplog.at_level(logging.WARNING, logger="vlsi_viewer.parsers.DEF.cparser"):
         got = _capture(cparser.CDefParser, str(path), **ALL)[0]
@@ -411,7 +411,7 @@ def test_multiline_diearea_parity_across_inputs_and_chunks(tmp_path, monkeypatch
     for idx, area in enumerate((MULTILINE_AREA_8, MULTILINE_AREA_10)):
         text = _area_def(area)
         path = tmp_path / f"multi_{idx}.def"
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
         py, py_msgs = _capture(DefParser, str(path), **ALL)
         expected = _state(py)
         monkeypatch.setattr(cparser, "_CHUNK_CHARS", 1 << 20)
@@ -450,7 +450,7 @@ def test_multiline_diearea_parity_across_inputs_and_chunks(tmp_path, monkeypatch
 def test_multiline_diearea_edge_parity(tmp_path, name, area, expect_backend):
     text = _area_def(area)
     path = tmp_path / f"{name}.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     py, _ = _capture(DefParser, str(path), **ALL)
     got, _ = _capture(cparser.CDefParser, str(path), **ALL)
     assert got.backend_used == expect_backend
@@ -464,7 +464,7 @@ def test_multiline_diearea_edge_parity(tmp_path, name, area, expect_backend):
 def test_multiline_diearea_error_parity(tmp_path, name, area):
     text = _area_def(area)
     path = tmp_path / f"{name}.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
     def outcome(cls):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -485,7 +485,7 @@ def test_diearea_without_semicolon_falls_back_to_baseline(tmp_path, name, tail):
     text = ("VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
             "DIEAREA ( 0 0 ) ( 100 100 )\n" + tail)
     path = tmp_path / f"{name}.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     py, py_msgs = _capture(DefParser, str(path), **ALL)
     got, c_msgs = _capture(cparser.CDefParser, str(path), **ALL)
     assert got.backend_used == "python_fallback"
@@ -495,7 +495,7 @@ def test_diearea_without_semicolon_falls_back_to_baseline(tmp_path, name, tail):
 def test_multiline_diearea_heartbeat_and_cancel_line_tracking(tmp_path, monkeypatch):
     text = _area_def(MULTILINE_AREA_8)
     path = tmp_path / "hb.def"
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     monkeypatch.setattr(DefParser, "HEARTBEAT_SECONDS", 0.0)
     monkeypatch.setattr(cparser.CDefParser, "HEARTBEAT_SECONDS", 0.0)
     outcomes = []
@@ -556,8 +556,8 @@ def test_late_nonascii_after_component_and_net_sinks(tmp_path, monkeypatch, mode
             fh.write(LATE_NET_DEF.encode("utf-8"))
         monkeypatch.setattr(cparser, "_CHUNK_BYTES", 24)
     else:
-        path.write_text(LATE_COMPONENT_DEF)
-        net_path.write_text(LATE_NET_DEF)
+        path.write_text(LATE_COMPONENT_DEF, encoding="utf-8")
+        net_path.write_text(LATE_NET_DEF, encoding="utf-8")
         monkeypatch.setattr(cparser, "_CHUNK_CHARS", 64)
         monkeypatch.setattr(cparser, "_CHUNK_BYTES", 24)
 
@@ -597,3 +597,60 @@ def test_late_nonascii_after_component_and_net_sinks(tmp_path, monkeypatch, mode
     assert [r[0] for r in c_net_calls] == ["n1", "n2", "n3"]
     assert c_net_calls == py_net_calls
     assert _state(got_net) == _state(py_net)
+
+# -- C safety boundary cases ---------------------------------------------------------
+
+def test_int64_boundary_coordinates_and_overflow_parity(tmp_path):
+    # 19-digit DIEAREA coordinates within int64 must parse in C (old overflow check capped
+    # at 17 digits). INT64_MIN/MAX component coordinates must also round-trip.
+    text = (
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 9000000000000000000 0 ) ( 9000000000000000001 1000000000000000000 ) ;\n"
+        "COMPONENTS 3 ;\n"
+        "- u1 C1 + PLACED ( -9223372036854775808 9223372036854775807 ) N ;\n"
+        "- u2 C1 + PLACED ( 9223372036854775807 0 ) S ;\n"
+        "- u3 C1 + PLACED ( 0 0 ) N ;\t\n"
+        "END COMPONENTS\nEND DESIGN\n")
+    path = tmp_path / "boundaries.def"
+    path.write_text(text, encoding="utf-8")
+    py, _ = _capture(DefParser, str(path))
+    got, _ = _capture(cparser.CDefParser, str(path))
+    assert got.backend_used == "c"
+    assert _state(got) == _state(py)
+
+    overflow = (
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 100 100 ) ;\nCOMPONENTS 1 ;\n"
+        "- u1 C1 + PLACED ( 9223372036854775808 0 ) N ;\n"
+        "END COMPONENTS\nEND DESIGN\n")
+    path2 = tmp_path / "overflow.def"
+    path2.write_text(overflow, encoding="utf-8")
+    py2, _ = _capture(DefParser, str(path2))
+    got2, _ = _capture(cparser.CDefParser, str(path2))
+    assert got2.backend_used == "python_fallback"
+    assert _state(got2) == _state(py2)
+
+
+def test_diearea_span_overflow_and_huge_ndr_fallback_parity(tmp_path):
+    text = (
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( -9223372036854775808 0 ) ( 9223372036854775807 10 ) ;\n"
+        "END DESIGN\n")
+    path = tmp_path / "span.def"
+    path.write_text(text, encoding="utf-8")
+    py, _ = _capture(DefParser, str(path))
+    got, _ = _capture(cparser.CDefParser, str(path))
+    assert got.backend_used == "python_fallback"
+    assert _state(got) == _state(py)
+
+    ndr = (
+        "VERSION 5.8 ;\nDESIGN t ;\nUNITS DISTANCE MICRONS 1000 ;\n"
+        "DIEAREA ( 0 0 ) ( 100 100 ) ;\nNONDEFAULTRULES 1 ;\n"
+        "- R1\n  + LAYER M1 WIDTH 100000000000000000000.0\n  ;\n"
+        "END NONDEFAULTRULES\nEND DESIGN\n")
+    path2 = tmp_path / "ndr_huge.def"
+    path2.write_text(ndr, encoding="utf-8")
+    py2, _ = _capture(DefParser, str(path2))
+    got2, _ = _capture(cparser.CDefParser, str(path2))
+    assert got2.backend_used == "python_fallback"
+    assert _state(got2) == _state(py2)

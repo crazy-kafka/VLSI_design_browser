@@ -120,6 +120,13 @@ def log_parser_outcome(logger, flow, def_parser="python", stats=None, protocol=N
         return
     fallbacks = int(stats.get("fallbacks", 0) or 0)
     c_parses = int(stats.get("c_parses", 0) or 0)
+    if c_parses == 0 and fallbacks == 0:
+        version = _protocol_version(protocol)
+        label = "c (beta CPython extension"
+        label += f", protocol {version})" if version else ")"
+        logger.info("%s: DEF parser outcome: selected=%s, effective=none "
+                    "(no DEF parsed)", flow, label)
+        return
     reasons = stats.get("reasons") or {}
     reason_text = ", ".join(sorted(reasons)) if fallbacks and reasons else None
     effective = PARSER_FALLBACK if fallbacks else PARSER_C

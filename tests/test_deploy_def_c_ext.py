@@ -34,3 +34,13 @@ def test_smoke_code_checks_protocol_and_real_launch():
     assert f"protocol_version', None) == {deploy.PROTOCOL_VERSION!r}" in code
     assert "text.splitlines(True)" in code
     assert "p.backend_used == 'c'" in code
+
+
+def test_split_cc_command_preserves_windows_paths():
+    assert deploy._split_cc_command(
+        r"C:\tools\zig\zig.exe cc -target x86_64-windows-gnu", windows=True
+    ) == [r"C:\tools\zig\zig.exe", "cc", "-target", "x86_64-windows-gnu"]
+    assert deploy._split_cc_command(
+        r'"C:\Program Files\zig\zig.exe" cc', windows=True
+    ) == [r"C:\Program Files\zig\zig.exe", "cc"]
+    assert deploy._split_cc_command("gcc -O2", windows=False) == ["gcc", "-O2"]

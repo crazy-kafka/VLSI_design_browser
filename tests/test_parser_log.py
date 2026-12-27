@@ -106,7 +106,7 @@ def test_convert_c_and_fallback_logs_effective_parser(tmp_path, caplog):
     path.write_text(
         "VERSION 5.8 ;\nDESIGN parité ;\nUNITS DISTANCE MICRONS 1000 ;\n"
         "DIEAREA ( 0 0 ) ( 1000 1000 ) ;\nCOMPONENTS 1 ;\n"
-        "- u1 C1 + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n")
+        "- u1 C1 + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n", encoding="utf-8")
     with caplog.at_level(logging.INFO, logger="vlsi_viewer.parsers.convert"):
         with contextlib.redirect_stdout(io.StringIO()):
             instance_info_from_def(str(path), def_parser="c")
@@ -127,3 +127,13 @@ def test_build_metal_logs_c_parser_selection_and_outcome(caplog):
     assert "metal: DEF parser: selected=c (beta CPython extension, protocol 2), effective=c" in text
     assert "metal: DEF parser outcome:" in text
     assert "effective=c" in text and "c_parses=" in text
+
+
+def test_parser_stats_delta_is_per_task_not_cumulative():
+    before = {"c_parses": 2, "fallbacks": 1, "last_reason": "old",
+              "reasons": {"old": 1}}
+    after = {"c_parses": 5, "fallbacks": 2, "last_reason": "new",
+             "reasons": {"old": 1, "new": 1}}
+    delta = parser_log.parser_stats_delta(before, after)
+    assert delta == {"c_parses": 3, "fallbacks": 1, "last_reason": "new",
+                     "reasons": {"new": 1}}

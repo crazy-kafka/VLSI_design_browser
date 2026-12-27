@@ -95,8 +95,15 @@ static int contains(const char *s, size_t n, const char *lit) {
     size_t l = strlen(lit);
     if (l == 0) return 1;
     if (n < l) return 0;
-    for (size_t i = 0; i + l <= n; i++) {
-        if (s[i] == lit[0] && memcmp(s + i, lit, l) == 0) return 1;
+    const char *p = s;
+    size_t rem = n;
+    while (rem >= l) {
+        const char *q = (const char *)memchr(p, lit[0], rem - l + 1);
+        if (!q) return 0;
+        if (memcmp(q, lit, l) == 0) return 1;
+        size_t adv = (size_t)(q - p) + 1;
+        p += adv;
+        rem -= adv;
     }
     return 0;
 }
@@ -123,26 +130,32 @@ static int parse_int_slice(const char *s, size_t n, int64_t *out) {
     int neg = 0;
     if (s[0] == '-') { neg = 1; i = 1; }
     if (i >= n) return 0;
+    uint64_t limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
     uint64_t v = 0;
     for (; i < n; i++) {
         if (!is_digit((unsigned char)s[i])) return 0;
         uint64_t d = (uint64_t)(s[i] - '0');
-        if (v > (uint64_t)922337203685477580ULL / 10U) return 0;
+        if (v > (limit - d) / 10U) return 0;
         v = v * 10U + d;
     }
-    if (!neg && v > (uint64_t)9223372036854775807ULL) return 0;
-    *out = neg ? -(int64_t)v : (int64_t)v;
+    if (neg) {
+        if (v == 9223372036854775808ULL) *out = INT64_MIN;
+        else *out = -(int64_t)v;
+    } else {
+        *out = (int64_t)v;
+    }
     return 1;
 }
 static int parse_uint_slice(const char *s, size_t n, int64_t *out) {
     if (n == 0) return 0;
     uint64_t v = 0;
+    const uint64_t limit = 9223372036854775807ULL;
     for (size_t i = 0; i < n; i++) {
         if (!is_digit((unsigned char)s[i])) return 0;
-        if (v > (uint64_t)922337203685477580ULL / 10U) return 0;
-        v = v * 10U + (uint64_t)(s[i] - '0');
+        uint64_t d = (uint64_t)(s[i] - '0');
+        if (v > (limit - d) / 10U) return 0;
+        v = v * 10U + d;
     }
-    if (v > (uint64_t)9223372036854775807ULL) return 0;
     *out = (int64_t)v;
     return 1;
 }
@@ -155,9 +168,14 @@ typedef struct {
 } Buf;
 
 static int buf_reserve(Buf *b, size_t extra) {
-    if (b->len + extra + 1 <= b->cap) return 0;
+    if (extra > SIZE_MAX - b->len - 1) return -1;
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap) return 0;
     size_t cap = b->cap ? b->cap : 256;
-    while (cap < b->len + extra + 1) cap *= 2;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) { cap = need; break; }
+        cap *= 2;
+    }
     char *p = (char *)realloc(b->data, cap);
     if (!p) return -1;
     b->data = p;
@@ -388,13 +406,21 @@ static int line_from_range(Ctx *c, size_t start, size_t end, Line *out) {
 
 static int read_line(Ctx *c, Line *out) {
     c->line_count++;
-    double now = now_seconds();
-    if (!(now - c->reported_at < c->heartbeat_seconds)) {
-        c->reported_at = now;
-        if (heartbeat_fire(c) < 0) return -1;
+    if (c->heartbeat_seconds <= 0.0 || (c->line_count & 4095) == 0) {
+        double now = now_seconds();
+        if (!(now - c->reported_at < c->heartbeat_seconds)) {
+            c->reported_at = now;
+            if (heartbeat_fire(c) < 0) return -1;
+        }
     }
     if (c->lines_mode) {
-        if (c->line_pos >= c->line_total) {
+        Py_ssize_t total = c->line_total;
+        if (PyList_Check(c->line_seq)) {
+            total = PyList_GET_SIZE(c->line_seq);
+            if (total != c->line_total)
+                return unsup(c, "lines list mutated during parse");
+        }
+        if (c->line_pos >= total) {
             out->p = NULL;
             out->n = 0;
             return 0;
@@ -707,34 +733,33 @@ typedef struct {
     int64_t x, y;
 } LastCoord;
 
-static void vias_setdefault(TokVec *tv, size_t idx, ViaName name) {
-    if (tv->vias_len > 0 && tv->vias[tv->vias_len - 1].point_idx == idx) return;
-    tokvec_via(tv, idx, name);
+static int vias_setdefault(TokVec *tv, size_t idx, ViaName name) {
+    if (tv->vias_len > 0 && tv->vias[tv->vias_len - 1].point_idx == idx) return 0;
+    return tokvec_via(tv, idx, name);
 }
 
 static int scan_tail(Ctx *c, const char *tail, size_t tlen, LastCoord *last, TokVec *tv) {
     /* Reject non-ASCII / huge numbers / impossible cases for the strict C path. */
     size_t digit_run = 0;
     int glued = 0;
+    size_t extra = 0;
     for (size_t i = 0; i < tlen; i++) {
         unsigned char ch = (unsigned char)tail[i];
         if (ch >= 128) return unsup(c, "non-ascii tail");
         if (is_digit(ch)) { if (++digit_run > 18) return unsup(c, "huge digit run"); }
         else digit_run = 0;
-        if (ch == '*' && i > 0 && i + 1 < tlen) {
-            unsigned char b = (unsigned char)tail[i - 1], f = (unsigned char)tail[i + 1];
-            if (is_digit(b) || is_digit(f)) glued = 1;
+        if (i > 0) {
+            unsigned char a = (unsigned char)tail[i - 1], b = ch;
+            if ((is_digit(a) && b == '*') || (a == '*' && is_digit(b))) {
+                glued = 1;
+                extra++;
+            }
         }
     }
     char *owned = NULL;
     const char *s = tail;
     size_t n = tlen;
     if (glued) {
-        size_t extra = 0;
-        for (size_t i = 1; i < tlen; i++) {
-            unsigned char a = (unsigned char)tail[i - 1], b = (unsigned char)tail[i];
-            if ((is_digit(a) && b == '*') || (a == '*' && is_digit(b))) extra++;
-        }
         owned = (char *)malloc(tlen + extra + 1);
         if (!owned) return pymem(c);
         size_t oi = 0;
@@ -767,7 +792,9 @@ static int scan_tail(Ctx *c, const char *tail, size_t tlen, LastCoord *last, Tok
             Point pt = {1, vx, vy, 0, 0};
             if (tokvec_point(tv, pt) < 0) { free(owned); return pymem(c); }
             if (have_leading) {
-                vias_setdefault(tv, tv->len - 1, leading);
+                if (vias_setdefault(tv, tv->len - 1, leading) < 0) {
+                    free(owned); return pymem(c);
+                }
                 have_leading = 0;
             }
             continue;
@@ -799,7 +826,9 @@ static int scan_tail(Ctx *c, const char *tail, size_t tlen, LastCoord *last, Tok
             Point pt = {0, vx, vy, has_ext, ext};
             if (tokvec_point(tv, pt) < 0) { free(owned); return pymem(c); }
             if (have_leading) {
-                vias_setdefault(tv, tv->len - 1, leading);
+                if (vias_setdefault(tv, tv->len - 1, leading) < 0) {
+                    free(owned); return pymem(c);
+                }
                 have_leading = 0;
             }
             continue;
@@ -810,7 +839,9 @@ static int scan_tail(Ctx *c, const char *tail, size_t tlen, LastCoord *last, Tok
             if (tv->len == 0) {
                 leading = vn; have_leading = 1;
             } else {
-                vias_setdefault(tv, tv->len - 1, vn);
+                if (vias_setdefault(tv, tv->len - 1, vn) < 0) {
+                    free(owned); return pymem(c);
+                }
             }
             continue;
         }
@@ -825,6 +856,16 @@ static const ViaName *via_get(const TokVec *tv, size_t idx) {
         if (tv->vias[i].point_idx == idx) return &tv->vias[i].name;
         if (tv->vias[i].point_idx > idx) break;
     }
+    return NULL;
+}
+static const ViaName *via_get_next(const TokVec *tv, size_t idx, size_t *cursor) {
+    size_t i = *cursor;
+    while (i < tv->vias_len && tv->vias[i].point_idx < idx) i++;
+    if (i < tv->vias_len && tv->vias[i].point_idx == idx) {
+        *cursor = i;
+        return &tv->vias[i].name;
+    }
+    *cursor = i;
     return NULL;
 }
 
@@ -1139,6 +1180,8 @@ static int find_next_form(const char *s, size_t n, size_t from, size_t limit, in
                           size_t *pos, FormInfo *fi) {
     if (limit > n) limit = n;
     for (size_t i = from; i < limit; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (!(ch == '+' || is_alpha(ch) || ch == '_')) continue;
         if (parse_prefix_at(s, n, i, kind, fi)) {
             *pos = i;
             return 1;
@@ -1295,6 +1338,7 @@ static int nb_emit_special(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv)
         rc = nb_append_list(nb->swiring, w);
         goto done;
     }
+    size_t via_pos = 0;
     for (size_t i = 0; i + 1 < np; i++) {
         if (tv->v[i + 1].is_vpt) {
             c->n_virtual++;
@@ -1302,7 +1346,7 @@ static int nb_emit_special(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv)
             continue;
         }
         Point *a = &tv->v[i], *b = &tv->v[i + 1];
-        const ViaName *via = via_get(tv, i);
+        const ViaName *via = via_get_next(tv, i, &via_pos);
         int64_t e0 = a->has_ext ? a->ext : 0;
         int64_t e1 = b->has_ext ? b->ext : 0;
         PyObject *w = make_swire(lay, width_obj,
@@ -1355,6 +1399,7 @@ static int nb_emit_regular(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv,
         rc = nb_append_list(nb->wiring, w);
         goto done;
     }
+    size_t via_pos = 0;
     for (size_t i = 0; i + 1 < np; i++) {
         if (tv->v[i + 1].is_vpt) {
             c->n_virtual++;
@@ -1376,7 +1421,9 @@ static int nb_emit_regular(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv,
                 (long long)a->x, (long long)a->y, (long long)b->x, (long long)b->y,
                 uses_star ? " [form uses *]" : "",
                 (int)shown, tail);
-            PyObject *msg = (nw >= 0) ? mk_str(tmp, (size_t)nw) : NULL;
+            size_t mlen = (nw >= 0) ? (size_t)nw : 0;
+            if (mlen >= cap) mlen = cap - 1;
+            PyObject *msg = (nw >= 0) ? mk_str(tmp, mlen) : NULL;
             free(tmp);
             if (!msg) { rc = -1; goto done; }
             PyObject *pres = PyObject_CallFunctionObjArgs(c->puts, msg, NULL);
@@ -1384,7 +1431,7 @@ static int nb_emit_regular(Ctx *c, NetBuild *nb, const FormInfo *fi, TokVec *tv,
             if (!pres) { rc = -1; goto done; }
             Py_DECREF(pres);
         }
-        const ViaName *via = via_get(tv, i);
+        const ViaName *via = via_get_next(tv, i, &via_pos);
         PyObject *w = make_wire(lay, rule, a->x, a->y, b->x, b->y, via);
         if (!w) {
             if (!PyErr_Occurred()) PyErr_NoMemory();
@@ -1579,10 +1626,8 @@ static int parse_net_statement(Ctx *c, const char *stmt, size_t n, int special) 
     LastCoord last = {0, 0, 0, 0};
     if (start < end) {
         size_t form_pos = start;
-        FormInfo fi;
+        FormInfo fi = first_fi;
         size_t cur = start;
-        /* first form was already matched by find_next_form; reparse it */
-        if (!parse_prefix_at(stmt, n, cur, kind, &fi)) { Py_DECREF(net_rule); goto fail_net; }
         for (;;) {
             size_t prefix_end = fi.end;
             size_t next_pos = 0;
@@ -1873,9 +1918,15 @@ static int parse_diearea_line(Ctx *c, Line line) {
             }
         }
     }
+    uint64_t span_x = (uint64_t)maxx - (uint64_t)minx;
+    uint64_t span_y = (uint64_t)maxy - (uint64_t)miny;
+    if (span_x > (uint64_t)INT64_MAX || span_y > (uint64_t)INT64_MAX) {
+        Py_DECREF(pts); Py_DECREF(shape);
+        return unsup(c, "DIEAREA span overflow");
+    }
     Py_CLEAR(c->die_area); Py_CLEAR(c->shape);
     c->die_area = pts; c->shape = shape;
-    c->width = maxx - minx; c->height = maxy - miny;
+    c->width = (int64_t)span_x; c->height = (int64_t)span_y;
     return 0;
 }
 
@@ -2096,7 +2147,11 @@ static int parse_ndr_statement(Ctx *c, const char *s, size_t n) {
                             PyObject *val;
                             if (has_dot) {
                                 double dv = strtod(tmp, NULL);
-                                if (dv == (double)(long long)dv && dv >= -9e18 && dv <= 9e18)
+                                if (!(dv >= -9e18 && dv <= 9e18)) {
+                                    unsup(c, "NDR value out of range");
+                                    goto fail;
+                                }
+                                if (dv == (double)(long long)dv)
                                     val = mk_int((long long)dv);
                                 else
                                     val = PyFloat_FromDouble(dv);
@@ -2189,9 +2244,9 @@ static int parse_component_canonical(const char *s, size_t n, CompFields *out) {
     size_t p = 0;
     while (p < n && is_ws((unsigned char)s[p])) p++;
     if (!(p + 1 < n && s[p] == '-' && s[p + 1] == ' ')) return 0;
-    for (size_t i = p; i + 1 < n; i++) {
-        if (s[i] == ' ' && s[i + 1] == ' ') return 0;
+    for (size_t i = p; i < n; i++) {
         if (s[i] == '\t') return 0;
+        if (i + 1 < n && s[i] == ' ' && s[i + 1] == ' ') return 0;
     }
     typedef struct { const char *p; size_t n; } Tok;
     Tok toks[64]; int nt = 0;
@@ -2578,10 +2633,15 @@ static int extract_pins(Ctx *c, Line header) {
         while (line.n && !memchr(line.p, ';', line.n)) {
             if (read_line(c, &line) < 0) { buf_free(&pb); return -1; }
             if (!line.n) break;
-            for (size_t i = 0; i < line.n; i++) {
-                if (line.p[i] != '\n') {
-                    if (buf_append_char(&pb, line.p[i]) < 0) { buf_free(&pb); return pymem(c); }
+            size_t i = 0;
+            while (i < line.n) {
+                const char *nl = (const char *)memchr(line.p + i, '\n', line.n - i);
+                size_t end = nl ? (size_t)(nl - line.p) : line.n;
+                if (end > i && buf_append(&pb, line.p + i, end - i) < 0) {
+                    buf_free(&pb); return pymem(c);
                 }
+                if (!nl) break;
+                i = end + 1;
             }
         }
         PyObject *pin = NULL;
@@ -2653,10 +2713,15 @@ static int extract_blockages(Ctx *c, Line header) {
     Line cur = header;
     Buf content = {0};
     while (cur.n && !contains(cur.p, cur.n, "END BLOCKAGES")) {
-        for (size_t i = 0; i < cur.n; i++) {
-            if (cur.p[i] != '\n') {
-                if (buf_append_char(&content, cur.p[i]) < 0) { buf_free(&content); return pymem(c); }
+        size_t i = 0;
+        while (i < cur.n) {
+            const char *nl = (const char *)memchr(cur.p + i, '\n', cur.n - i);
+            size_t end = nl ? (size_t)(nl - cur.p) : cur.n;
+            if (end > i && buf_append(&content, cur.p + i, end - i) < 0) {
+                buf_free(&content); return pymem(c);
             }
+            if (!nl) break;
+            i = end + 1;
         }
         if (read_line(c, &cur) < 0) { buf_free(&content); return -1; }
     }

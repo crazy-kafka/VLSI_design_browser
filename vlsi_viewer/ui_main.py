@@ -24,6 +24,21 @@ logger = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
+    def shutdown_workers(self):
+        density = getattr(self, "_density", None)
+        if density is not None and hasattr(density.series, "shutdown"):
+            density.series.shutdown()
+        region = getattr(self, "_region_worker", None)
+        if region is not None:
+            region.shutdown()
+        layout = getattr(self, "_layout", None)
+        if layout is not None and hasattr(layout, "shutdown_workers"):
+            layout.shutdown_workers()
+
+    def closeEvent(self, event):
+        self.shutdown_workers()
+        super().closeEvent(event)
+
     def __init__(self, design1=None, design2=None, physical=None, metal=None,
                  threshold=config.DEFAULT_MIN_INST_COUNT, include_macros=False):
         """``metal`` is a :class:`~vlsi_viewer.metal.MetalData`, and its own mode.

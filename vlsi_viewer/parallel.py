@@ -52,6 +52,7 @@ import re
 import shutil
 import signal
 import struct
+import tempfile
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -214,7 +215,7 @@ def scan_work_units(path: str) -> WorkUnits:
                 # preamble; an indented line can open a statement, which real tools indent. Both
                 # are rare compared with the lines above, which is what makes decoding them here
                 # affordable.
-                line = raw.decode()
+                line = raw.decode("utf-8")
                 name = line.split(maxsplit=1)[0] if line.strip() else ""
                 if line.startswith("END "):
                     if in_rules:
@@ -249,7 +250,7 @@ def scan_work_units(path: str) -> WorkUnits:
                 # Anything else capital-initial is either a continuation of an open statement or
                 # a line inside a section, and falls through to the same handling as any other.
             if in_rules:
-                rules.append(raw.decode())
+                rules.append(raw.decode("utf-8"))
             elif section is not None:
                 if not open_statement:
                     # `- name`, or an indented one, which is how real tools write a net statement.
@@ -441,8 +442,10 @@ class Reader:
         self.lines = 0
         source = self._range_lines() if self.ranges is not None else self._file_lines()
         for line in source:
-            if line.startswith("END ") and line.split()[1] == "DESIGN":
-                return
+            if line.startswith("END "):
+                parts = line.split()
+                if len(parts) > 1 and parts[1] == "DESIGN":
+                    return
             if self.cancel is not None and self.cancel():
                 raise Cancelled(f"stopped after {self.lines:,} line(s)")
             self.lines += 1
@@ -478,7 +481,8 @@ class Reader:
                 if seed is not None:
                     yield f"{seed} 0 ;\n"
                 handle.seek(start)
-                stream = io.TextIOWrapper(io.BytesIO(handle.read(end - start)))
+                stream = io.TextIOWrapper(io.BytesIO(handle.read(end - start)),
+                                          encoding="utf-8")
                 try:
                     for line in stream:
                         yield line
@@ -487,8 +491,8 @@ class Reader:
 
     def _open(self):
         if str(self.path).endswith(".gz"):
-            return gzip.open(self.path, "rt")
-        return open(self.path, "r")
+            return gzip.open(self.path, "rt", encoding="utf-8")
+        return open(self.path, "r", encoding="utf-8")
 
     def check_counts(self) -> None:
         """Report a section that declares more than it holds - the check the sequential path
@@ -529,12 +533,21 @@ def _work_units(path: str, work_dir: Optional[str] = None):
             f"{work_dir} has {free / 1e9:.1f} GB free, and {os.path.basename(str(path))} "
             f"decompresses to {uncompressed / 1e9:.1f} GB; point the work directory at a "
             f"filesystem with room")
-    temporary = os.path.join(work_dir, os.path.basename(str(path))[:-3] + ".unpacked")
-    logger.info("parallel: decompressing %s to %s (%d MB) so workers can read byte ranges",
-                os.path.basename(str(path)), temporary, round(uncompressed / 1e6))
-    with gzip.open(path, "rb") as source, open(temporary, "wb") as target:
-        shutil.copyfileobj(source, target, 8 << 20)
-    return temporary, scan_work_units(temporary), temporary
+    stem = os.path.basename(str(path))[:-3]
+    fd, temporary = tempfile.mkstemp(dir=work_dir, prefix=stem + "_", suffix=".unpacked")
+    os.close(fd)
+    try:
+        logger.info("parallel: decompressing %s to %s (%d MB) so workers can read byte ranges",
+                    os.path.basename(str(path)), temporary, round(uncompressed / 1e6))
+        with gzip.open(path, "rb") as source, open(temporary, "wb") as target:
+            shutil.copyfileobj(source, target, 8 << 20)
+        return temporary, scan_work_units(temporary), temporary
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def _chunks(reader: Reader, chunk_statements: int,
@@ -799,6 +812,10 @@ def _worker(task):
     worker_logger = logging.getLogger(__name__ + ".worker")
     worker_logger.setLevel(logging.INFO)
     parser_log.log_parser_info(worker_logger, "parallel worker", def_parser)
+    stats_before = None
+    if def_parser == "c":
+        from .parsers.DEF import cparser as _cparser
+        stats_before = _cparser.get_stats()
     started = time.perf_counter()
     reader = Reader(path, cancel=cancel, index=index, stride=stride, ranges=ranges,
                     header=header)
@@ -863,7 +880,7 @@ def _worker(task):
         flag.close()              # this process's mapping; the parent owns the segment
     if def_parser == "c":
         from .parsers.DEF import cparser as _cparser
-        outcome = parser_log.parser_stats_delta({}, _cparser.get_stats())
+        outcome = parser_log.parser_stats_delta(stats_before, _cparser.get_stats())
         parser_log.log_parser_outcome(worker_logger, "parallel worker", def_parser, outcome,
                                       protocol=_cparser._PROTOCOL_VERSION)
     else:

@@ -39,9 +39,9 @@ PHYSICAL_ONLY_PATTERNS = ("FILL", "BOUNDARY", "BHD", "ANTENNA", "DCAP", "TIE", "
 
 # (regex, schema field) pairs applied to CORE cells only.
 _NAME_FLAGS = (
-    (r"^BUF|CKBD", "is_buffer"),
-    (r"^INV|CKND", "is_inverter"),
-    (r"^CK|^DCCK", "is_clock_cell"),
+    (r"^(?:BUF|CKBD)", "is_buffer"),
+    (r"^(?:INV|CKND)", "is_inverter"),
+    (r"^(?:CK|DCCK)", "is_clock_cell"),
     (r"^CKLN", "is_integrated_clock_gating_cell"),
 )
 # Mutually exclusive, and the order matters: "..._ULVT" also ends with "LVT".
@@ -111,7 +111,7 @@ def _cell_attrs(name: str, macro) -> dict:
 
     upper = name.upper()
     for pattern, field in _NAME_FLAGS:
-        attrs[field] = re.search(pattern, name) is not None
+        attrs[field] = re.search(pattern, upper) is not None
     attrs["is_pulse_latch"] = "PUL" in upper
     is_ff = "SDF" in upper
     attrs["is_register_cell"] = is_ff

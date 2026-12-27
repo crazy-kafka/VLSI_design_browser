@@ -6,7 +6,7 @@ if TYPE_CHECKING:
 
 from PyQt5 import QtGui, QtCore, QtWidgets
 from .Point import Point
-from utils import Print
+from .parsers._util import Print
 
 
 class GenericGraphicsView(QtWidgets.QGraphicsView):
@@ -176,7 +176,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         pxSize = image.pixelSize()
         image.setPxMode(True)
         try:
-            self.sigScaleChanged.disconncet(image.setScaleMode)
+            self.sigScaleChanged.disconnect(image.setScaleMode)
         except (TypeError, RuntimeError):
             pass
         tl = image.sceneBoundingRect().topLeft()

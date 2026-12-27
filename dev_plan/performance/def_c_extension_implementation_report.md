@@ -88,6 +88,34 @@ pure-Python `DefParser` and all existing call signatures as the default:
   error/heartbeat cases; protocol mismatch, deploy smoke/replace-target and quickstart launch-error
   tests; late callback replay tests; parser-log unit/integration tests.
 
+
+### Review follow-up pass (2026-12-27)
+
+- Fixed C extension UB/safety issues identified by independent review: integer parsing overflow
+  (previously capped at 17 digits; `INT64_MIN` UB), NDR float cast range ordering with safe fallback
+  for huge values, `snprintf` truncation clamping, `vias_setdefault` OOM propagation, `buf_reserve`
+  overflow guards, `lines=` list mutation detection, DIEAREA span overflow fallback, and component
+  trailing-tab scanning.
+- Hardened facade/launch portability: explicit UTF-8 decoding for C/Python/parallel DEF readers,
+  Path support and guaranteed file-handle close, per-worker `cparser` stats deltas, zero-parse
+  logging (`effective=none (no DEF parsed)`), Windows-safe `deploy_def_c_ext.py` compiler splitting,
+  and a lock around global C-parser stats.
+- Fixed verified general review findings: MetalPanel unusable-layer init, PhysicalData delimiter
+  slicing, TlefParser/LefParser skip/END/property/regex defects, ShapeStream asymmetric extensions /
+  `add_batch` counters / multipart polygons, convert `_NAME_FLAGS`, parallel Reader END/encoding/temp
+  handling, metal writer cleanup, genericView typo/imports, and GUI worker-pool shutdown.
+- Applied benchmark-gated C hot-path micro-optimizations: monotonic via lookup cursor,
+  `find_next_form` candidate filtering, first-form reuse, combined `scan_tail` pass, `memchr`-based
+  `contains`, contiguous span copies in pins/blockages, and heartbeat clock throttling (0-second
+  heartbeat behavior preserved).
+- Added `tests/test_review_fixes.py` (16 tests) and extended deploy/parser-log/C tests. Full suite:
+  **1152 passed**. Benchmark sanity on `routed_mixed`: parse 0.0122 s (5.08x), `parse_def` +
+  ShapeStream 0.0250 s (3.91x), parity OK, 0 fallbacks (prior run 0.0129 s / 0.0298 s; host variation
+  applies). Review A3 (`metrics._flatten` empty crash) was not reproduced; an empty-design regression
+  test now guards it. Larger P2 items (Verilog/DEF grammar rewrites, giant-net streaming, bytes/C
+  batches, Reader acceleration, vectorized physical walk, etc.) remain deferred and are listed in
+  `dev_plan/performance/review_followup_fix_plan.md` / the review document.
+
 ## Verification
 
 - Rebuilt with
@@ -96,12 +124,13 @@ pure-Python `DefParser` and all existing call signatures as the default:
   error because no MSVC compiler is installed; deployment hosts with a system compiler/MSVC use
   the normal `build_ext` path, and the Linux/CentOS `--cc gcc`/devtoolset commands in
   `PARSERS.md` remain valid.
-- Full repository test suite: **1132 passed** with the built extension present; pure-Python paths
+- Full repository test suite: **1152 passed** with the built extension present; pure-Python paths
   are unchanged and default runs never import `_def_parser_c`.
-- C parser test modules: **64 passed** (`tests/test_def_c_parser.py` 22 +
-  `tests/test_def_c_parser_parity.py` 42); deploy/launch tests: 3 passed; parser-log tests: 7
-  passed. Benchmark sanity after the fixes: `routed_mixed_parse` parity OK / 0 fallbacks
-  (4.72x), `routed_mixed_parse_def_stream` parity OK / 0 fallbacks (3.67x).
+- C parser test modules: **66 passed** (`tests/test_def_c_parser.py` 22 +
+  `tests/test_def_c_parser_parity.py` 44); deploy/launch tests: 4 passed; parser-log tests: 8
+  passed; review regression tests: 16 passed. Benchmark sanity after the fixes:
+  `routed_mixed_parse` parity OK / 0 fallbacks (5.08x), `routed_mixed_parse_def_stream` parity OK /
+  0 fallbacks (3.91x).
 - Routing/metal regression subset after the ShapeStream fast path: **188 passed**
   (`test_routing`, `test_metal_sample`, `test_metal_metric`, `test_metal_db`,
   `test_metal_diagnostics`, `test_metal_parallel`).

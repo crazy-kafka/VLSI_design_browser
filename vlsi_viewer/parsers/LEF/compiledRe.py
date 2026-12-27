@@ -12,13 +12,13 @@ class CompiledRe:
     FLOAT = r'-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?'
 
     #macro match
-    MACRO_START = r'^\s*MACRO\s+([0-9a-zA-Z_]+)'
+    MACRO_START = r'^\s*MACRO\s+([^\s;]+)'
     re_macro_start = re.compile(MACRO_START)
     CLASS = r'CLASS\s+([A-Za-z]+(?:\s+[A-Za-z]+)*)'
     re_class = re.compile(CLASS)
     SIZE = rf'SIZE\s+({FLOAT})\s+BY\s+({FLOAT})'
     re_size = re.compile(SIZE)
-    PIN_START = r'PIN ([_0-9a-zA-Z\[\]]+)'
+    PIN_START = r'^\s*PIN\s+([^\s;]+)'
     re_pin_start = re.compile(PIN_START)
     DIRECTION = r'DIRECTION\s+([A-Za-z]+)'
     re_direction = re.compile(DIRECTION)
@@ -26,7 +26,7 @@ class CompiledRe:
     re_use = re.compile(USE)
     LAYER = r'LAYER ([0-9a-zA-Z_.-]+)'
     re_layer = re.compile(LAYER)
-    RECT = rf'RECT (?:MASK \d )?({FLOAT}) ({FLOAT}) ({FLOAT}) ({FLOAT})'
+    RECT = rf'^\s*RECT\s+(?:MASK\s+\d+\s+)?({FLOAT})\s+({FLOAT})\s+({FLOAT})\s+({FLOAT})'
     re_rect = re.compile(RECT)
 
     # OBS match
@@ -50,7 +50,7 @@ class CompiledRe:
     # whitespace (the earlier shape) silently reads 'DIRECTION VERTICAL;' as empty,
     # which then mislabels the layer's direction - and with it any H/V grouping.
     LAYER_END = r'(?=\s|;|$)'
-    re_layer_name = re.compile(rf'^\s*LAYER\s+(?P<LAYER>[^\s]+)')
+    re_layer_name = re.compile(rf'^\s*LAYER\s+(?P<LAYER>[^\s;]+)')
     re_layer_type = re.compile(rf'^\s*TYPE\s+(?P<TYPE>[A-Za-z_]\w*){LAYER_END}')
     re_layer_direction = re.compile(
         rf'^\s*DIRECTION\s+(?P<DIRECTION>HORIZONTAL|VERTICAL|DIAG45|DIAG135){LAYER_END}')
@@ -115,6 +115,7 @@ class CompiledRe:
 
     #VIARULE
     re_via_rule = re.compile(rf'^\s*VIARULE\s+(?P<VIARULE>[^\s]+)')
+    re_nond_rule = re.compile(rf'^\s*NONDEFAULTRULE\s+(?P<NOND>[^\s;]+)')
 
 
 

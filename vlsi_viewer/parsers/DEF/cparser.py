@@ -9,6 +9,7 @@ the same public API as the Python class.  The extension is built on demand by
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from . import defParser as dp
@@ -28,6 +29,7 @@ _PROTOCOL_VERSION = "2"
 logger = logging.getLogger(__name__)
 
 STATS = {"c_parses": 0, "fallbacks": 0, "last_reason": None, "reasons": {}}
+_STATS_LOCK = threading.Lock()
 _EXT = None
 _EXT_ERROR = None
 _BUILD_HINT = (
@@ -126,7 +128,7 @@ def _chunks_for(def_file, lines):
             yield tail
         return
 
-    with open(def_file) as fh:
+    with open(def_file, encoding="utf-8") as fh:
         while True:
             text = fh.read(_CHUNK_CHARS)
             if not text:
@@ -243,9 +245,10 @@ class CDefParser:
                 lines_mode)
         except ext.UnsupportedDef as exc:
             reason = str(exc)
-            STATS["fallbacks"] += 1
-            STATS["last_reason"] = reason
-            STATS["reasons"][reason] = STATS["reasons"].get(reason, 0) + 1
+            with _STATS_LOCK:
+                STATS["fallbacks"] += 1
+                STATS["last_reason"] = reason
+                STATS["reasons"][reason] = STATS["reasons"].get(reason, 0) + 1
             logger.warning(
                 "DEF C parser fell back to pure Python for %s: %s (%s)",
                 def_file, reason,
@@ -290,7 +293,8 @@ class CDefParser:
             self.fallback_reason = reason
             self._copy_fallback_stats()
             return
-        STATS["c_parses"] += 1
+        with _STATS_LOCK:
+            STATS["c_parses"] += 1
         self._apply_result(result)
         if result.get("ended_at_last_type"):
             self.puts(f'End DEF parsing in {round(time.time() - self._started_at, 4)}s',
@@ -492,8 +496,13 @@ DEF parser for {self.def_file}
 
 
 def reset_stats():
-    STATS.update({"c_parses": 0, "fallbacks": 0, "last_reason": None, "reasons": {}})
+    with _STATS_LOCK:
+        STATS.update({"c_parses": 0, "fallbacks": 0, "last_reason": None,
+                      "reasons": {}})
 
 
 def get_stats():
-    return dict(STATS)
+    with _STATS_LOCK:
+        snapshot = dict(STATS)
+        snapshot["reasons"] = dict(STATS["reasons"])
+        return snapshot
