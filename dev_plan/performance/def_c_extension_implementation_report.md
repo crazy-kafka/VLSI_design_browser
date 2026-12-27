@@ -116,6 +116,56 @@ pure-Python `DefParser` and all existing call signatures as the default:
   batches, Reader acceleration, vectorized physical walk, etc.) remain deferred and are listed in
   `dev_plan/performance/review_followup_fix_plan.md` / the review document.
 
+### Issue #15 real-design validation (2026-12-27)
+
+GitHub Issue #15 records a real `lx956c_ioe` run (2,083.9 MB gzip DEF, 281,546,018 lines,
+326,576,549 shapes, one power-net statement of 57,548,205 lines / 4,895,829,387 chars) comparing
+the beta C parser with the Python default:
+
+| Mode | Python | C | C result |
+|---|---:|---:|---|
+| `def` DEF parse | 23.0587 s | 9.931 s | 2.32x; identical instances (3,336,890), boundary (8), hierarchy (28,029 nodes), boxes (3,336,888), pin points (11,838,473) |
+| `metal` routing stage | 1,631.39 s | 764.74 s | 2.13x; total stages 1,693.43 s -> 809.90 s (2.09x); last worker chunk 9.4552 s -> 1.7111 s (5.53x) |
+| Parser selection | `effective=python` | `effective=c`, `fallbacks=0` | worker `c_parses=9`, parent `c_parses=1`; all displayed shape/per-layer/input-text counters match |
+
+Conclusions:
+
+- **No functional defect, fallback, or deployment failure appears in the report.** Deployment
+  built the extension and passed `smoke import ok`; only four unused-symbol compiler warnings
+  were emitted. Those warnings are now removed from `_def_parser_c.c` (`starts_with`, `first_pos`,
+  `new_net`, `cur`, and stale `form_pos`) and the local extension rebuilds with unused-symbol
+  warnings treated as errors.
+- **The lower `metal` speedup is expected from the C parser's scope, not a regression.** C replaces
+  DEF grammar (5.53x on the last chunk; 2.32x whole-DEF in `def` mode), while `metal` still pays
+  Python `Reader` scanning/statement accumulation, per-wire Python objects and `ShapeStream`
+  geometry work, plus `def`-mode LEF/tree/physical costs outside DEF parsing. Giant power-net
+  atomicity and deferred P2 items (Reader acceleration, giant-net incremental streaming/splitting,
+  packed C `ShapeStream` batches) remain candidates only after profiling.
+- **Issue #15 proves aggregate parity, not object-level parity.** Existing fixture differential
+  tests cover C/Python parity; an optional object-level check on a real/subset DEF (sink geometry
+  or counter digest) would close the remaining evidence gap.
+
+Follow-up diagnostics added (Issue #15 plan): `parallel._worker` now records `reader_seconds`,
+`parse_seconds` and `peak_rss_mb` (Linux VmHWM; falls back to end RSS), `parse_parallel` collects
+them per worker, and `metal.parse_block` logs one INFO line for `--jobs` runs:
+`metal: <block>: parallel routing workers: slowest w<i> <total>s (read <s>, parse+stream <s>), peak rss <MB>`.
+This does not change counters or the `metal-summary:` schema.
+
+Deployment-host follow-up procedure (the 2 GB design cannot be rerun in this repo):
+
+1. Rebuild with `python3 deploy_def_c_ext.py` and confirm a warning-free build; rerun
+   `metal --def-parser c --jobs 8` on `lx956c_ioe`.
+2. Read the new worker line: if the slowest worker's `read` dominates, prioritize `Reader` /
+   giant-statement handling; if `parse+stream` dominates, prioritize incremental giant-net
+   streaming or packed C `ShapeStream` batches; if worker times are heavily skewed, prioritize
+   giant-statement splitting/load balance; use worker peak RSS to judge giant-net memory risk.
+3. Optionally compare an object-level sink/geometry digest between C and Python on a real/subset
+   DEF, since Issue #15 logs are aggregate-only.
+
+Local verification of this Issue #15 follow-up: warning-free rebuild with unused-symbol warnings
+as errors (`smoke import ok`), **1153 passed** full suite, benchmark parity OK / 0 fallbacks
+(`routed_mixed_parse` 6.34x, `routed_mixed_parse_def_stream` 3.86x).
+
 ## Verification
 
 - Rebuilt with

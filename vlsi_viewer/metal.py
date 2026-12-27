@@ -1273,6 +1273,22 @@ def build_metal(def_paths: Sequence[AnyStr], lef_paths: Sequence[AnyStr],
                 path, name, tech, frames, min_segment, extent, grid_size, block_sink, jobs,
                 text_stats=block_text, cancel=cancel, pool=pool, work_dir=work_dir,
                 geometry_prefix=_part_prefix(path, dump_db), def_parser=def_parser)
+            workers = note.get("worker_seconds") or []
+            if workers:
+                slowest = max(range(len(workers)), key=workers.__getitem__)
+                readers = note.get("worker_reader_seconds") or []
+                parses = note.get("worker_parse_seconds") or []
+                peaks = [value for value in (note.get("worker_peak_rss_mb") or [])
+                         if value is not None]
+                read_text = (f"{readers[slowest]:.2f}s"
+                             if slowest < len(readers) else "n/a")
+                parse_text = (f"{parses[slowest]:.2f}s"
+                              if slowest < len(parses) else "n/a")
+                peak_text = f"{max(peaks):.0f} MB" if peaks else "n/a"
+                logger.info(
+                    "metal: %s: parallel routing workers: slowest w%d %.2fs "
+                    "(read %s, parse+stream %s), peak rss %s",
+                    name, slowest, workers[slowest], read_text, parse_text, peak_text)
             # Folded before the stop is raised, and in that order: the counters and the grids
             # have to tell the same story, or the run reports having measured nothing on top of
             # the partial map it did measure.

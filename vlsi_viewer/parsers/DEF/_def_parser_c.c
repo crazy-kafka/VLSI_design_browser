@@ -87,10 +87,6 @@ static int in_list(const char *s, size_t n, const char **items) {
     }
     return 0;
 }
-static int starts_with(const char *s, size_t n, const char *lit) {
-    size_t l = strlen(lit);
-    return n >= l && memcmp(s, lit, l) == 0;
-}
 static int contains(const char *s, size_t n, const char *lit) {
     size_t l = strlen(lit);
     if (l == 0) return 1;
@@ -1448,7 +1444,6 @@ done:
 /* Parse one net statement (already joined C string). */
 static int parse_net_statement(Ctx *c, const char *stmt, size_t n, int special) {
     int kind = special ? 1 : 0;
-    size_t first_pos = 0;
     FormInfo first_fi;
     size_t start;
     if (find_next_form(stmt, n, 0, n, kind, &start, &first_fi)) {
@@ -1479,13 +1474,11 @@ static int parse_net_statement(Ctx *c, const char *stmt, size_t n, int special) 
     nb.c = c;
     nb.net_name = stmt + ns;
     nb.net_name_len = hp - ns;
-    int new_net = 1;
     PyObject *net = NULL;
     if (c->net_sink == Py_None) {
         PyObject *existing = PyDict_GetItem(c->nets, name);
         if (existing) {
             net = Py_NewRef(existing);
-            new_net = 0;
             nb.reused = 1;
         }
     }
@@ -1625,9 +1618,7 @@ static int parse_net_statement(Ctx *c, const char *stmt, size_t n, int special) 
     tokvec_init(&nb.tv);
     LastCoord last = {0, 0, 0, 0};
     if (start < end) {
-        size_t form_pos = start;
         FormInfo fi = first_fi;
-        size_t cur = start;
         for (;;) {
             size_t prefix_end = fi.end;
             size_t next_pos = 0;
@@ -1666,11 +1657,8 @@ static int parse_net_statement(Ctx *c, const char *stmt, size_t n, int special) 
                     Py_DECREF(net_rule); goto fail_net;
                 }
             }
-            form_pos = next_pos;
-            (void)form_pos;
             if (!has_next) break;
             fi = next_fi;
-            cur = next_pos;
         }
     }
     Py_CLEAR(net_rule);

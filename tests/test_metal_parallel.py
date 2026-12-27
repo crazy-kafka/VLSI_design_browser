@@ -580,7 +580,7 @@ END DESIGN
         captured = io.StringIO()
         logged = io.StringIO()
         with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(logged):
-            _worker(task)
+            result = _worker(task)
     finally:
         root.handlers[:] = handlers
         flag.destroy()
@@ -595,6 +595,26 @@ END DESIGN
                and "effective=python" in line for line in log_lines)
     assert any("parallel worker: DEF parser outcome:" in line and "effective=python" in line
                for line in log_lines)
+    worker_note = result[3]
+    assert worker_note["reader_seconds"] >= 0
+    assert worker_note["parse_seconds"] > 0
+    assert worker_note["peak_rss_mb"] is None or worker_note["peak_rss_mb"] >= 0
+    assert (worker_note["reader_seconds"] + worker_note["parse_seconds"]
+            <= worker_note["seconds"] + 0.05)
+
+
+def test_a_pooled_build_logs_worker_time_and_peak_rss(monkeypatch, caplog):
+    """Issue #15 follow-up: a real `--jobs` log can say where a slow worker spent its time."""
+    _force_pool(monkeypatch, chunk=250)
+    with caplog.at_level(logging.INFO, logger="vlsi_viewer.metal"):
+        pooled = _build(3, monkeypatch)
+    lines = [record.getMessage() for record in caplog.records
+             if "parallel routing workers" in record.getMessage()]
+    assert len(lines) == 1
+    assert pooled.totals["emitted"] > 0
+    assert "slowest w" in lines[0]
+    assert "read " in lines[0] and "parse+stream " in lines[0]
+    assert "peak rss " in lines[0]
 
 
 # -- byte-range work units (the prototype, off by default) ----------------------------

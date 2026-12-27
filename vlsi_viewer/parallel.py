@@ -829,17 +829,31 @@ def _worker(task):
     ndrs = 0
     stopped = 0
     layers = new_layer_stats()
-    chunks = _chunks(reader, chunk_statements, tech, frames, min_segment, extent, grid_size)
+    reader_seconds = 0.0
+    parse_seconds = 0.0
+    chunks = iter(_chunks(reader, chunk_statements, tech, frames, min_segment, extent, grid_size))
     writer = None
     if geometry_prefix is not None:
         # This worker's own part of the block's body. Parts rather than per-layer records: every
         # accumulator downstream is a sum, so concatenating them is all a merge has to be.
         writer = SectionWriter(f"{geometry_prefix}{index}")
     try:
-        for chunk in chunks:
+        while True:
+            read_started = time.perf_counter()
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                reader_seconds += time.perf_counter() - read_started
+                break
+            except Cancelled:
+                reader_seconds += time.perf_counter() - read_started
+                raise
+            parse_started = time.perf_counter()
+            reader_seconds += parse_started - read_started
             (counters, chunk_stats, chunk_grids, chunk_ndrs, chunk_stopped,
              chunk_layers) = parse_chunk(chunk, cancel=cancel, puts=puts, writer=writer,
                                          def_parser=def_parser)
+            parse_seconds += time.perf_counter() - parse_started
             merge_layer_stats(layers, chunk_layers)
             for name, value in counters.items():
                 totals[name] += value
@@ -885,11 +899,17 @@ def _worker(task):
                                       protocol=_cparser._PROTOCOL_VERSION)
     else:
         parser_log.log_parser_outcome(worker_logger, "parallel worker", def_parser)
+    resident, peak = resident_mb()
     return totals, stats, sink.grids(), {
         "ndrs": ndrs, "stopped": stopped,
         # What this worker cost and what it read, for sizing a pool rather than guessing at it.
         "seconds": time.perf_counter() - started,
-        "rss_mb": resident_mb()[0],
+        "rss_mb": resident,
+        # Diagnostic split for real-design follow-up (Issue #15): reading/statement
+        # accumulation vs parsing/streaming, plus peak worker memory (VmHWM on Linux).
+        "reader_seconds": reader_seconds,
+        "parse_seconds": parse_seconds,
+        "peak_rss_mb": peak if peak is not None else resident,
         "read_bytes": (sum(end - start for start, end, _seed in ranges) if ranges
                        else input_size(path)),
         "layers": layers,
@@ -979,7 +999,8 @@ def parse_parallel(path: str, design: str, tech: TechRouting, frames, min_segmen
         "forms": 0, "points": 0, "lines": 0, "statement_lines_max": 0,
         "statement_chars_max": 0, "points_max": 0, "layers_used": set()}
     note = {"ndrs": 0, "stopped": 0, "interrupted": False, "found": {}, "read_bytes": 0,
-            "worker_seconds": [], "worker_rss_mb": [], "layers": new_layer_stats(),
+            "worker_seconds": [], "worker_rss_mb": [], "worker_reader_seconds": [],
+            "worker_parse_seconds": [], "worker_peak_rss_mb": [], "layers": new_layer_stats(),
             # Every worker reads the same UNITS statement, so any of them can report the unit;
             # the first that read a net does, and a worker with nothing to read leaves it None.
             "db_unit": None}
@@ -998,6 +1019,9 @@ def parse_parallel(path: str, design: str, tech: TechRouting, frames, min_segmen
             # boundary in the wrong place is caught here rather than measuring fewer statements.
             note["worker_seconds"].append(worker_note["seconds"])
             note["worker_rss_mb"].append(worker_note["rss_mb"])
+            note["worker_reader_seconds"].append(worker_note.get("reader_seconds", 0.0))
+            note["worker_parse_seconds"].append(worker_note.get("parse_seconds", 0.0))
+            note["worker_peak_rss_mb"].append(worker_note.get("peak_rss_mb"))
             note["read_bytes"] += worker_note["read_bytes"]
             if note["db_unit"] is None:
                 note["db_unit"] = worker_note["db_unit"]
