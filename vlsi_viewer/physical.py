@@ -18,7 +18,8 @@ from . import config, instance_groups as ig, raster_contour, schema
 from .assembly import (HierarchyAssembler, _ORIENT_MATRIX, boundary_bounds,
                        placement_origin)
 from .coordinateProcess import CoordinateProcess, Orient
-from .layout_map import build_shadow
+from .instances import ORIENT_CODE, ORIENT_UNKNOWN, compose_orientation
+from .layout_map import build_class_masks
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +104,9 @@ class PhysicalData:
         # (like ``_pins``). Row 0 is physical y0; ``_layout_pixel`` is microns/px.
         self._layout_mask = None
         self._layout_pixel = None
+        self._layout_class_masks = None
+        self._orients = None                   # (N,) uint8, ORIENT_UNKNOWN if absent
+        self._box_index = None                 # lazily built BoxIndex
         # Per-box cell code + a small per-cell attribute table, filled by
         # ``build_physical`` after construction (like ``_pins``). The region tree
         # needs them to reproduce the hierarchy metrics from the box slices.
@@ -668,6 +672,7 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     _leaks, _dyns, _ulvts, _macros, _phys_onlies, _paths = [], [], [], [], [], []
     _bis = []
     _codes = []
+    _orients = []
 
     def _join(prefix, rel):
         return f"{prefix}/{rel}" if prefix else rel
@@ -686,7 +691,7 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     tx, ty = 0.0, 0.0
     trans_only = True
 
-    def walk(name, prefix, visiting):
+    def walk(name, prefix, visiting, frame_orient="N"):
         nonlocal tx, ty, trans_only
         if name in visiting:
             raise ValueError(f"cyclic block reference in physical mode: {name}")
@@ -710,7 +715,8 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
                     ty += cy
                 else:
                     trans_only = False
-                walk(cell, _join(prefix, getattr(row, "leaf_instance_name")), visiting)
+                walk(cell, _join(prefix, getattr(row, "leaf_instance_name")),
+                     visiting, compose_orientation(frame_orient, orient))
                 if orient == "N":
                     tx -= cx
                     ty -= cy
@@ -719,7 +725,8 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
                 continue
             if cell not in sizes:
                 continue  # missing cell -> no geometry
-            orient = getattr(row, "orient") or "N"
+            raw_orient = getattr(row, "orient")
+            orient = raw_orient or "N"
             if orient not in Orient.orient_map:
                 raise ValueError(f"invalid orient {orient!r}")
             ex, ey = _oriented_extent(orient, *sizes[cell])
@@ -749,6 +756,9 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
                                 or cell in phys_only_cells)
             _paths.append(leaf_path)
             _codes.append(code_of[cell])
+            _orients.append(
+                ORIENT_CODE[compose_orientation(frame_orient, orient)]
+                if raw_orient else ORIENT_UNKNOWN)
         visiting.discard(name)
 
     # Every phase below announces itself before it runs: on a chip-level design the walk and the
@@ -776,7 +786,8 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     is_bi, is_phys_only = is_bi[order], is_phys_only[order]
     leaf_paths = leaf_paths[order]
     cell_codes = np.asarray(_codes, dtype=np.int32)[order]
-    del _xs0, _ys0, _xs1, _ys1, _leaks, _dyns, _ulvts, _macros, _bis, _phys_onlies, _paths, _codes
+    orients = np.asarray(_orients, dtype=np.uint8)[order]
+    del _xs0, _ys0, _xs1, _ys1, _leaks, _dyns, _ulvts, _macros, _bis, _phys_onlies, _paths, _codes, _orients
 
     bx = [p[0] for p in top_boundary]
     by = [p[1] for p in top_boundary]
@@ -940,7 +951,9 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
     logger.info("physical: %d cell box(es), grid %d x %d, extent %s",
                 n, rows, cols, extent)
     t0 = time.perf_counter()
-    layout_mask, layout_pixel = build_shadow(geom, is_macro, extent, grid_size)
+    class_masks, layout_pixel = build_class_masks(
+        geom, is_macro, is_phys_only, extent, grid_size)
+    layout_mask = class_masks["standard"] | class_masks["physical"]
     logger.info("physical: layout shadow %d x %d px @ %.3g um/px, %d occupied px (%.2fs)",
                 layout_mask.shape[1], layout_mask.shape[0], layout_pixel,
                 int(layout_mask.sum()), time.perf_counter() - t0)
@@ -953,6 +966,8 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
                         contour_grid=contour_grid)
     data._layout_mask = layout_mask
     data._layout_pixel = layout_pixel
+    data._layout_class_masks = class_masks
+    data._orients = orients
     data._cell_codes = cell_codes
     data._cell_attrs = _cell_attr_arrays(cells)
     if pins:

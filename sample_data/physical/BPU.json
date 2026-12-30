@@ -1,0 +1,39 @@
+{
+  "top_name": "BPU",
+  "boundary": [
+    [
+      0,
+      0
+    ],
+    [
+      270,
+      0
+    ],
+    [
+      270,
+      240
+    ],
+    [
+      0,
+      240
+    ]
+  ],
+  "instances": {
+    "btb": {
+      "cell_name": "BTB",
+      "orient": "N",
+      "leakage_power": 0.0152,
+      "dynamic_power": 0.0257,
+      "location_x": 0.0,
+      "location_y": 0.0
+    },
+    "tage": {
+      "cell_name": "TAGE",
+      "orient": "N",
+      "leakage_power": 0.0141,
+      "dynamic_power": 0.0304,
+      "location_x": 135.0,
+      "location_y": 0.0
+    }
+  }
+}

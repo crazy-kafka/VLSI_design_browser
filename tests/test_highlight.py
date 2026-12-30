@@ -371,3 +371,28 @@ def test_panel_scroll_boxes_have_visible_boundaries(app):
     assert "border: 1px solid" in css
     assert panel._rows_host.objectName() == "panelHost"
     assert panel._group_host.objectName() == "panelHost"
+
+
+def test_panel_same_group_color_and_reapply_do_not_emit_again(app):
+    panel = HighlightPanel("TOP")
+    panel.set_group_defs(_groups())
+    emitted = []
+    panel.groups_changed.connect(emitted.append)
+    row = panel._group_rows[0]
+
+    row.check.setChecked(True)
+    assert len(emitted) == 1
+    # Re-committing or re-defining unchanged groups is a no-op.
+    panel._commit_groups()
+    panel.set_group_defs(_groups())
+    assert len(emitted) == 1
+    row = panel._group_rows[0]           # set_group_defs rebuilt the rows
+    # Picking the same colour through the swatch button is a no-op too.
+    panel._color_picker = lambda initial: QColor(initial)
+    panel._pick_group_color(row)
+    assert len(emitted) == 1
+    # A real colour change still emits once.
+    panel._color_picker = lambda initial: QColor("#00ff00")
+    panel._pick_group_color(row)
+    assert len(emitted) == 2
+    assert emitted[-1][row.group.name].name() == "#00ff00"

@@ -302,6 +302,121 @@ class ShadowWorker(QObject):
         self._pool.waitForDone()
 
 
+class _OverlayJob(QRunnable):
+    """Build the pooled highlight overlay off the GUI thread."""
+
+    def __init__(self, physical, include, layers, token, owner):
+        super().__init__()
+        self._physical = physical
+        self._include = include
+        self._layers = layers
+        self._token = token
+        self._owner = owner
+
+    def run(self):
+        if not self._owner.is_current(self._token):
+            return
+        from .layout_map import build_highlight_coverage
+        try:
+            mask = self._physical._layout_mask
+            if self._layers:
+                levels, palette = build_highlight_coverage(
+                    self._physical._geom, self._include,
+                    self._physical.extent, self._physical._layout_pixel,
+                    mask.shape[1], mask.shape[0], self._layers)
+            else:
+                levels, palette = [], []
+        except Exception:
+            levels, palette = [], []
+        try:
+            if not self._owner.is_current(self._token):
+                return
+            self._owner.overlay_ready.emit(self._token, (levels, palette))
+        except RuntimeError:
+            pass
+
+
+class OverlayWorker(QObject):
+    """Single-threaded builder for the scale-aware highlight overlay pyramid."""
+
+    overlay_ready = pyqtSignal(int, object)
+
+    def __init__(self):
+        super().__init__()
+        self._pool = QThreadPool()
+        self._pool.setMaxThreadCount(1)
+        self._latest = None
+
+    def request(self, physical, include, layers, token):
+        self._latest = token
+        self._pool.start(_OverlayJob(physical, include, layers, token, self))
+
+    def is_current(self, token) -> bool:
+        return self._latest == token
+
+    def invalidate(self):
+        self._latest = None
+
+    def shutdown(self):
+        self._latest = None
+        self._pool.clear()
+        self._pool.waitForDone()
+
+
+class _IndexJob(QRunnable):
+    """Build the instance bucket index off the GUI thread."""
+
+    def __init__(self, physical, token, owner):
+        super().__init__()
+        self._physical = physical
+        self._token = token
+        self._owner = owner
+
+    def run(self):
+        if not self._owner.is_current(self._token):
+            return
+        from .instances import BoxIndex
+        try:
+            index = BoxIndex(self._physical._geom, self._physical.extent,
+                             self._physical.grid_size)
+            self._physical._box_index = index
+        except Exception:
+            return
+        try:
+            if not self._owner.is_current(self._token):
+                return
+            self._owner.index_ready.emit(self._token, index)
+        except RuntimeError:
+            pass
+
+
+class IndexWorker(QObject):
+    """Single-threaded builder for the lazy instance spatial index."""
+
+    index_ready = pyqtSignal(int, object)
+
+    def __init__(self):
+        super().__init__()
+        self._pool = QThreadPool()
+        self._pool.setMaxThreadCount(1)
+        self._latest = None
+
+    def request(self, physical, token):
+        self._latest = token
+        self._pool.start(_IndexJob(physical, token, self))
+
+    def is_current(self, token) -> bool:
+        return self._latest == token
+
+    def invalidate(self):
+        self._latest = None
+
+    def shutdown(self):
+        self._latest = None
+        self._pool.clear()
+        self._pool.waitForDone()
+
+
 class _RegionJob(QRunnable):
     """Build a RegionData (box scan + partial-overlap fractions) off the GUI thread."""
 

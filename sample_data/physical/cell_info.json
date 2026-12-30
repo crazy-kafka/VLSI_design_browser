@@ -3,101 +3,442 @@
     "area": 0.4,
     "size_x": 0.4,
     "size_y": 1.0,
-    "is_inverter": true,
-    "is_SVT": true
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_inverter": true
   },
   "INV_X2": {
     "area": 0.6,
     "size_x": 0.6,
     "size_y": 1.0,
-    "is_inverter": true,
-    "is_LVT": true
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_inverter": true
+  },
+  "INV_X4": {
+    "area": 0.8,
+    "size_x": 0.8,
+    "size_y": 1.0,
+    "drive_size": 4,
+    "is_ULVT": true,
+    "is_inverter": true
+  },
+  "BUF_X1": {
+    "area": 0.6,
+    "size_x": 0.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_buffer": true
   },
   "BUF_X2": {
     "area": 0.8,
     "size_x": 0.8,
     "size_y": 1.0,
-    "is_buffer": true,
-    "is_LVT": true
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_buffer": true
   },
-  "NAND2_X1": {
-    "area": 0.8,
-    "size_x": 0.8,
-    "size_y": 1.0,
-    "is_combinational_cell": true,
-    "is_SVT": true
-  },
-  "NOR2_X1": {
-    "area": 0.8,
-    "size_x": 0.8,
-    "size_y": 1.0,
-    "is_combinational_cell": true,
-    "is_LVT": true
-  },
-  "AND2_X1": {
-    "area": 1.0,
-    "size_x": 1.0,
-    "size_y": 1.0,
-    "is_combinational_cell": true,
-    "is_SVT": true
-  },
-  "OR2_X1": {
-    "area": 1.0,
-    "size_x": 1.0,
-    "size_y": 1.0,
-    "is_combinational_cell": true,
-    "is_LVT": true
-  },
-  "XOR2_X1": {
-    "area": 1.4,
-    "size_x": 1.4,
-    "size_y": 1.0,
-    "is_combinational_cell": true,
-    "is_ULVT": true
-  },
-  "MUX2_X1": {
+  "BUF_X4": {
     "area": 1.2,
     "size_x": 1.2,
     "size_y": 1.0,
-    "is_combinational_cell": true,
-    "is_LVT": true
+    "drive_size": 4,
+    "is_LVT": true,
+    "is_buffer": true
   },
-  "DFF_X1": {
-    "area": 1.6,
-    "size_x": 1.6,
-    "size_y": 1.0,
-    "is_register_cell": true,
-    "register_bit_count": 1,
-    "is_SVT": true
-  },
-  "DFF_X2": {
+  "BUF_X8": {
     "area": 2.0,
     "size_x": 2.0,
     "size_y": 1.0,
-    "is_register_cell": true,
-    "register_bit_count": 2,
-    "is_LVT": true
+    "drive_size": 8,
+    "is_ULVT": true,
+    "is_buffer": true
   },
   "CLKBUF_X2": {
     "area": 0.8,
     "size_x": 0.8,
     "size_y": 1.0,
+    "drive_size": 2,
+    "is_LVT": true,
     "is_clock_cell": true,
-    "is_buffer": true,
-    "is_LVT": true
+    "is_inverter": false,
+    "is_buffer": true
+  },
+  "CLKBUF_X4": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 4,
+    "is_LVT": true,
+    "is_clock_cell": true,
+    "is_inverter": false,
+    "is_buffer": true
+  },
+  "CLKINV_X2": {
+    "area": 0.6,
+    "size_x": 0.6,
+    "size_y": 1.0,
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_clock_cell": true,
+    "is_inverter": true,
+    "is_buffer": false
+  },
+  "NAND2_X1": {
+    "area": 0.8,
+    "size_x": 0.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "NAND2_X2": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "NAND3_X1": {
+    "area": 1.0,
+    "size_x": 1.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "NAND4_X1": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "NOR2_X1": {
+    "area": 0.8,
+    "size_x": 0.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "NOR2_X2": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "NOR3_X1": {
+    "area": 1.0,
+    "size_x": 1.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "NOR4_X1": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "AND2_X1": {
+    "area": 1.0,
+    "size_x": 1.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "AND3_X1": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "AND4_X1": {
+    "area": 1.6,
+    "size_x": 1.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "OR2_X1": {
+    "area": 1.0,
+    "size_x": 1.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "OR3_X1": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "OR4_X1": {
+    "area": 1.6,
+    "size_x": 1.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "XOR2_X1": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_ULVT": true,
+    "is_combinational_cell": true
+  },
+  "XNOR2_X1": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_ULVT": true,
+    "is_combinational_cell": true
+  },
+  "XOR3_X1": {
+    "area": 1.8,
+    "size_x": 1.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_ULVT": true,
+    "is_combinational_cell": true
+  },
+  "AOI21_X1": {
+    "area": 0.8,
+    "size_x": 0.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "AOI22_X1": {
+    "area": 1.0,
+    "size_x": 1.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "OAI21_X1": {
+    "area": 0.8,
+    "size_x": 0.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "OAI22_X1": {
+    "area": 1.0,
+    "size_x": 1.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "MUX2_X1": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "MUX2_X2": {
+    "area": 1.6,
+    "size_x": 1.6,
+    "size_y": 1.0,
+    "drive_size": 2,
+    "is_ULVT": true,
+    "is_combinational_cell": true
+  },
+  "MUX4_X1": {
+    "area": 2.0,
+    "size_x": 2.0,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "FA_X1": {
+    "area": 2.4,
+    "size_x": 2.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_combinational_cell": true
+  },
+  "HA_X1": {
+    "area": 1.6,
+    "size_x": 1.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_combinational_cell": true
+  },
+  "DFF_X1": {
+    "area": 1.6,
+    "size_x": 1.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_register_cell": true,
+    "register_bit_count": 1
+  },
+  "DFF_X2": {
+    "area": 2.0,
+    "size_x": 2.0,
+    "size_y": 1.0,
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_register_cell": true,
+    "register_bit_count": 1
+  },
+  "DFFR_X1": {
+    "area": 1.8,
+    "size_x": 1.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_register_cell": true,
+    "register_bit_count": 1
+  },
+  "DFFS_X1": {
+    "area": 1.8,
+    "size_x": 1.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_register_cell": true,
+    "register_bit_count": 1
+  },
+  "SDFF_X1": {
+    "area": 2.2,
+    "size_x": 2.2,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_register_cell": true,
+    "register_bit_count": 1
+  },
+  "EDFF_X1": {
+    "area": 2.2,
+    "size_x": 2.2,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_LVT": true,
+    "is_register_cell": true,
+    "register_bit_count": 1
+  },
+  "DLH_X1": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_pulse_latch": true
+  },
+  "DLL_X1": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_pulse_latch": true
   },
   "ICG_X1": {
     "area": 1.0,
     "size_x": 1.0,
     "size_y": 1.0,
-    "is_integrated_clock_gating_cell": true,
+    "drive_size": 1,
+    "is_LVT": true,
     "is_clock_cell": true,
-    "is_LVT": true
+    "is_integrated_clock_gating_cell": true
+  },
+  "ICG_X2": {
+    "area": 1.4,
+    "size_x": 1.4,
+    "size_y": 1.0,
+    "drive_size": 2,
+    "is_LVT": true,
+    "is_clock_cell": true,
+    "is_integrated_clock_gating_cell": true
+  },
+  "TAP_X1": {
+    "area": 0.6,
+    "size_x": 0.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_physical_only": true
+  },
+  "DCAP_X2": {
+    "area": 1.2,
+    "size_x": 1.2,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_physical_only": true
+  },
+  "FILL_X1": {
+    "area": 0.4,
+    "size_x": 0.4,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_physical_only": true
+  },
+  "FILL_X2": {
+    "area": 0.8,
+    "size_x": 0.8,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_physical_only": true
+  },
+  "FILL_X4": {
+    "area": 1.6,
+    "size_x": 1.6,
+    "size_y": 1.0,
+    "drive_size": 1,
+    "is_SVT": true,
+    "is_physical_only": true
+  },
+  "SRAM_S": {
+    "area": 320.0,
+    "size_x": 20.0,
+    "size_y": 16.0,
+    "is_macro": true,
+    "is_sram": true
   },
   "SRAM": {
     "area": 1280.0,
     "size_x": 40.0,
     "size_y": 32.0,
+    "is_macro": true,
+    "is_sram": true
+  },
+  "L2_MEM": {
+    "area": 1620.0,
+    "size_x": 45.0,
+    "size_y": 36.0,
     "is_macro": true,
     "is_sram": true
   }

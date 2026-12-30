@@ -1,0 +1,47 @@
+{
+  "top_name": "OOO",
+  "boundary": [
+    [
+      0,
+      0
+    ],
+    [
+      640,
+      0
+    ],
+    [
+      640,
+      150
+    ],
+    [
+      0,
+      150
+    ]
+  ],
+  "instances": {
+    "decode": {
+      "cell_name": "DECODE",
+      "orient": "N",
+      "leakage_power": 0.0105,
+      "dynamic_power": 0.0307,
+      "location_x": 0.0,
+      "location_y": 0.0
+    },
+    "rename": {
+      "cell_name": "RENAME",
+      "orient": "N",
+      "leakage_power": 0.0129,
+      "dynamic_power": 0.0318,
+      "location_x": 200.0,
+      "location_y": 0.0
+    },
+    "dispatch": {
+      "cell_name": "DISPATCH",
+      "orient": "N",
+      "leakage_power": 0.0113,
+      "dynamic_power": 0.0352,
+      "location_x": 410.0,
+      "location_y": 0.0
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "top_name": "IFETCH",
+  "boundary": [
+    [
+      0,
+      0
+    ],
+    [
+      370,
+      0
+    ],
+    [
+      370,
+      240
+    ],
+    [
+      0,
+      240
+    ]
+  ],
+  "instances": {
+    "icache": {
+      "cell_name": "ICACHE",
+      "orient": "N",
+      "leakage_power": 0.0114,
+      "dynamic_power": 0.0215,
+      "location_x": 0.0,
+      "location_y": 0.0
+    },
+    "itag": {
+      "cell_name": "ITAG",
+      "orient": "N",
+      "leakage_power": 0.0159,
+      "dynamic_power": 0.04,
+      "location_x": 220.0,
+      "location_y": 0.0
+    }
+  }
+}

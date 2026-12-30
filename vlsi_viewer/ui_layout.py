@@ -1,6 +1,9 @@
 """Layout view: 2-D heat map + boundary outlines, driven by GenericGraphicsView."""
 import json
+import math
 from collections import OrderedDict
+
+import numpy as np
 
 from PyQt5.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
@@ -8,19 +11,29 @@ from PyQt5.QtGui import (
     QPixmap, QPolygonF,
 )
 from PyQt5.QtWidgets import (
-    QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGraphicsPathItem,
+    QAction, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QGraphicsPathItem,
     QGraphicsPixmapItem, QGraphicsPolygonItem, QGraphicsRectItem, QHBoxLayout,
-    QLabel, QPushButton, QShortcut, QSizePolicy, QToolButton, QVBoxLayout,
-    QWidget,
+    QLabel, QMenu, QPushButton, QShortcut, QSizePolicy, QToolButton, QToolTip,
+    QVBoxLayout, QWidget,
 )
 
 from . import icons, theme
 from .genericView import GenericGraphicsView
+from .module_labels import module_labels
+from .ui_module_labels import ModuleLabelOverlay
 from .heatmap import grid_to_image, thermal_color
-from .layout_map import composite_shadow, shadow_argb
+from .instances import (
+    CLASS_MACRO, CLASS_ORDER, CLASS_PHYSICAL, CLASS_STANDARD, BoxIndex,
+    InstanceSelection, class_masks, find_instances, placed_instance,
+    typical_cell_short_side, visible_mask,
+)
+from .layout_map import shadow_argb
 from .physical import PhysicalData
 from .region import selection_from_points
 from .ruler import MODES, RULER_PRESET_COLORS, SNAP_PIXELS, RulerTool
+from .ui_layout_cells import (
+    DETAIL_MIN_PX, CellDetailItem, MipOverlayItem,
+)
 
 # The Layout map is first and default in physical mode; the numeric heat maps follow.
 LAYOUT_TYPE = ("layout", "Layout")
@@ -33,6 +46,15 @@ HEAT_TYPES = DENSITY_TYPES + POWER_TYPES
 # so the selection boundary stays readable over every tile colour.
 _SELECTION_COLOR = QColor(0xFF, 0x2D, 0xE0)
 _SELECTION_FILL = QColor(0xFF, 0x2D, 0xE0, 35)
+_INSTANCE_COLOR = QColor(0x00, 0xE5, 0xFF)
+_INSTANCE_ARGB = 0xFF00E5FF
+_CANDIDATE_LIMIT = 256
+_LABEL_MIN_BOX_W = 64
+_LABEL_MIN_BOX_H = 24
+_LABEL_MAX_CHARS = 28
+_LABEL_MAX_FONT = 28
+_OVERLAY_CACHE_ENTRIES = 4
+_OVERLAY_CACHE_BYTES = 300 * 1024 * 1024
 
 # Rendered heat-map pixmaps kept per (kind, lo, hi): spin-box ticks and kind switches reuse
 # them instead of re-running the LUT and image conversion.
@@ -67,6 +89,10 @@ class LayoutView(QWidget):
     highlight_render_finished = pyqtSignal()
     cell_hovered = pyqtSignal(int, int)   # grid cell under the cursor, or (-1, -1)
     region_selected = pyqtSignal(object)  # RegionSelection, or None when cleared
+    selection_mode_changed = pyqtSignal(str)          # "region" | "instances"
+    instance_selection_changed = pyqtSignal(object)   # InstanceSelection
+    instance_hovered = pyqtSignal(object)             # PlacedInstance or None
+    instance_candidates_changed = pyqtSignal(object)  # ndarray or None
 
     def __init__(self, physical: PhysicalData, parent=None, external_controls=False,
                  selectable=True, defer_refresh=False):
@@ -137,30 +163,77 @@ class LayoutView(QWidget):
         self._pix_item.setShapeMode(QGraphicsPixmapItem.BoundingRectShape)
         scene.addItem(self._pix_item)
         self._shadow_pixmap_cache = None
-        self._last_shadow_pixmap = None
-        self._shadow_shown = False
+        self._shadow_key = None
         self._shadow_token = 0
-        self._shadow_ready_token = None
-        self._shadow_pending = False
         self._highlight_status_active = False
         self._heat_pixmap_cache = OrderedDict()
+        self._overlay_cache = OrderedDict()   # config key -> (levels, palette)
+        self._overlay_cache_bytes = 0
+        self._pending_overlay_key = None
         self._highlights = []            # [(path, QColor)], depth-sorted
         self._group_highlights = []      # [(InstanceGroupDef, QColor)], list order
         self._highlight_macro_items = []
         self._macro_items_key = None
         self._non_macro_mask = (
             ~physical._is_macro if hasattr(physical, "_is_macro") else None)
+        self._boxes = (self._non_macro_mask is not None
+                       and hasattr(physical, "_geom")
+                       and not self._fixed_ratio)
+        self._visible_classes = set(CLASS_ORDER)
+        self._visible_mask_cache = None
+        self._visible_mask_key = None
+        self._overlay_levels_present = False
+        self._overlay_pending = False
+        self._detail_suspended = False
+        self._detail_index_token = 0
         self._macro_item = None if self._fixed_ratio else self._build_macro_item()
         self._boundary_items = []
         self._build_boundaries()
         self._contour_items = []
         self._contour_path = None
         self._contour_token = 0
-        from .model import ContourWorker, ShadowWorker
+        from .model import ContourWorker, IndexWorker, OverlayWorker
         self._contour_worker = ContourWorker()
         self._contour_worker.contour_ready.connect(self._on_contour_ready)
-        self._shadow_worker = ShadowWorker()
-        self._shadow_worker.shadow_ready.connect(self._on_shadow_ready)
+        self._overlay_worker = OverlayWorker()
+        self._overlay_worker.overlay_ready.connect(self._on_overlay_ready)
+        self._index_worker = IndexWorker()
+        self._index_worker.index_ready.connect(self._on_index_ready)
+        self._overlay_item = MipOverlayItem(physical.extent, z=4.0)
+        scene.addItem(self._overlay_item)
+        self._mode = "region"
+        self._instance_selection = InstanceSelection()
+        self._candidates = np.empty(0, dtype=np.int32)
+        self._candidate_total = 0
+        self._selection_token = 0
+        self._selection_pending = False
+        self._selection_levels_present = False
+        self._selection_overlay_worker = OverlayWorker()
+        self._selection_overlay_worker.overlay_ready.connect(
+            self._on_selection_overlay_ready)
+        self._selection_overlay_item = MipOverlayItem(physical.extent, z=28.0)
+        scene.addItem(self._selection_overlay_item)
+        self._focus_item = None
+        self._selection_macro_item = None
+        self._labels_enabled = True
+        self._label_bboxes = {}            # highlight path -> physical bbox
+        self._label_centroids = {}         # highlight path -> area centroid
+        self._label_overlay = ModuleLabelOverlay(self._view.viewport())
+        self._hover_idx = None
+        self._hover_tip_key = None
+        self._cells_item = None
+        self._detail_timer = QTimer(self)
+        self._detail_timer.setSingleShot(True)
+        self._detail_timer.setInterval(80)
+        self._detail_timer.timeout.connect(self._finish_navigation)
+        self._view.sigDeviceTransformChanged.connect(self._on_transform_changed)
+        if self._boxes:
+            self._ensure_instance_index()
+            self._cells_item = CellDetailItem(
+                physical, getattr(physical, "_box_index", None), z=2.0)
+            self._cells_item.set_visible_mask(
+                visible_mask(physical, self._visible_classes))
+            scene.addItem(self._cells_item)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -206,6 +279,61 @@ class LayoutView(QWidget):
         self.type_combo.setToolTip("Select the map or heat-map layer")
         self.type_combo.currentIndexChanged.connect(self._on_type)
         row.addWidget(self.type_combo)
+
+        self.region_btn = QToolButton()
+        self.region_btn.setText("Region")
+        self.region_btn.setCheckable(True)
+        self.region_btn.setChecked(True)
+        self.region_btn.setToolTip("Drag/click to select tile-aligned regions (metrics)")
+        self.region_btn.clicked.connect(lambda: self.set_selection_mode("region"))
+        self.instance_btn = QToolButton()
+        self.instance_btn.setText("Instances")
+        self.instance_btn.setCheckable(True)
+        self.instance_btn.setToolTip(
+            "Click/drag on the Layout map to select individual cells")
+        self.instance_btn.clicked.connect(lambda: self.set_selection_mode("instances"))
+        if not self._external_controls:
+            row.addWidget(QLabel("Select"))
+            row.addWidget(self.region_btn)
+            row.addWidget(self.instance_btn)
+
+        self.layers_btn = QToolButton()
+        self.layers_btn.setText("Layers")
+        self.layers_btn.setPopupMode(QToolButton.InstantPopup)
+        self.layers_btn.setToolTip("Show or hide Layout-map cell classes")
+        self.layers_menu = QMenu(self.layers_btn)
+        self._layer_actions = {}
+        self._syncing_layer_actions = False
+        has_boxes = (not self._fixed_ratio and hasattr(self._physical, "_geom")
+                     and hasattr(self._physical, "_is_macro")
+                     and hasattr(self._physical, "_is_phys_only"))
+        if has_boxes:
+            masks = class_masks(self._physical)
+            for key, label in ((CLASS_STANDARD, "Standard cells"),
+                               (CLASS_PHYSICAL, "Physical-only"),
+                               (CLASS_MACRO, "Macros")):
+                count = int(np.count_nonzero(masks[key]))
+                action = QAction(f"{label} ({count:,})", self.layers_menu)
+                action.setCheckable(True)
+                action.setChecked(True)
+                action.toggled.connect(self._on_layer_action)
+                self.layers_menu.addAction(action)
+                self._layer_actions[key] = action
+            self.layers_menu.addSeparator()
+            note = self.layers_menu.addAction(
+                "Fillers are dropped at import (not loaded).")
+            note.setEnabled(False)
+        self.layers_btn.setMenu(self.layers_menu)
+        self.labels_btn = QToolButton()
+        self.labels_btn.setText("Labels")
+        self.labels_btn.setCheckable(True)
+        self.labels_btn.setChecked(True)
+        self.labels_btn.setToolTip(
+            "Show short names over highlighted modules (overview only)")
+        self.labels_btn.toggled.connect(self.set_labels_enabled)
+        if not self._external_controls:
+            row.addWidget(self.layers_btn)
+            row.addWidget(self.labels_btn)
 
         self.min_label = QLabel("Min", self)
         self.min_label.setToolTip("Lower value of the heat-map colour range")
@@ -372,7 +500,7 @@ class LayoutView(QWidget):
 
     # -- fixed overlay legend ---------------------------------------------
     def _build_legend(self):
-        """Create a vertical legend widget pinned to the view's top-right."""
+        """Create the vertical thermal legend pinned to the view's top-right."""
         self._legend = LegendWidget(self._view)
         self._view.installEventFilter(self)
         self._position_legend()
@@ -384,6 +512,8 @@ class LayoutView(QWidget):
     def eventFilter(self, obj, ev):
         if obj is self._view and ev.type() == QEvent.Resize:
             self._position_legend()
+            if hasattr(self, "_label_overlay"):
+                self._refresh_labels()
         return super().eventFilter(obj, ev)
 
     # -- rendering ---------------------------------------------------------
@@ -399,6 +529,8 @@ class LayoutView(QWidget):
         """
         if self._kind != "layout":
             self._ranges[self._kind] = (self._lo, self._hi)  # remember where we came from
+        if kind != "layout" and self._mode == "instances":
+            self.set_selection_mode("region")
         self._kind = kind
         if kind != "layout":
             saved = self._ranges.get(kind)
@@ -471,12 +603,18 @@ class LayoutView(QWidget):
         if 0 <= ix < self._physical.cols and 0 <= iy < self._physical.rows:
             if self._kind == "layout":
                 text = f"x={px:.2f}  y={py:.2f}"
+                suffix = self._update_instance_hover(px, py, scene_pt)
+                if suffix:
+                    text += "   " + suffix
             else:
                 val = self._physical.heat(self._kind)[iy, ix]
                 text = f"x={px:.2f}  y={py:.2f}   {self._kind}[{iy},{ix}] = {val:.3f}"
+                if self._kind != "layout":
+                    self._clear_instance_hover()
         else:
             ix, iy = -1, -1
             text = f"x={px:.2f}  y={py:.2f}"
+            self._clear_instance_hover()
         cell = (ix, iy)
         if cell != self._hover_last_cell:
             self._hover_last_cell = cell
@@ -488,6 +626,105 @@ class LayoutView(QWidget):
             self._hover_pending_text = text
             if not self._hover_timer.isActive():
                 self._hover_timer.start()
+
+    def _clear_instance_hover(self):
+        if self._hover_idx is None and self._hover_tip_key is None:
+            return
+        self._hover_idx = None
+        self._hover_tip_key = None
+        if self._cells_item is not None:
+            self._cells_item.set_hovered([])
+            if self._cells_item.isVisible():
+                self._cells_item.update()
+        if self._view.isVisible():
+            QToolTip.hideText()
+        self.instance_hovered.emit(None)
+
+    def _update_instance_hover(self, px, py, scene_pt):
+        if not self._boxes or self._kind != "layout":
+            self._clear_instance_hover()
+            return ""
+        index = self._instance_index()
+        if index is None:
+            self._clear_instance_hover()
+            return ""
+        x0, y0, x1, y1 = self._physical.extent
+        if px < x0 or px > x1 or py < y0 or py > y1:
+            self._clear_instance_hover()
+            return ""
+        cand = index.point(px, py, mask=self._visible_box_mask())
+        if cand.size == 0:
+            self._clear_instance_hover()
+            return ""
+        is_macro = self._physical._is_macro
+        macros = cand[is_macro[cand]]
+        if macros.size:
+            if macros.size == 1:
+                return self._emit_hover_instance(int(macros[0]), scene_pt)
+            count = int(macros.size)
+            key = ("macros", tuple(int(v) for v in macros[:8]), count)
+            if key != self._hover_tip_key:
+                self._hover_tip_key = key
+                self._hover_idx = None
+                if self._cells_item is not None:
+                    self._cells_item.set_hovered([])
+                    self._cells_item.update()
+                if self._view.isVisible():
+                    vp = self._view.mapFromScene(scene_pt)
+                    QToolTip.showText(
+                        self._view.viewport().mapToGlobal(vp),
+                        f"{count} overlapping macros", self._view)
+                self.instance_hovered.emit(None)
+            return f"{count} macros overlapping"
+        cand = cand[~is_macro[cand]]
+        if cand.size == 0:
+            self._clear_instance_hover()
+            return ""
+        if self._detail_shown() and cand.size == 1:
+            return self._emit_hover_instance(int(cand[0]), scene_pt)
+        count = int(cand.size)
+        key = ("many", tuple(int(v) for v in cand[:8]), count)
+        if key != self._hover_tip_key:
+            self._hover_tip_key = key
+            self._hover_idx = None
+            if self._cells_item is not None:
+                self._cells_item.set_hovered(
+                    cand[:8] if self._detail_shown() else [])
+                self._cells_item.update()
+            if self._view.isVisible():
+                msg = (f"{count} overlapping instances" if self._detail_shown()
+                       else f"{count} instance{'' if count == 1 else 's'} here — zoom in")
+                vp = self._view.mapFromScene(scene_pt)
+                QToolTip.showText(
+                    self._view.viewport().mapToGlobal(vp), msg, self._view)
+            self.instance_hovered.emit(None)
+        return (f"{count} overlapping" if self._detail_shown()
+                else f"{count} inst — zoom in")
+
+    def _emit_hover_instance(self, idx, scene_pt):
+        info = placed_instance(self._physical, idx)
+        key = ("one", idx)
+        if key != self._hover_tip_key:
+            self._hover_tip_key = key
+            self._hover_idx = idx
+            if self._cells_item is not None:
+                self._cells_item.set_hovered([idx])
+                self._cells_item.update()
+            tip = self._instance_tooltip(info)
+            if self._view.isVisible():
+                vp = self._view.mapFromScene(scene_pt)
+                QToolTip.showText(
+                    self._view.viewport().mapToGlobal(vp), tip, self._view)
+            self.instance_hovered.emit(info)
+        return f"{info.name} ({info.master})"
+
+    def _instance_tooltip(self, info):
+        orient = info.orient or "—"
+        x0, y0, x1, y1 = info.bbox
+        return (f"{info.name}\n{info.path}\nMaster: {info.master} · Class: {info.cls}\n"
+                f"Placement: ({x0:g}, {y0:g}) µm\n"
+                f"BBox: ({x0:g}, {y0:g}) – ({x1:g}, {y1:g}) µm\n"
+                f"Orient: {orient}")
 
     def _flush_hover(self):
         text = self._hover_pending_text
@@ -530,36 +767,98 @@ class LayoutView(QWidget):
         return item
 
     def set_highlights(self, highlights, group_highlights=()):
-        """Recolour hierarchies and instance groups in the Layout map.
+        """Colour hierarchies and instance groups in the Layout map.
 
         ``highlights`` are ``(path, QColor)`` hierarchies, deeper paths painted
         last so a nested highlight wins. ``group_highlights`` are
         ``(InstanceGroupDef, QColor)`` pairs painted after the hierarchy
         highlights in list order (later wins). An equal configuration is a
-        no-op, which keeps the cached pixmap object.
+        no-op.
         """
         new = [(str(path), QColor(color)) for path, color in highlights]
         new.sort(key=lambda item: item[0].count("/"))
         new_groups = [(group, QColor(color)) for group, color in group_highlights]
-        if new == self._highlights and new_groups == self._group_highlights:
+        key = (
+            tuple((path, color.rgba()) for path, color in new),
+            tuple((group.name,
+                   json.dumps(list(group.match), sort_keys=True,
+                              separators=(",", ":")),
+                   color.rgba())
+                  for group, color in new_groups),
+        )
+        if key == getattr(self, "_highlight_config_key", None):
             return
+        self._highlight_config_key = key
         self._highlights = new
         self._group_highlights = new_groups
+        self._reapply_highlights()
+
+    def _overlay_config_key(self):
+        return (getattr(self, "_highlight_config_key", None),
+                frozenset(self._visible_classes))
+
+    @staticmethod
+    def _overlay_payload_bytes(payload):
+        levels, palette = payload
+        return (sum(ids.nbytes for _pixel, ids in levels)
+                + int(getattr(palette, "nbytes", 0)))
+
+    def _remember_overlay(self, key, payload):
+        old = self._overlay_cache.pop(key, None)
+        if old is not None:
+            self._overlay_cache_bytes -= self._overlay_payload_bytes(old)
+        size = self._overlay_payload_bytes(payload)
+        self._overlay_cache[key] = payload
+        self._overlay_cache_bytes += size
+        while (len(self._overlay_cache) > _OVERLAY_CACHE_ENTRIES
+               or (self._overlay_cache_bytes > _OVERLAY_CACHE_BYTES
+                   and len(self._overlay_cache) > 1)):
+            _old_key, old_payload = self._overlay_cache.popitem(last=False)
+            self._overlay_cache_bytes -= self._overlay_payload_bytes(old_payload)
+
+    def _reapply_highlights(self):
+        """Rebuild highlight overlays after a highlight or layer-visibility change."""
         self._shadow_token += 1
-        self._shadow_pixmap_cache = None
-        self._shadow_ready_token = None
         self._macro_items_key = None
         self._highlight_status_active = True
         self.highlight_render_started.emit()
+        self._sync_detail_layers()
+        self._refresh_label_bboxes()
+        self._refresh_labels()
         if self._kind == "layout":
             self._ensure_highlight_macro_items()
-            self.refresh()
+            key = self._overlay_config_key()
+            cached = (self._overlay_cache.get(key)
+                      if (self._highlights or self._group_highlights) else None)
+            if cached is not None:
+                # Re-enabling a previously rendered configuration is immediate:
+                # no worker request and no visible "Rendering highlight…" state.
+                self._overlay_cache.move_to_end(key)
+                self._overlay_pending = False
+                self._on_overlay_ready(self._shadow_token, cached)
+                return
+            self._request_overlay()
         else:
             self._clear_highlight_macro_items()
-            # No Layout render is needed now; any older in-flight result is stale.
-            self._shadow_pending = False
-        if not self._shadow_pending:
             self._finish_highlight_render()
+
+    def _highlight_include(self):
+        if self._non_macro_mask is None:
+            return None
+        if not self._boxes:
+            return self._non_macro_mask
+        return self._non_macro_mask & visible_mask(
+            self._physical, self._visible_classes)
+
+    def _request_overlay(self):
+        if not self._boxes or self._non_macro_mask is None:
+            self._finish_highlight_render()
+            return
+        self._overlay_pending = True
+        self._pending_overlay_key = self._overlay_config_key()
+        self._overlay_worker.request(
+            self._physical, self._highlight_include(),
+            self._highlight_layers(), self._shadow_token)
 
     def _clear_highlight_macro_items(self):
         scene = self._view.scene()
@@ -625,73 +924,290 @@ class LayoutView(QWidget):
                 layers.append((mask, int(color.rgb()) | 0xFF000000))
         return layers
 
+    def _base_mask(self):
+        """Visible-class occupancy mask for the base silhouette."""
+        masks = getattr(self._physical, "_layout_class_masks", None)
+        if masks and self._boxes:
+            visible = self._visible_classes
+            if CLASS_STANDARD not in visible and CLASS_PHYSICAL not in visible:
+                return np.zeros_like(self._physical._layout_mask)
+            if CLASS_STANDARD in visible and CLASS_PHYSICAL in visible:
+                return masks["standard"] | masks["physical"]
+            key = "standard" if CLASS_STANDARD in visible else "physical"
+            return masks[key]
+        return self._physical._layout_mask
+
     def _shadow_pixmap(self):
-        """Synchronous shadow pixmap for the current highlights (cached)."""
-        if (self._shadow_ready_token == self._shadow_token
-                and self._shadow_pixmap_cache is not None):
+        """Synchronous base silhouette pixmap for the visible layers (cached)."""
+        key = frozenset(c for c in self._visible_classes
+                        if c in (CLASS_STANDARD, CLASS_PHYSICAL))
+        if self._shadow_pixmap_cache is not None and self._shadow_key == key:
             return self._shadow_pixmap_cache
-        mask = self._physical._layout_mask
-        if self._highlights or self._group_highlights:
-            argb = composite_shadow(
-                mask, self._physical._geom, self._non_macro_mask,
-                self._physical.extent, self._physical._layout_pixel,
-                self._highlight_layers())
-        else:
-            argb = shadow_argb(mask)
+        mask = self._base_mask()
+        argb = shadow_argb(mask)
         height, width = mask.shape
         img = QImage(argb.data, width, height, width * 4,
                      QImage.Format_ARGB32).mirrored(False, True)
         pixmap = QPixmap.fromImage(img)
         self._shadow_pixmap_cache = pixmap
-        self._shadow_ready_token = self._shadow_token
-        if self._shadow_pending:
-            self._finish_highlight_render()
+        self._shadow_key = key
         return pixmap
 
     def _layout_pixmap(self):
-        """The pixmap to show for the Layout map, scheduling work when it is not ready."""
-        if (self._shadow_ready_token == self._shadow_token
-                and self._shadow_pixmap_cache is not None):
-            return self._shadow_pixmap_cache
-        if not self._shadow_shown:
-            return self._shadow_pixmap()
-        self._request_shadow()
-        return self._last_shadow_pixmap
+        return self._shadow_pixmap()
 
     def _request_shadow(self):
-        if self._shadow_worker.is_current(self._shadow_token):
-            return
-        self._shadow_pending = True
-        if ((self._highlights or self._group_highlights)
-                and not self._highlight_status_active):
-            self._highlight_status_active = True
-            self.highlight_render_started.emit()
-        self._shadow_worker.request(self._physical, self._non_macro_mask,
-                                    self._highlight_layers(), self._shadow_token)
+        """Compatibility wrapper: request the overlay for the current highlights."""
+        self._request_overlay()
 
     def _finish_highlight_render(self):
-        self._shadow_pending = False
+        self._overlay_pending = False
         if self._highlight_status_active:
             self._highlight_status_active = False
             self.highlight_render_finished.emit()
 
-    def _on_shadow_ready(self, token, width, height, argb):
-        """Install a background composite unless a newer highlight superseded it."""
+    def _on_overlay_ready(self, token, payload):
+        """Install the pooled overlay unless a newer highlight superseded it."""
         if token != self._shadow_token:
             return
-        if self._shadow_pixmap_cache is not None:
-            self._finish_highlight_render()
-            return
-        img = QImage(argb.data, width, height, width * 4,
-                     QImage.Format_ARGB32).mirrored(False, True)
-        pixmap = QPixmap.fromImage(img)
-        self._shadow_pixmap_cache = pixmap
-        self._shadow_ready_token = token
-        if self._kind == "layout":
-            self._pix_item.setPixmap(pixmap)
-            self._shadow_shown = True
-            self._last_shadow_pixmap = pixmap
+        levels, palette = payload if payload else ([], [])
+        if levels and self._overlay_pending and self._pending_overlay_key is not None:
+            self._remember_overlay(self._pending_overlay_key, (levels, palette))
+        if levels:
+            self._overlay_item.set_highlight_data(levels, palette)
+            self._overlay_levels_present = True
+        else:
+            self._overlay_item.clear_levels()
+            self._overlay_levels_present = False
+        self._refresh_overlay_visibility()
         self._finish_highlight_render()
+
+    def _viewport_physical_rect(self):
+        view_rect = self._view.mapToScene(
+            self._view.viewport().rect()).boundingRect()
+        x0, y0, x1, y1 = self._physical.extent
+        rx0 = max(x0, view_rect.left())
+        rx1 = min(x1, view_rect.right())
+        ry0 = max(y0, y0 + y1 - view_rect.bottom())
+        ry1 = min(y1, y0 + y1 - view_rect.top())
+        if rx1 <= rx0 or ry1 <= ry0:
+            return None
+        return rx0, ry0, rx1, ry1
+
+    def _refresh_overlay_visibility(self):
+        on_layout = self._kind == "layout"
+        detail = self._detail_shown()
+        show = on_layout and self._overlay_levels_present and not detail
+        if show:
+            self._overlay_item.update_level(
+                self._current_scale(), self._viewport_physical_rect())
+            self._overlay_item.show()
+        else:
+            self._overlay_item.hide()
+        show_sel = (on_layout and self._mode == "instances"
+                    and self._selection_levels_present and not detail)
+        if show_sel:
+            self._selection_overlay_item.update_level(
+                self._current_scale(), self._viewport_physical_rect())
+            self._selection_overlay_item.show()
+        else:
+            self._selection_overlay_item.hide()
+
+    def _current_scale(self):
+        try:
+            return abs(self._view.transform().m11())
+        except Exception:
+            return 1.0
+
+    def _detail_allowed(self):
+        if not self._boxes or self._kind != "layout" or self._cells_item is None:
+            return False
+        index = self._cells_item._index
+        if index is None:
+            return False
+        short = typical_cell_short_side(self._physical)
+        if short <= 0 or short * self._current_scale() < DETAIL_MIN_PX:
+            return False
+        # Budget fallback: leave the overview/overlay on screen when the
+        # viewport would need more individually drawn cells than the benchmark
+        # allows for one frame. Include a small margin so the exact paint
+        # viewport can never exceed the budget checked here.
+        rect = self._viewport_physical_rect()
+        if rect is None:
+            return False
+        rx0, ry0, rx1, ry1 = rect
+        margin = 2.0 / max(self._current_scale(), 1e-9)
+        cand = index.rect(rx0 - margin, ry0 - margin, rx1 + margin, ry1 + margin,
+                          mask=self._visible_box_mask())
+        return int(cand.size) <= self._cells_item._max_cells
+
+    def _detail_shown(self):
+        return (self._cells_item is not None and self._cells_item.isVisible()
+                and not self._detail_suspended)
+
+    def _sync_base_visibility(self):
+        # In detail mode the vector cells replace the raster completely; the
+        # raster is still the overview/navigation fallback (and the numeric
+        # heat-map image).
+        if self._kind == "layout" and self._detail_shown():
+            self._pix_item.hide()
+        else:
+            self._pix_item.show()
+
+    def _update_detail_visibility(self):
+        if self._cells_item is None:
+            return
+        allowed = self._detail_allowed() and not self._detail_suspended
+        self._cells_item.set_enabled(allowed and self._kind == "layout")
+        if allowed and self._kind == "layout":
+            self._cells_item.show()
+        else:
+            self._cells_item.hide()
+        self._sync_base_visibility()
+        self._refresh_overlay_visibility()
+        self._refresh_labels()
+
+    def _sync_detail_layers(self):
+        if self._cells_item is None:
+            return
+        if self._boxes:
+            self._cells_item.set_visible_mask(
+                visible_mask(self._physical, self._visible_classes))
+            self._cells_item.set_highlights(self._highlight_layers())
+        if self._cells_item.isVisible():
+            self._cells_item.update()
+
+    def set_labels_enabled(self, enabled):
+        enabled = bool(enabled)
+        if hasattr(self, "labels_btn"):
+            self.labels_btn.blockSignals(True)
+            self.labels_btn.setChecked(enabled)
+            self.labels_btn.blockSignals(False)
+        if self._labels_enabled == enabled:
+            return
+        self._labels_enabled = enabled
+        self._refresh_labels()
+
+    def _refresh_label_bboxes(self):
+        """Cache each highlighted hierarchy's visible bbox and area centroid."""
+        self._label_bboxes = {}
+        self._label_centroids = {}
+        if not self._boxes or not self._highlights:
+            return
+        vis = self._visible_box_mask()
+        for path, _color in self._highlights:
+            sl = self._physical._slice_for(path)
+            mask = vis[sl]
+            if not mask.any():
+                continue
+            g = self._physical._geom[sl][mask]
+            if not len(g):
+                continue
+            x0, y0 = g[:, 0], g[:, 1]
+            x1, y1 = g[:, 2], g[:, 3]
+            self._label_bboxes[path] = (
+                float(x0.min()), float(y0.min()),
+                float(x1.max()), float(y1.max()))
+            area = (x1 - x0) * (y1 - y0)
+            total = float(area.sum())
+            if total > 0:
+                cx = float(((x0 + x1) * 0.5 * area).sum() / total)
+                cy = float(((y0 + y1) * 0.5 * area).sum() / total)
+            else:
+                cx = float(((x0 + x1) * 0.5).mean())
+                cy = float(((y0 + y1) * 0.5).mean())
+            self._label_centroids[path] = (cx, cy)
+
+    def _refresh_labels(self):
+        overlay = getattr(self, "_label_overlay", None)
+        if overlay is None:
+            return
+        if (self._kind != "layout" or not self._labels_enabled
+                or not self._boxes or not self._highlights
+                or self._detail_shown() or self._detail_suspended):
+            overlay.clear_labels()
+            return
+        viewport = QRectF(self._view.viewport().rect())
+        candidates = {}
+        budgets = {}
+        for path, color in self._highlights:
+            bbox = self._label_bboxes.get(path)
+            centroid = self._label_centroids.get(path)
+            if bbox is None or centroid is None:
+                continue
+            scene_rect = self._scene_rect_for(bbox)
+            p0 = self._view.mapFromScene(scene_rect.topLeft())
+            p1 = self._view.mapFromScene(scene_rect.bottomRight())
+            clipped = QRectF(p0, p1).normalized().intersected(viewport)
+            if (clipped.width() < _LABEL_MIN_BOX_W
+                    or clipped.height() < _LABEL_MIN_BOX_H):
+                continue
+            _x0, y0, _x1, y1 = self._physical.extent
+            anchor = QPointF(self._view.mapFromScene(
+                QPointF(centroid[0], y0 + y1 - centroid[1])))
+            # Label size follows the module's visible scale.
+            font_px = int(round(math.sqrt(clipped.width() * clipped.height())
+                                / 14.0))
+            font_px = max(10, min(_LABEL_MAX_FONT, font_px))
+            candidates[path] = (clipped, color, anchor, font_px)
+            char_px = max(5.0, font_px * 0.62)
+            avail = clipped.width() - font_px * 1.2
+            budgets[path] = max(4, min(_LABEL_MAX_CHARS,
+                                       int(avail / char_px)))
+        if not candidates:
+            overlay.clear_labels()
+            return
+        # Uniqueness is decided across all active highlights, not only labels
+        # currently large enough to be drawn.
+        names = module_labels(
+            [path for path, _color in self._highlights], max_chars=budgets)
+        entries = []
+        for path, (rect, color, anchor, font_px) in candidates.items():
+            text = names.get(path)
+            if text:
+                entries.append((path, text, color, rect, anchor, font_px))
+        overlay.set_entries(entries)
+
+    def _on_transform_changed(self, _view=None):
+        if not hasattr(self, "_detail_timer"):
+            return
+        if self._cells_item is not None and self._cells_item.isVisible():
+            self._cells_item.hide()
+            self._detail_suspended = True
+        if self._kind == "layout":
+            self._sync_base_visibility()
+            if self._overlay_levels_present or self._selection_levels_present:
+                self._refresh_overlay_visibility()
+            self._refresh_labels()
+        self._detail_timer.start()
+
+    def _finish_navigation(self):
+        self._detail_suspended = False
+        self._update_detail_visibility()
+
+    def _ensure_instance_index(self):
+        if getattr(self._physical, "_box_index", None) is not None:
+            return
+        try:
+            n = len(self._physical._geom)
+        except Exception:
+            return
+        if n <= 250_000:
+            try:
+                self._physical._box_index = BoxIndex(
+                    self._physical._geom, self._physical.extent,
+                    self._physical.grid_size)
+            except Exception:
+                self._physical._box_index = None
+        else:
+            self._detail_index_token += 1
+            self._index_worker.request(self._physical, self._detail_index_token)
+
+    def _on_index_ready(self, token, index):
+        if self._cells_item is not None:
+            self._cells_item.set_index(index)
+            self._sync_detail_layers()
+            self._update_detail_visibility()
 
     def _update_layout_controls(self):
         numeric = self._kind != "layout"
@@ -702,10 +1218,24 @@ class LayoutView(QWidget):
         if self._external_controls:
             self.min_label.hide()
             self.max_label.hide()
+            for btn in (self.region_btn, self.instance_btn, self.layers_btn,
+                        self.labels_btn):
+                btn.hide()
             return
         for widget in (self.min_label, self.min_spin,
                        self.max_label, self.max_spin):
             widget.setVisible(numeric)
+        usable = (not numeric) and self._boxes and self._selectable
+        for btn in (self.region_btn, self.instance_btn):
+            btn.setVisible(True)
+            btn.setEnabled(usable)
+        self.layers_btn.setVisible((not numeric) and bool(self._layer_actions))
+        self.labels_btn.setVisible((not numeric) and self._boxes)
+        self.region_btn.setToolTip(
+            "Drag/click to select tile-aligned regions (region metrics)")
+        self.instance_btn.setToolTip(
+            "Click/drag on the Layout map to select individual cells" if usable
+            else "Instance selection is available on the Layout map")
 
     def _viewport_point_to_physical(self, pt):
         x0, y0, _x1, y1 = self._physical.extent
@@ -735,7 +1265,9 @@ class LayoutView(QWidget):
             return
         scene_rect = self._view.mapToScene(rect).boundingRect()
         if self._rubber_item is None:
-            pen = QPen(_SELECTION_COLOR, 2)
+            color = (_INSTANCE_COLOR if self._mode == "instances"
+                     else _SELECTION_COLOR)
+            pen = QPen(color, 2)
             pen.setStyle(Qt.DashLine)
             pen.setCosmetic(True)
             self._rubber_item = QGraphicsRectItem(scene_rect)
@@ -751,16 +1283,359 @@ class LayoutView(QWidget):
         if not self._selectable or self._ruler.active:
             return
         self._remove_rubber()
-        self._set_selection(self._selection_from_viewport_rect(rect))
+        if self._mode == "instances" and self._kind == "layout" and self._boxes:
+            self._instance_drag(rect)
+            return
+        selection = self._selection_from_viewport_rect(rect)
+        if selection is None or selection.tile_count <= 1:
+            self._set_selection(None)
+        else:
+            self._set_selection(selection)
 
     def _on_select_pos(self, pt):
         if not self._selectable or self._ruler.active:
             return
         self._remove_rubber()
+        if self._mode == "instances" and self._kind == "layout" and self._boxes:
+            self._instance_click(pt)
+            return
+        # A plain click is not a region selection: a single tile's hierarchy
+        # tree is meaningless, so it clears the selected region instead.
+        self._set_selection(None)
+
+    # -- instance selection -------------------------------------------------
+    def _instance_index(self):
+        return getattr(self._physical, "_box_index", None)
+
+    def _visible_box_mask(self):
+        key = frozenset(self._visible_classes)
+        if self._visible_mask_cache is None or key != self._visible_mask_key:
+            self._visible_mask_cache = visible_mask(
+                self._physical, self._visible_classes)
+            self._visible_mask_key = key
+        return self._visible_mask_cache
+
+    def _selection_op(self):
+        mods = getattr(self._view, "last_modifiers", Qt.NoModifier)
+        if mods & Qt.ShiftModifier:
+            return "add"
+        if mods & Qt.ControlModifier:
+            return "remove"
+        return "replace"
+
+    def _set_candidates(self, indices):
+        arr = np.asarray([] if indices is None else indices, dtype=np.int32)
+        self._candidates = arr
+        self._candidate_total = int(arr.size)
+        self.instance_candidates_changed.emit(arr if arr.size else None)
+
+    def _apply_index_op(self, indices, op):
+        if op == "add":
+            self._instance_selection.add(indices)
+        elif op == "remove":
+            self._instance_selection.remove(indices)
+        else:
+            self._instance_selection.replace(indices)
+        self._apply_instance_selection()
+
+    def _instance_click(self, pt):
+        index = self._instance_index()
+        if index is None:
+            self.status_message.emit("Preparing instance index…")
+            return
         px, py = self._viewport_point_to_physical(pt)
-        self._set_selection(selection_from_points(
-            px, py, px, py, self._physical.extent,
-            self._physical.grid_size, self._physical.rows, self._physical.cols))
+        vis = self._visible_box_mask()
+        x0, y0, x1, y1 = self._physical.extent
+        op = self._selection_op()
+        resolved_scale = self._detail_shown()
+        point_cand = index.point(px, py, mask=vis)
+        is_macro = self._physical._is_macro
+        macros = (point_cand[is_macro[point_cand]] if point_cand.size
+                  else point_cand)
+        if macros.size:
+            # Macros are always drawn as vector objects, so they are pickable
+            # even in the fitted/overview view where individual cells are not.
+            if macros.size == 1:
+                self._set_candidates(None)
+                self._apply_index_op(
+                    np.asarray([macros[0]], dtype=np.int32), op)
+                return
+            total = int(macros.size)
+            shown = macros[:_CANDIDATE_LIMIT]
+            self._candidates = shown
+            self._candidate_total = total
+            self.instance_candidates_changed.emit(shown)
+            self.status_message.emit(
+                f"{total} overlapping macros here — choose a candidate")
+            return
+        point_cand = point_cand[~is_macro[point_cand]] if point_cand.size else point_cand
+        if resolved_scale:
+            cand = point_cand
+        else:
+            scale = max(self._current_scale(), 1e-9)
+            radius = 3.0 / scale
+            cand = index.rect(px - radius, py - radius, px + radius, py + radius,
+                              mask=vis)
+            if cand.size:
+                cand = cand[~is_macro[cand]]
+            if cand.size == 0:
+                cand = point_cand
+        if cand.size == 0:
+            self._set_candidates(None)
+            if op == "replace":
+                self._instance_selection.clear()
+                self._set_focus_bbox(None)
+                self._apply_instance_selection()
+            return
+        if not resolved_scale or cand.size != 1:
+            total = int(cand.size)
+            shown = cand[:_CANDIDATE_LIMIT]
+            self._candidates = shown
+            self._candidate_total = total
+            self.instance_candidates_changed.emit(shown)
+            self.status_message.emit(
+                f"{total} instance{'' if total == 1 else 's'} here — "
+                "zoom in to select precisely")
+            return
+        self._set_candidates(None)
+        self._apply_index_op(np.asarray([cand[0]], dtype=np.int32), op)
+
+    def _instance_drag(self, rect):
+        index = self._instance_index()
+        if index is None:
+            self.status_message.emit("Preparing instance index…")
+            return
+        p0 = self._viewport_point_to_physical(rect.topLeft())
+        p1 = self._viewport_point_to_physical(rect.bottomRight())
+        vis = self._visible_box_mask()
+        cand = index.rect(p0[0], p0[1], p1[0], p1[1], mask=vis)
+        self._set_candidates(None)
+        op = self._selection_op()
+        if cand.size == 0 and op == "replace":
+            self._instance_selection.clear()
+            self._apply_instance_selection()
+            return
+        self._apply_index_op(cand, op)
+
+    def _apply_instance_selection(self):
+        self._refresh_selection_visuals()
+        self.instance_selection_changed.emit(self._instance_selection)
+
+    def _refresh_selection_visuals(self):
+        active = self._mode == "instances" and self._kind == "layout"
+        sel = self._instance_selection.indices if active else np.empty(0, np.int32)
+        if self._cells_item is not None:
+            self._cells_item.set_selection(sel)
+            if self._cells_item.isVisible():
+                self._cells_item.update()
+        self._selection_token += 1
+        if active and sel.size:
+            self._selection_pending = True
+            self._selection_overlay_item.clear_levels()
+            self._selection_overlay_worker.request(
+                self._physical, self._visible_box_mask(),
+                [(sel, _INSTANCE_ARGB)], self._selection_token)
+        else:
+            self._selection_pending = False
+            self._selection_overlay_worker.invalidate()
+            self._selection_overlay_item.clear_levels()
+        self._selection_levels_present = False
+        self._update_selection_macro_item(active, sel)
+        self._refresh_overlay_visibility()
+
+    def _update_selection_macro_item(self, active, sel):
+        if self._selection_macro_item is not None:
+            self._view.scene().removeItem(self._selection_macro_item)
+            self._selection_macro_item = None
+        if not active or sel.size == 0 or not self._boxes:
+            return
+        macro = self._physical._is_macro[sel]
+        if not macro.any():
+            return
+        path = self._path_for_boxes(self._physical._geom[sel[macro]])
+        if path is None:
+            return
+        item = QGraphicsPathItem(path)
+        pen = QPen(_INSTANCE_COLOR, 2)
+        pen.setCosmetic(True)
+        item.setPen(pen)
+        item.setBrush(QBrush(Qt.NoBrush))
+        item.setZValue(28.5)
+        item.setAcceptedMouseButtons(Qt.NoButton)
+        self._view.scene().addItem(item)
+        self._selection_macro_item = item
+
+    def _on_selection_overlay_ready(self, token, payload):
+        if token != self._selection_token:
+            return
+        levels, palette = payload if payload else ([], [])
+        if levels and self._mode == "instances" and self._kind == "layout":
+            self._selection_overlay_item.set_highlight_data(levels, palette)
+            self._selection_levels_present = True
+        else:
+            self._selection_overlay_item.clear_levels()
+            self._selection_levels_present = False
+        self._refresh_overlay_visibility()
+
+    def clear_instance_selection(self):
+        self._set_candidates(None)
+        self._instance_selection.clear()
+        self._set_focus_bbox(None)
+        self._apply_instance_selection()
+
+    def select_instance_indices(self, indices, op="replace"):
+        self._set_candidates(None)
+        self._apply_index_op(np.asarray(indices, dtype=np.int32), op)
+
+    def set_selection_mode(self, mode):
+        if mode not in ("region", "instances"):
+            return
+        if mode == "instances" and not (
+                self._boxes and self._selectable and self._kind == "layout"):
+            self.status_message.emit(
+                "Instance selection is available on the Layout map")
+            self._sync_mode_buttons()
+            return
+        if mode == self._mode:
+            self._sync_mode_buttons()
+            return
+        self._mode = mode
+        self._set_candidates(None)
+        self._sync_mode_buttons()
+        self._refresh_selection_visuals()
+        if mode == "instances" and self._kind == "layout":
+            self._ensure_instance_index()
+        self.selection_mode_changed.emit(mode)
+
+    def _sync_mode_buttons(self):
+        if not hasattr(self, "region_btn"):
+            return
+        self.region_btn.setChecked(self._mode == "region")
+        self.instance_btn.setChecked(self._mode == "instances")
+
+    def zoom_to_bbox(self, bbox, padding=0.08):
+        if bbox is None:
+            return
+        rx0, ry0, rx1, ry1 = bbox
+        if rx1 <= rx0 or ry1 <= ry0:
+            return
+        self._view.setRange(self._scene_rect_for((rx0, ry0, rx1, ry1)),
+                            padding=padding)
+        self._detail_timer.start()
+
+    def _set_focus_bbox(self, bbox):
+        if self._focus_item is not None:
+            self._view.scene().removeItem(self._focus_item)
+            self._focus_item = None
+        if bbox is None:
+            return
+        pen = QPen(QColor(0xFF, 0xD4, 0x00), 2)
+        pen.setStyle(Qt.DashLine)
+        pen.setCosmetic(True)
+        item = QGraphicsRectItem(self._scene_rect_for(bbox))
+        item.setPen(pen)
+        item.setBrush(QBrush(Qt.NoBrush))
+        item.setZValue(27)
+        item.setAcceptedMouseButtons(Qt.NoButton)
+        self._view.scene().addItem(item)
+        self._focus_item = item
+
+    def locate_path(self, path):
+        """Zoom to a hierarchy's visible cells and leave a focus outline."""
+        if not self._boxes:
+            return False
+        if self._kind != "layout":
+            self.set_kind("layout")
+        sl = self._physical._slice_for(path)
+        idx = np.arange(sl.start, sl.stop, dtype=np.int32)
+        if idx.size:
+            idx = idx[self._visible_box_mask()[idx]]
+        if idx.size == 0:
+            self._set_focus_bbox(None)
+            self.status_message.emit(f"No visible instances under {path}")
+            return False
+        g = self._physical._geom[idx]
+        bbox = (float(g[:, 0].min()), float(g[:, 1].min()),
+                float(g[:, 2].max()), float(g[:, 3].max()))
+        self._set_focus_bbox(bbox)
+        self.zoom_to_bbox(bbox)
+        self.status_message.emit(f"Located {path}")
+        return True
+
+    def locate_instance_text(self, text, limit=_CANDIDATE_LIMIT):
+        """Exact or prefix leaf-instance lookup -> select and zoom."""
+        if not self._boxes:
+            return 0
+        idx, total = find_instances(self._physical, text, limit=limit)
+        if total == 0:
+            self._set_candidates(None)
+            self.status_message.emit(f"No instance matches {text!r}")
+            return 0
+        if self._kind != "layout":
+            self.set_kind("layout")
+        if self._mode != "instances":
+            self.set_selection_mode("instances")
+        vis = self._visible_box_mask()
+        idx = idx[vis[idx]]
+        if idx.size == 0:
+            self.status_message.emit("Matching instances are hidden by layer filters")
+            return 0
+        if total == 1:
+            self.select_instance_indices(idx, "replace")
+            g = self._physical._geom[idx]
+            bbox = (float(g[:, 0].min()), float(g[:, 1].min()),
+                    float(g[:, 2].max()), float(g[:, 3].max()))
+            self._set_focus_bbox(bbox)
+            self.zoom_to_bbox(bbox)
+            self.status_message.emit(f"Selected {self._physical._leaf_paths[idx[0]]}")
+        else:
+            self.select_instance_indices(idx, "replace")
+            g = self._physical._geom[idx]
+            bbox = (float(g[:, 0].min()), float(g[:, 1].min()),
+                    float(g[:, 2].max()), float(g[:, 3].max()))
+            self._set_focus_bbox(bbox)
+            self.zoom_to_bbox(bbox)
+            self.status_message.emit(
+                f"{total} instances match; selected {idx.size}")
+        return total
+
+    def _on_layer_action(self, _checked=False):
+        if self._syncing_layer_actions:
+            return
+        self.set_visible_classes({
+            key for key, action in self._layer_actions.items()
+            if action.isChecked()})
+
+    def _sync_layer_actions(self):
+        self._syncing_layer_actions = True
+        try:
+            for key, action in self._layer_actions.items():
+                action.blockSignals(True)
+                action.setChecked(key in self._visible_classes)
+                action.blockSignals(False)
+        finally:
+            self._syncing_layer_actions = False
+
+    def set_visible_classes(self, classes):
+        new = set(classes)
+        if not self._boxes or new == self._visible_classes:
+            return
+        self._visible_classes = new
+        self._visible_mask_cache = None
+        self._visible_mask_key = None
+        self._sync_layer_actions()
+        self._shadow_pixmap_cache = None
+        self._shadow_key = None
+        self._sync_detail_layers()
+        if self._mode == "instances" and len(self._instance_selection):
+            vis = self._visible_box_mask()
+            keep = self._instance_selection.indices
+            keep = keep[vis[keep]]
+            self._instance_selection.replace(keep)
+        self.refresh()
+        self._apply_instance_selection()
+        if self._highlights or self._group_highlights:
+            self._reapply_highlights()
 
     def _set_selection(self, selection):
         """Draw the persistent outline and notify the window; None clears."""
@@ -780,11 +1655,14 @@ class LayoutView(QWidget):
         self.region_selected.emit(selection)
 
     def clear_selection(self):
-        """Clear the selected region, if this view is selectable."""
+        """Clear the active selection (instance or region)."""
         if not self._selectable:
             return
         self._remove_rubber()
-        self._set_selection(None)
+        if self._mode == "instances" and self._kind == "layout":
+            self.clear_instance_selection()
+        else:
+            self._set_selection(None)
 
     def _flip_y(self, x, y):
         x0, y0, _x1, y1 = self._physical.extent
@@ -885,16 +1763,15 @@ class LayoutView(QWidget):
             pixmap = self._layout_pixmap()
             if pixmap is not None:
                 self._pix_item.setPixmap(pixmap)
-                self._shadow_shown = True
-                self._last_shadow_pixmap = pixmap
             self._pix_item.setPos(QPointF(x0, y0))
             self._pix_item.setOffset(QPointF(0, 0))
             self._pix_item.setScale(self._physical._layout_pixel)
             self._pix_item.setTransformationMode(Qt.FastTransformation)
             if self._macro_item is not None:
-                self._macro_item.setVisible(True)
+                self._macro_item.setVisible(CLASS_MACRO in self._visible_classes)
             for item in self._highlight_macro_items:
-                item.setVisible(True)
+                item.setVisible(CLASS_MACRO in self._visible_classes)
+            self._sync_detail_layers()
         else:
             cache_key = (self._kind, self._lo, self._hi)
             pixmap = self._heat_pixmap_cache.get(cache_key)
@@ -917,6 +1794,9 @@ class LayoutView(QWidget):
             for item in self._highlight_macro_items:
                 item.setVisible(False)
         self._update_contour_visibility()
+        if self._focus_item is not None:
+            self._focus_item.setVisible(self._kind == "layout")
+        self._update_detail_visibility()
         self._view.updateBoundingRect(self._map_scene_rect())
         if self._needs_initial_fit:
             self._needs_initial_fit = False
@@ -928,7 +1808,8 @@ class LayoutView(QWidget):
 
 
     def shutdown_workers(self):
-        for name in ("_contour_worker", "_shadow_worker"):
+        for name in ("_contour_worker", "_overlay_worker", "_index_worker",
+                     "_selection_overlay_worker"):
             worker = getattr(self, name, None)
             if worker is not None:
                 worker.shutdown()

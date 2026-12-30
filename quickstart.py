@@ -30,6 +30,15 @@ SHORTCUTS = {
 }
 
 
+def physical_block_files():
+    """All bundled physical-sample block JSON files, top first."""
+    p = os.path.join(SAMPLE, "physical")
+    manifest = os.path.join(p, "block_files.txt")
+    with open(manifest, encoding="utf-8") as fh:
+        names = [line.strip() for line in fh if line.strip()]
+    return [os.path.join(p, name) for name in names]
+
+
 def argv_for(name):
     """The CLI arguments for a shortcut, or raise KeyError."""
     if name == "json":
@@ -42,10 +51,7 @@ def argv_for(name):
     if name == "physical":
         p = os.path.join(SAMPLE, "physical")
         return ["json", "--cell_info", os.path.join(p, "cell_info.json"),
-                "--block_info", os.path.join(p, "instance_info.json"),
-                os.path.join(p, "CORE.json"), os.path.join(p, "IFU.json"),
-                os.path.join(p, "IEX.json"), os.path.join(p, "LSU.json"),
-                "--physical_mode"]
+                "--block_info", *physical_block_files(), "--physical_mode"]
     eda = os.path.join(SAMPLE, "eda")
     if name == "def":
         # DEF carries placement, so this flow gets the layout view; drop the flag for the

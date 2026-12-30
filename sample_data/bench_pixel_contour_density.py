@@ -30,8 +30,8 @@ from vlsi_viewer.physical import build_physical  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLE = os.path.join(HERE, "physical")
-BLOCKS = [os.path.join(SAMPLE, name) for name in
-          ("instance_info.json", "CORE.json", "IFU.json", "IEX.json", "LSU.json")]
+from quickstart import physical_block_files  # noqa: E402
+BLOCKS = physical_block_files()
 CELLS = os.path.join(SAMPLE, "cell_info.json")
 REAL_WIDTH, REAL_HEIGHT, REAL_GRID = 2600.0, 1800.0, 2.28
 

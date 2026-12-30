@@ -464,7 +464,9 @@ def test_region_selection_is_suppressed_while_the_ruler_is_active(app, tmp_path)
     assert view._sel_item is None and view._rubber_item is None
 
     view.ruler_btn.setChecked(False)
-    view._on_select_pos(p)
+    p0 = _vp_for_scene(view, 0.5, 19.5)
+    p1 = _vp_for_scene(view, 5.5, 14.5)
+    view._on_select_area(QRect(p0, p1).normalized())
     assert got and got[-1] is not None
     assert view._sel_item is not None
 
@@ -558,7 +560,9 @@ def test_escape_still_clears_a_region_when_the_ruler_is_off(app, design, tmp_pat
     try:
         got = []
         w._layout.region_selected.connect(got.append)
-        w._layout._on_select_pos(_vp_for_scene(w._layout, 1.5, 1.5))
+        p0 = _vp_for_scene(w._layout, 0.5, 19.5)
+        p1 = _vp_for_scene(w._layout, 5.5, 14.5)
+        w._layout._on_select_area(QRect(p0, p1).normalized())
         assert w._layout._sel_item is not None
 
         w._on_escape()

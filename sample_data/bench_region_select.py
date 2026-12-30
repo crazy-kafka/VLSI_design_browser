@@ -21,8 +21,8 @@ from vlsi_viewer.region import RegionData, RegionSelection
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SAMPLE = os.path.join(HERE, "physical")
-BLOCKS = [os.path.join(SAMPLE, name) for name in
-          ("instance_info.json", "CORE.json", "IFU.json", "IEX.json", "LSU.json")]
+from quickstart import physical_block_files  # noqa: E402
+BLOCKS = physical_block_files()
 CELLS = os.path.join(SAMPLE, "cell_info.json")
 REAL_INSTANCES = 3_355_697
 

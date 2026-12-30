@@ -452,19 +452,18 @@ def test_layout_highlight_recolors_cells_and_clears(app, tmp_path):
     pd_ = _tiny_physical(tmp_path)
     _pixel, width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     base = view._shadow_pixmap()
 
     view.set_highlights([("TOP/c", QColor("#ff0000"))])
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(2, height - 3).name() == "#ff0000")
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#ff0000"))
+    # The base silhouette stays untouched; highlights are a separate overlay.
+    assert view._shadow_pixmap() is base
     image = view._pix_item.pixmap().toImage()
-    assert image.pixelColor(2, height - 3).name() == "#ff0000"
-    assert image.pixelColor(width - 1, 0).alpha() == 0
-    assert view._shadow_pixmap() is not base
+    assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
 
     view.set_highlights([])
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name())
+    assert _wait_until(app, lambda: not view._overlay_item.isVisible())
 
 
 def test_layout_highlight_macro_overlay_and_map_visibility(app, tmp_path):
@@ -499,12 +498,10 @@ def test_layout_highlight_root_recolors_cells_and_macros(app, tmp_path):
     pd_ = _tiny_physical_macro(tmp_path)
     _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     view.set_highlights([("TOP", QColor("#ff0000"))])
 
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(2, height - 3).name() == "#ff0000")
-    image = view._pix_item.pixmap().toImage()
-    assert image.pixelColor(2, height - 3).name() == "#ff0000"
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#ff0000"))
     assert len(view._highlight_macro_items) == 1
     assert view._highlight_macro_items[0].brush().color().name() == "#ff0000"
 
@@ -517,15 +514,12 @@ def test_layout_highlight_nested_uses_the_deeper_color(app, tmp_path):
     pd_ = _tiny_physical_nested(tmp_path)
     pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     # Insertion order says TOP last; depth order must still let TOP/u win inside it.
     view.set_highlights([("TOP/u", QColor("blue")), ("TOP", QColor("red"))])
 
-    y = height - 1 - int(1 / pixel)
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(int(1 / pixel), y).name() == "#0000ff")
-    image = view._pix_item.pixmap().toImage()
-    assert image.pixelColor(int(1 / pixel), y).name() == "#0000ff"    # TOP/u/a
-    assert image.pixelColor(int(11 / pixel), y).name() == "#ff0000"  # TOP/s
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#0000ff")
+                       and _overlay_has_colour(view, "#ff0000"))
 
 
 def test_layout_highlight_short_circuits_an_equal_config(app, tmp_path):
@@ -533,12 +527,13 @@ def test_layout_highlight_short_circuits_an_equal_config(app, tmp_path):
     from vlsi_viewer.ui_layout import LayoutView
 
     view = LayoutView(_tiny_physical(tmp_path))
-    first = view._shadow_pixmap()
+    view._detail_timer.stop()
+    token = view._shadow_token
     view.set_highlights([("TOP/c", QColor("red"))])
-    changed = view._shadow_pixmap()
-    assert changed is not first
+    changed = view._shadow_token
+    assert changed != token
     view.set_highlights([("TOP/c", QColor("red"))])
-    assert view._shadow_pixmap() is changed
+    assert view._shadow_token == changed
 
 
 def test_layout_highlight_unknown_paths_are_noops(app, tmp_path):
@@ -549,8 +544,11 @@ def test_layout_highlight_unknown_paths_are_noops(app, tmp_path):
     pd_ = _tiny_physical(tmp_path)
     _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     view.set_highlights([("no/such/path", QColor("red")), ("", QColor("blue"))])
 
+    assert _wait_until(app, lambda: not view._overlay_pending)
+    assert not view._overlay_item.isVisible()
     image = view._pix_item.pixmap().toImage()
     assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
     assert view._highlight_macro_items == []
@@ -602,6 +600,30 @@ def _wait_until(app, predicate, timeout=3.0):
         time.sleep(0.005)
     app.processEvents()
     return bool(predicate())
+
+
+def _overlay_has_colour(view, name):
+    """True when the visible highlight overlay contains a pixel of ``name``."""
+    item = view._overlay_item
+    if not item.isVisible():
+        return False
+    img = item.pixmap().toImage()
+    for y in range(img.height()):
+        for x in range(img.width()):
+            c = img.pixelColor(x, y)
+            if c.alpha() and c.name() == name:
+                return True
+    return False
+
+
+def _overlay_source_colour(view, x, y, pixel, height):
+    """Colour of the full-resolution overlay at physical (x, y), or None."""
+    item = view._overlay_item
+    if not item._levels:
+        return None
+    img = item.source_image()
+    c = img.pixelColor(int(x / pixel), height - 1 - int(y / pixel))
+    return c.name() if c.alpha() else None
 
 
 def _tiny_layout(tmp_path):
@@ -813,32 +835,25 @@ def test_tree_highlight_updates_panel_and_layout(app, design, tmp_path):
     w.show()
     app.processEvents()
     try:
+        w._layout._detail_timer.stop()
         w._highlight_panel._color_picker = lambda initial: QColor("#ff0000")
         w._tree.highlight_requested.emit("TOP/c")
         app.processEvents()
 
         assert w._highlight_panel.highlights()["TOP/c"].name() == "#ff0000"
         assert not w._highlight_dock.isHidden()
-        _pixel, _width, height = shadow_grid(w._physical.extent, w._physical.grid_size)
-        assert _wait_until(app, lambda: w._layout._pix_item.pixmap().toImage()
-                           .pixelColor(2, height - 3).name() == "#ff0000")
-        image = w._layout._pix_item.pixmap().toImage()
-        assert image.pixelColor(2, height - 3).name() == "#ff0000"
+        assert _wait_until(app, lambda: _overlay_has_colour(
+            w._layout, "#ff0000"))
 
         # A panel edit is applied through the same one-way changed -> layout path.
         w._highlight_panel.highlight_path("TOP/c", QColor("blue"))
-        assert _wait_until(app, lambda: w._layout._pix_item.pixmap().toImage()
-                           .pixelColor(2, height - 3).name() == "#0000ff")
-        image = w._layout._pix_item.pixmap().toImage()
-        assert image.pixelColor(2, height - 3).name() == "#0000ff"
+        assert _wait_until(app, lambda: _overlay_has_colour(
+            w._layout, "#0000ff"))
 
         w._tree.dehighlight_requested.emit("TOP/c")
         app.processEvents()
         assert w._highlight_panel.highlights() == {}
-        assert _wait_until(app, lambda: w._layout._pix_item.pixmap().toImage()
-                           .pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name())
-        image = w._layout._pix_item.pixmap().toImage()
-        assert image.pixelColor(2, height - 3).name() == QColor(*SHADOW_RGB).name()
+        assert _wait_until(app, lambda: not w._layout._overlay_item.isVisible())
     finally:
         w.close()
 
@@ -1063,7 +1078,7 @@ def test_layout_drag_emits_a_snapped_selection(app, tmp_path):
     view.region_selected.connect(got.append)
 
     p0 = _vp_for_physical(view, 0.5, 0.5)
-    p1 = _vp_for_physical(view, 3.5, 3.5)
+    p1 = _vp_for_physical(view, 5.5, 5.5)
     view._on_select_dragged(QtCore.QRect(p0, p1).normalized())
     assert got == []                       # preview only, no region yet
     assert view._rubber_item is not None
@@ -1072,26 +1087,38 @@ def test_layout_drag_emits_a_snapped_selection(app, tmp_path):
     assert view._rubber_item is None
     assert len(got) == 1
     sel = got[0]
-    assert sel.rect == (0.0, 0.0, 4.0, 4.0)
-    assert (sel.col0, sel.row0, sel.col1, sel.row1) == (0, 0, 0, 0)
+    assert sel.rect == (0.0, 0.0, 8.0, 8.0)
+    assert (sel.col0, sel.row0, sel.col1, sel.row1) == (0, 0, 1, 1)
     assert view._sel_item is not None
     assert view._sel_item.zValue() == 30
     assert view._sel_item.acceptedMouseButtons() == Qt.NoButton
 
 
-def test_layout_click_selects_one_tile(app, tmp_path):
+def test_layout_click_and_single_tile_drag_clear_region(app, tmp_path):
     from vlsi_viewer.ui_layout import LayoutView
 
     view = LayoutView(_tiny_physical(tmp_path))
     got = []
     view.region_selected.connect(got.append)
-    view._on_select_pos(_vp_for_physical(view, 1.5, 1.5))
-    assert got and got[-1].rect == (0.0, 0.0, 4.0, 4.0)
 
-    # A click outside the tile grid clears.
-    view._on_select_pos(_vp_for_physical(view, 25.0, 25.0))
+    # A single click never creates a 1x1-tile region; it clears instead.
+    view._on_select_pos(_vp_for_physical(view, 1.5, 1.5))
+    assert got == [None]
+    assert view._sel_item is None
+
+    # A drag wholly inside one tile is not a meaningful region either.
+    p0 = _vp_for_physical(view, 0.5, 0.5)
+    p1 = _vp_for_physical(view, 3.5, 3.5)
+    view._on_select_area(QtCore.QRect(p0, p1).normalized())
     assert got[-1] is None
     assert view._sel_item is None
+
+    # A multi-tile drag creates the region; a later click clears it.
+    q1 = _vp_for_physical(view, 5.5, 5.5)
+    view._on_select_area(QtCore.QRect(p0, q1).normalized())
+    assert got[-1] is not None and view._sel_item is not None
+    view._on_select_pos(_vp_for_physical(view, 1.5, 1.5))
+    assert got[-1] is None and view._sel_item is None
 
 
 def test_layout_clear_selection_emits_none(app, tmp_path):
@@ -1100,7 +1127,9 @@ def test_layout_clear_selection_emits_none(app, tmp_path):
     view = LayoutView(_tiny_physical(tmp_path))
     got = []
     view.region_selected.connect(got.append)
-    view._on_select_pos(_vp_for_physical(view, 1.5, 1.5))
+    p0 = _vp_for_physical(view, 0.5, 0.5)
+    p1 = _vp_for_physical(view, 5.5, 5.5)
+    view._on_select_area(QtCore.QRect(p0, p1).normalized())
     view.clear_selection()
     assert got[-1] is None
     assert view._sel_item is None and view._rubber_item is None
@@ -1848,18 +1877,18 @@ def test_highlight_update_runs_off_the_gui_thread(app, tmp_path, monkeypatch):
 
     pd_ = _tiny_physical(tmp_path)
     _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
+    view = LayoutView(pd_)
+    view._detail_timer.stop()
     calls = []
-    original = layout_map.composite_shadow
+    original = layout_map.build_highlight_coverage
 
     def wrapped(*args, **kwargs):
         calls.append(QThread.currentThread() is app.thread())
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(layout_map, "composite_shadow", wrapped)
-    view = LayoutView(pd_)
+    monkeypatch.setattr(layout_map, "build_highlight_coverage", wrapped)
     view.set_highlights([("TOP/c", QColor("#ff0000"))])
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(2, height - 3).name() == "#ff0000")
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#ff0000"))
     assert calls == [False]
 
 
@@ -1871,12 +1900,13 @@ def test_highlight_update_keeps_the_previous_pixmap_until_ready(app, tmp_path):
     pd_ = _tiny_physical(tmp_path)
     _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     view.set_highlights([("TOP/c", QColor("#ff0000"))])
-    # The worker has not delivered yet: the base map stays up rather than freezing here.
+    # The worker has not delivered yet: the base map stays up, no stale overlay.
     assert view._pix_item.pixmap().toImage().pixelColor(2, height - 3).name() == \
         QColor(*SHADOW_RGB).name()
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(2, height - 3).name() == "#ff0000")
+    assert not view._overlay_item.isVisible()
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#ff0000"))
 
 
 def test_shadow_stale_token_is_ignored(app, tmp_path):
@@ -1888,10 +1918,14 @@ def test_shadow_stale_token_is_ignored(app, tmp_path):
     pd_ = _tiny_physical(tmp_path)
     _pixel, width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     view.set_highlights([("TOP/c", QColor("#0000ff"))])
-    stale = np.full((height, width), 0xFFFF0000, dtype=np.uint32)
-    view._on_shadow_ready(view._shadow_token - 1, width, height, stale)
-    assert view._pix_item.pixmap().toImage().pixelColor(width - 1, 0).alpha() == 0
+    stale = np.full((height, width), 1, dtype=np.uint8)
+    view._on_overlay_ready(view._shadow_token - 1,
+                           ([(1.0, stale)], np.array([0, 0xFFFF0000],
+                                                     dtype=np.uint32)))
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#0000ff"))
+    assert not _overlay_has_colour(view, "#ff0000")
 
 
 def test_highlights_skip_macro_items_while_a_heat_map_is_shown(app, tmp_path):
@@ -2335,35 +2369,31 @@ def test_layout_group_highlight_recolors_matching_cells_and_macros(app, tmp_path
     bi, macro, all_logic = groups
     pixel, width, height = shadow_grid(physical.extent, physical.grid_size)
     view = LayoutView(physical)
+    view._detail_timer.stop()
     base = view._shadow_pixmap()
 
     def at(x, y):
-        return (int(x / pixel), height - 1 - int(y / pixel))
+        return _overlay_source_colour(view, x, y, pixel, height)
 
     view.set_highlights([], [(bi, QColor("#ff0000")), (macro, QColor("#0000ff"))])
-    assert _wait_until(app, lambda: view._shadow_pixmap() is not base)
-    image = view._pix_item.pixmap().toImage()
-    assert image.pixelColor(*at(1, 1)).name() == "#ff0000"     # BUF
-    assert image.pixelColor(*at(5, 1)).name() == QColor(*SHADOW_RGB).name()  # NAND
-    assert image.pixelColor(*at(9, 1)).name() == "#ff0000"     # INV
+    assert _wait_until(app, lambda: at(1, 1) == "#ff0000")
+    assert at(5, 1) is None                    # NAND stays unhighlighted
+    assert at(9, 1) == "#ff0000"               # INV
+    assert view._shadow_pixmap() is base
     assert len(view._highlight_macro_items) == 1
     assert view._highlight_macro_items[0].brush().color().name() == "#0000ff"
 
     # Later checked group wins: All (logic only) paints over B/I and macros.
     view.set_highlights([], [(bi, QColor("#ff0000")),
                              (all_logic, QColor("#00ff00"))])
-    assert _wait_until(app, lambda: view._shadow_pixmap().toImage()
-                       .pixelColor(*at(5, 1)).name() == "#00ff00")
-    image = view._shadow_pixmap().toImage()
-    assert image.pixelColor(*at(1, 1)).name() == "#00ff00"
-    assert image.pixelColor(*at(5, 1)).name() == "#00ff00"
-    # Physical-only TAP is outside the logic population: stays baseline grey.
-    assert image.pixelColor(*at(12.5, 0.5)).name() == QColor(*SHADOW_RGB).name()
+    assert _wait_until(app, lambda: at(5, 1) == "#00ff00")
+    assert at(1, 1) == "#00ff00"
+    # Physical-only TAP is outside the logic population: not highlighted.
+    assert at(12.5, 0.5) not in ("#ff0000", "#00ff00")
     assert view._highlight_macro_items[0].brush().color().name() == "#00ff00"
 
     view.set_highlights([], [])
-    assert _wait_until(app, lambda: view._shadow_pixmap().toImage()
-                       .pixelColor(*at(1, 1)).name() == QColor(*SHADOW_RGB).name())
+    assert _wait_until(app, lambda: not view._overlay_item.isVisible())
     assert view._highlight_macro_items == []
 
 
@@ -2388,21 +2418,20 @@ def test_mainwindow_group_highlight_follows_panel_and_group_edits(app, tmp_path)
     })
     w = MainWindow(design, physical=physical)
     try:
+        w._layout._detail_timer.stop()
         w._group_panel.set_config(cfg)
         w._on_groups_changed(cfg)
         hp = w._highlight_panel
         assert [r.check.text() for r in hp._group_rows] == ["B/I", "Macro"]
-
-        hp._group_rows[0].check.setChecked(True)
-        assert [g.name for g, _c in w._layout._group_highlights] == ["B/I"]
         pixel, width, height = shadow_grid(physical.extent, physical.grid_size)
 
         def at(x, y):
-            return (int(x / pixel), height - 1 - int(y / pixel))
+            return _overlay_source_colour(w._layout, x, y, pixel, height)
 
+        hp._group_rows[0].check.setChecked(True)
+        assert [g.name for g, _c in w._layout._group_highlights] == ["B/I"]
         assert _wait_until(
-            app, lambda: w._layout._shadow_pixmap().toImage()
-            .pixelColor(*at(1, 1)).name() == hp._group_rows[0].color.name())
+            app, lambda: at(1, 1) == hp._group_rows[0].color.name())
 
         hp._group_rows[1].check.setChecked(True)
         assert [g.name for g, _c in w._layout._group_highlights] == ["B/I", "Macro"]
@@ -2412,8 +2441,7 @@ def test_mainwindow_group_highlight_follows_panel_and_group_edits(app, tmp_path)
         assert w._group_panel.delete_group() is True
         assert [g.name for g, _c in w._layout._group_highlights] == ["Macro"]
         assert [r.check.text() for r in hp._group_rows] == ["Macro"]
-        image = w._layout._shadow_pixmap().toImage()
-        assert image.pixelColor(*at(1, 1)).name() == QColor(*SHADOW_RGB).name()
+        assert _wait_until(app, lambda: at(1, 1) is None)
     finally:
         w.close()
 
@@ -2508,26 +2536,25 @@ def test_highlight_render_signals_report_pending_then_done(app, tmp_path):
     pd_ = _tiny_physical(tmp_path)
     _pixel, _width, height = shadow_grid(pd_.extent, pd_.grid_size)
     view = LayoutView(pd_)
+    view._detail_timer.stop()
     started, finished = [], []
     view.highlight_render_started.connect(lambda: started.append(1))
     view.highlight_render_finished.connect(lambda: finished.append(1))
 
     view.set_highlights([("TOP/c", QColor("#ff0000"))])
     assert len(started) == 1 and finished == []
-    # Old pixmap stays until the worker delivers.
+    # Base stays up and no overlay is shown until the worker delivers.
     assert view._pix_item.pixmap().toImage().pixelColor(2, height - 3).name() == \
         QColor(*SHADOW_RGB).name()
-    assert _wait_until(app, lambda: view._pix_item.pixmap().toImage()
-                       .pixelColor(2, height - 3).name() == "#ff0000")
+    assert _wait_until(app, lambda: _overlay_has_colour(view, "#ff0000"))
     assert len(finished) == 1
 
     view.set_highlights([])
     assert len(started) == 2 and len(finished) == 1
     assert _wait_until(app, lambda: len(finished) == 2)
-    assert view._pix_item.pixmap().toImage().pixelColor(2, height - 3).name() == \
-        QColor(*SHADOW_RGB).name()
+    assert not view._overlay_item.isVisible()
 
-    # On a heat map no shadow render is needed: started and finished both arrive now.
+    # On a heat map no overlay render is needed: started and finished both arrive now.
     view.set_kind("density")
     view.set_highlights([("TOP/c", QColor("#0000ff"))])
     assert len(started) == 3 and len(finished) == 3
@@ -2904,3 +2931,42 @@ def test_dock_buttons_use_style_variants_and_icons(app):
     row = hp._rows[0]
     assert not row.remove.icon().isNull()
     assert row.remove.text() == ""
+
+
+def test_reenabling_same_group_highlight_is_immediate_and_updates_status(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer import instance_groups as ig
+
+    design, physical, _region = _region_fixture(tmp_path)
+    cfg = ig.parse_metric_config({
+        "metrics": [{"name": "INV_area", "metric_group": "custom",
+                     "instance_group": "INV", "compute": "area"}],
+        "instance_group": [{"name": "INV", "match": [{"is_inverter": True}]}],
+    })
+    w = MainWindow(design, physical=physical)
+    try:
+        w._group_panel.set_config(cfg)
+        w._on_groups_changed(cfg)
+        hp = w._highlight_panel
+        row = hp._group_rows[0]
+        row.check.setChecked(True)
+        assert _wait_until(app, lambda: w.statusBar().currentMessage()
+                           == "Highlight applied: 1 group")
+        calls = []
+        original = w._layout._overlay_worker.request
+
+        def request(*args, **kwargs):
+            calls.append(1)
+            return original(*args, **kwargs)
+
+        w._layout._overlay_worker.request = request
+        row.check.setChecked(False)
+        assert _wait_until(app, lambda: w.statusBar().currentMessage()
+                           == "Highlight cleared")
+        calls.clear()
+        row.check.setChecked(True)
+        assert calls == []                     # cached config, no rendering
+        assert w.statusBar().currentMessage() == "Highlight applied: 1 group"
+        assert hp.status_label.text() == "Highlight applied: 1 group"
+    finally:
+        w.close()

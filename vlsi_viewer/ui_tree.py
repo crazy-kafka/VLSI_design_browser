@@ -127,12 +127,14 @@ class HierarchyTree(QTreeWidget):
     node_clicked = pyqtSignal(str)  # a hierarchy path was clicked (for contours)
     highlight_requested = pyqtSignal(str)    # context menu: Highlight…
     dehighlight_requested = pyqtSignal(str)  # context menu: Dehighlight
+    locate_requested = pyqtSignal(str)       # context menu: Locate in Layout
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._view = None
         self._threshold = 0
         self._highlight_enabled = False
+        self._locate_enabled = False
         # Area (column 1) descending from the first population, so the table opens on the
         # largest hierarchies instead of in lexicographic path order.
         self._sort_column = 1
@@ -377,6 +379,10 @@ class HierarchyTree(QTreeWidget):
         """Offer Highlight/Dehighlight in the node menu (physical mode only)."""
         self._highlight_enabled = bool(enabled)
 
+    def set_locate_enabled(self, enabled: bool):
+        """Offer Locate in Layout in the node menu (physical Layout map only)."""
+        self._locate_enabled = bool(enabled)
+
     def _on_context_menu(self, pos):
         item = self.itemAt(pos)
         if item is None:
@@ -394,6 +400,10 @@ class HierarchyTree(QTreeWidget):
         menu = QMenu(self)
         menu.addAction("Copy full name", lambda: self._copy(self._full_name(path)))
         menu.addAction("Copy base name", lambda: self._copy(path.rsplit("/", 1)[-1]))
+        if self._locate_enabled:
+            menu.addSeparator()
+            menu.addAction("Locate in Layout",
+                           lambda: self.locate_requested.emit(path))
         if self._highlight_enabled:
             menu.addSeparator()
             menu.addAction("Highlight…", lambda: self.highlight_requested.emit(path))

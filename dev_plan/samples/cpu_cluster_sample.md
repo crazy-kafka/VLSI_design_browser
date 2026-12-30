@@ -63,3 +63,30 @@ innermost-first (`reversed(chain)`). Regression test added:
   ~154k boxes, avg density in [0.55, 0.65], max bin <= 1.0, density variety
 - `python sample_data/physical/generate_physical.py`
 - `pytest -q`
+
+## 10x modern out-of-order revision (2026-12-31)
+
+The sample was rebuilt by `generate_physical.py` into a ~1.68M-instance out-of-order
+CPU cluster (about 11x the previous 153,650 leaves):
+
+- **Hierarchy:** `CPU_CLUSTER` -> 6 `CORE` blocks (3x2, N/W/S/E/FN/FS) -> `IFU`
+  (`BPU` -> `BTB`, `TAGE`; `IFETCH` -> `ICACHE`, `ITAG`), `OOO` (`DECODE`, `RENAME`,
+  `DISPATCH`), `IEX` (`ISSUE_QUEUE`, `REGFILE`, `BYPASS`, `BRU`, `ALU`) and `LSU`
+  (`L1D`, `LDST`); cluster level adds 16 `L2_SLICE` blocks with 8 `L2_MEM` macros each
+  (128 L2 memories) and two `UNCORE` blocks.
+- **Cell family:** 54 cell definitions (51 standard/physical + 3 macros) modelled on the vendored Nangate45 library:
+  drive/Vt variants of inverters/buffers, NAND/NOR/AND/OR 2-4, XOR/XNOR, AOI/OAI,
+  MUX2/MUX4, FA/HA, DFF variants, latches, clock buffers/ICG, physical-only
+  TAP/DCAP/FILL and three macro sizes (`SRAM_S`, `SRAM`, `L2_MEM`). Unit-specific
+  weighted pools give datapath/control/register/cache areas realistic cell mixes.
+- **Placement:** core unit floorplans and the cluster L2 ring are non-overlapping by
+  construction; `place_std_rows` still distributes whitespace with the activity field.
+  Die is 2400x1540 um; self-verification reports 1,678,284 leaves, average density
+  0.557, max bin 1.0, 10.2% saturated bins, 88.9% mid-range, roughness 0.060, 128 L2
+  memory macros and all required hierarchy paths present.
+- **Files:** the generator writes 23 block JSONs plus `instance_info.json`,
+  `cell_info.json` and `block_files.txt`; `quickstart.py`, `verify()` and the sample
+  benchmark scripts consume `block_files.txt` (or `quickstart.physical_block_files()`).
+- **Load cost:** building the design takes ~4.8 s and `build_physical` ~27 s on the
+  development machine (21 s is the nested Python walk of 1.68M leaves), so the physical
+  quickstart is noticeably heavier than the old 154k sample.

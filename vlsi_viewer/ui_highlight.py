@@ -180,6 +180,8 @@ class HighlightPanel(QWidget):
         self._group_rows = []
         self._group_syncing = False
         self._color_picker = self._default_pick
+        self._last_emitted_key = None
+        self._last_groups_key = None
 
         self._rows_host = QWidget()
         self._rows_host.setObjectName("panelHost")
@@ -491,16 +493,28 @@ class HighlightPanel(QWidget):
         color = self.pick_color(row.color)
         if color is None or not color.isValid():
             return
+        color = QColor(color)
         color.setAlpha(255)
-        row.color = QColor(color)
+        if color.rgba() == row.color.rgba():
+            return                    # same colour: no highlight change
+        row.color = color
         row.swatch.setIcon(_swatch_icon(color))
         row.swatch.setToolTip(color.name())
         self._commit_groups()
 
+    def _groups_key(self, mapping):
+        return tuple((name, QColor(color).rgba())
+                     for name, color in mapping.items())
+
     def _commit_groups(self):
         if self._group_syncing:
             return
-        self.groups_changed.emit(self.group_highlights())
+        mapping = self.group_highlights()
+        key = self._groups_key(mapping)
+        if key == self._last_groups_key:
+            return
+        self._last_groups_key = key
+        self.groups_changed.emit(mapping)
 
     # -- config files ------------------------------------------------------
     def load_from(self, path):
@@ -538,7 +552,16 @@ class HighlightPanel(QWidget):
         except OSError as exc:
             QMessageBox.warning(self, "Dump highlight config", str(exc))
 
+    def _highlight_key(self, mapping):
+        return tuple(sorted((str(path), QColor(color).rgba())
+                            for path, color in mapping.items()))
+
     def _commit(self):
         if self._syncing:
             return
-        self.changed.emit(self.highlights())
+        mapping = self.highlights()
+        key = self._highlight_key(mapping)
+        if key == self._last_emitted_key:
+            return
+        self._last_emitted_key = key
+        self.changed.emit(mapping)

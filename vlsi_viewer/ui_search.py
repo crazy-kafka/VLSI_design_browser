@@ -37,11 +37,14 @@ class SearchDialog(QDialog):
     """
 
     selected = pyqtSignal(str, str)
+    locate_requested = pyqtSignal(str, str)
 
-    def __init__(self, view1: TreeView, view2, pattern: str, mode: str, parent=None):
+    def __init__(self, view1: TreeView, view2, pattern: str, mode: str, parent=None,
+                 locate_enabled=False):
         super().__init__(parent)
         self.setWindowTitle("Search Results")
         self.resize(1200, 520)
+        self._locate_enabled = bool(locate_enabled)
 
         self.tables = {}
 
@@ -56,10 +59,26 @@ class SearchDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
+        if self._locate_enabled:
+            locate_btn = QPushButton("Locate in Layout")
+            locate_btn.clicked.connect(self._locate_selected)
+            btn_row.addWidget(locate_btn)
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(close_btn)
         layout.addLayout(btn_row)
+
+    def _locate_selected(self):
+        for version, table in self.tables.items():
+            rows = sorted({i.row() for i in table.selectionModel().selectedRows()})
+            if not rows:
+                row = table.currentRow()
+                rows = [row] if row >= 0 else []
+            if rows:
+                item = table.item(rows[0], 0)
+                if item is not None:
+                    self.locate_requested.emit(item.data(Qt.UserRole), version)
+                return
 
     def _panel(self, title, view, pattern, mode, version):
         matches = match_paths(view.paths, pattern, mode)

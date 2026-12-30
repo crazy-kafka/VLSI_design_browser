@@ -1,0 +1,344 @@
+"""Scale-aware highlight overlay helpers (pure NumPy)."""
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+import pytest
+
+from vlsi_viewer.layout_map import (
+    build_highlight_coverage, coverage_to_argb, pack_coverage, split_coverage,
+)
+
+
+def _overlay(boxes, extent, pixel, width, height, layers, include=None):
+    return build_highlight_coverage(boxes, include, extent, pixel, width, height,
+                                    layers)
+
+
+def _argb(levels, palette, index=0):
+    return coverage_to_argb(levels[index][1], palette)
+
+
+def test_overlay_keeps_an_isolated_mark_at_every_mip_level():
+    # One 1x1 box on a 16x16 raster: one occupied source pixel must survive
+    # max-pooling all the way down to the 1x1 level.
+    boxes = np.array([[1, 1, 2, 2]], dtype=np.float32)
+    levels, palette = _overlay(boxes, (0, 0, 16, 16), 1.0, 16, 16,
+                               [(0, 1, 0xFFFF0000)])
+    assert levels[0][0] == 1.0
+    assert palette.tolist() == [0, 0xFFFF0000]
+    for pixel, packed in levels:
+        ids, cov = split_coverage(packed)
+        assert np.any(ids > 0), f"mark lost at pixel={pixel}"
+        assert np.all(cov[ids > 0] > 0), f"coverage lost at pixel={pixel}"
+        argb = coverage_to_argb(packed, palette)
+        assert np.any((argb & 0x00FFFFFF) == 0x00FF0000)
+    assert levels[-1][1].shape == (1, 1)
+
+
+def test_overlay_composites_layers_in_order_and_is_transparent_elsewhere():
+    boxes = np.array([[0, 0, 4, 4], [2, 2, 6, 6]], dtype=np.float32)
+    levels, palette = _overlay(boxes, (0, 0, 8, 8), 1.0, 8, 8,
+                               [(0, 1, 0xFFFF0000), (1, 2, 0xFF0000FF)])
+    ids, _cov = split_coverage(levels[0][1])
+    image = _argb(levels, palette)
+    assert ids[0, 0] == 1 and (image[0, 0] & 0xFFFFFF) == 0xFF0000
+    assert ids[3, 3] == 2 and (image[3, 3] & 0xFFFFFF) == 0x0000FF
+    assert ids[5, 5] == 2
+    assert ids[7, 7] == 0 and image[7, 7] == 0
+
+
+def test_overlay_is_borderless():
+    boxes = np.array([[2, 2, 4, 4]], dtype=np.float32)
+    levels, palette = _overlay(boxes, (0, 0, 8, 8), 1.0, 8, 8,
+                               [(0, 1, 0xFF202020)])
+    ids, _cov = split_coverage(levels[0][1])
+    image = _argb(levels, palette)
+    assert (image[2, 2] & 0xFFFFFF) == 0x202020
+    # Highlighted tiles have no contrast halo/rim on their neighbours.
+    assert ids[1, 2] == 0 and image[1, 2] == 0
+    assert ids[2, 1] == 0 and image[2, 1] == 0
+    assert image[0, 0] == 0
+
+
+def test_overlay_averages_coverage_and_preserves_isolated_marks():
+    # One source pixel on a 4x4 raster: the 2x2 pooled level must carry ~1/4
+    # coverage rather than OR-ing to full coverage; deeper levels stay non-zero.
+    boxes = np.array([[0, 0, 1, 1]], dtype=np.float32)
+    levels, palette = _overlay(boxes, (0, 0, 4, 4), 1.0, 4, 4,
+                               [(0, 1, 0xFFFF0000)])
+    _ids0, cov0 = split_coverage(levels[0][1])
+    _ids1, cov1 = split_coverage(levels[1][1])
+    _ids_last, cov_last = split_coverage(levels[-1][1])
+    assert cov0.max() == 255
+    assert 40 <= int(cov1.max()) <= 90          # ~25 %, not saturated
+    assert int(cov_last.max()) > 0              # an isolated mark never vanishes
+    assert int(palette[1]) == 0xFFFF0000
+
+
+def test_overlay_respects_include_and_empty_layers():
+    boxes = np.array([[0, 0, 4, 4]], dtype=np.float32)
+    include = np.array([False])
+    levels, palette = _overlay(boxes, (0, 0, 8, 8), 1.0, 8, 8,
+                               [(0, 1, 0xFFFF0000)], include=include)
+    assert levels == [] and len(palette) == 0
+
+
+def test_sparse_highlight_coverage_is_not_saturated_at_fit_scale():
+    # 64x64 raster, 50% cell fill, 10% of cells highlighted: at a 2x pooled
+    # display level only ~15-30% of pixels should be marked, not every pixel.
+    boxes = np.array([[x, y, x + 1, y + 1]
+                      for y in range(0, 64, 2) for x in range(0, 64, 2)],
+                     dtype=np.float32)
+    n = len(boxes)
+    sel = np.arange(0, n, 10, dtype=np.int32)
+    levels, palette = _overlay(boxes, (0, 0, 64, 64), 1.0, 64, 64,
+                               [(sel, 0xFFFF0000)])
+    ids, cov = split_coverage(levels[1][1])
+    marked = ids > 0
+    assert 0.05 < float(marked.mean()) < 0.40
+    assert float(cov[marked].mean()) < 200       # sparse blocks are not solid
+    image = coverage_to_argb(levels[1][1], palette)
+    a = (image[marked] >> 24) & 0xFF
+    assert a.size and int(a.min()) >= 150         # still visible (alpha floor)
+
+    # A dense population still approaches full coverage.
+    levels_dense, _ = _overlay(boxes, (0, 0, 64, 64), 1.0, 64, 64,
+                               [(np.arange(n, dtype=np.int32), 0xFFFF0000)])
+    ids_d, _cov_d = split_coverage(levels_dense[1][1])
+    assert float((ids_d > 0).mean()) > 0.85
+
+
+@pytest.fixture(scope="module")
+def app():
+    from PyQt5.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def _close_windows(app):
+    yield
+    from PyQt5.QtWidgets import QApplication
+    for widget in list(QApplication.topLevelWidgets()):
+        widget.close()
+    app.processEvents()
+
+
+def _tiny_physical(tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+    cell = tmp_path / "cell.json"
+    cell.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    top = tmp_path / "top.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [(0, 0), (20, 20)],
+        "instances": {
+            "a": {"cell_name": "C1", "location_x": 0, "location_y": 0},
+            "b": {"cell_name": "C1", "location_x": 4, "location_y": 4},
+        },
+    }))
+    return build_physical([str(top)], str(cell), grid_size=4.0)
+
+
+def test_mip_overlay_picks_the_level_closest_to_the_screen_scale(app):
+    from vlsi_viewer.ui_layout_cells import MipOverlayItem
+    item = MipOverlayItem((0, 0, 16, 16), target_px=2.5)
+    ids = np.zeros((16, 16), dtype=np.uint8)
+    cov = np.zeros((16, 16), dtype=np.uint8)
+    packed = pack_coverage(ids, cov)
+    item.set_highlight_data(
+        [(1.0, packed), (2.0, packed[::2, ::2]), (4.0, packed[::4, ::4])],
+        [0, 0xFFFF0000])
+    item.update_level(1.0)
+    assert item.level_pixel == 2.0
+    item.update_level(3.0)
+    assert item.level_pixel == 1.0
+    item.update_level(0.5)
+    assert item.level_pixel == 4.0
+
+
+def test_mip_overlay_crops_a_large_level_to_the_visible_rect(app, monkeypatch):
+    from vlsi_viewer import ui_layout_cells
+    from vlsi_viewer.ui_layout_cells import MipOverlayItem
+
+    monkeypatch.setattr(ui_layout_cells, "OVERLAY_MAX_FULL_PIXELS", 100)
+    ids = np.zeros((100, 100), dtype=np.uint8)
+    ids[20:40, 10:30] = 1
+    cov = np.where(ids > 0, 255, 0).astype(np.uint8)
+    item = MipOverlayItem((0, 0, 100, 100))
+    item.set_highlight_data([(1.0, pack_coverage(ids, cov))],
+                            [0, 0xFFFF0000])
+    item.update_level(1.0, view_rect=(10, 20, 30, 40))
+    assert item.pixmap().width() == 20 and item.pixmap().height() == 20
+    assert item.pos().x() == 10 and item.pos().y() == 60   # scene y is flipped
+    assert item.scale() == 1.0
+
+
+def test_cell_detail_paints_only_cells_in_the_rendered_rect(app, tmp_path):
+    from PyQt5.QtCore import QRectF
+    from PyQt5.QtGui import QImage, QPainter
+    from PyQt5.QtWidgets import QGraphicsScene
+    from vlsi_viewer.instances import BoxIndex, class_masks
+    from vlsi_viewer.ui_layout_cells import CellDetailItem
+
+    data = _tiny_physical(tmp_path)
+    index = BoxIndex(data._geom, data.extent, data.grid_size)
+    item = CellDetailItem(data, index, max_cells=10)
+    item.show()
+    scene = QGraphicsScene()
+    scene.setSceneRect(QRectF(0, 0, 20, 20))
+    scene.addItem(item)
+
+    image = QImage(200, 200, QImage.Format_ARGB32)
+    image.fill(0)
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20))
+    painter.end()
+    assert item.last_drawn == 2
+
+    # At detail zoom a highlighted cell is drawn with its true box geometry,
+    # as a flat fill with no white/contrast border.
+    item.set_highlights([(0, 1, 0xFFFF0000)])
+    image.fill(0)
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20))
+    painter.end()
+    names = [image.pixelColor(x, y).name()
+             for y in range(image.height()) for x in range(image.width())]
+    assert "#ff0000" in names
+    assert "#ffffff" not in names and "#f2f2f2" not in names
+    # A highlighted cell still gets its neutral instance outline.
+    item.set_visible_mask(np.array([True, False]))
+    image.fill(0)
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20))
+    painter.end()
+    edge_names = {image.pixelColor(x, y).name()
+                  for y in range(image.height()) for x in range(image.width())
+                  if image.pixelColor(x, y).alpha()}
+    assert edge_names - {"#ff0000"}           # boundary pixels present
+    assert "#ffffff" not in edge_names
+    item.set_visible_mask(None)
+    item.set_highlights([])
+
+    # A source rect around only cell a (top-left in scene coords: y 18..20) draws one.
+    image.fill(0)
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, 30, 30), QRectF(0, 18, 3, 2))
+    painter.end()
+    assert item.last_drawn == 1
+
+    # Hiding the standard class removes it from the paint set.
+    item.set_visible_mask(~class_masks(data)["standard"])
+    image.fill(0)
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20))
+    painter.end()
+    assert item.last_drawn == 0
+
+    # Over budget: paint leaves the raster in place rather than drawing partially.
+    item.set_visible_mask(None)
+    item._max_cells = 1
+    image.fill(0)
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, 200, 200), QRectF(0, 0, 20, 20))
+    painter.end()
+    assert item.last_drawn == 0
+
+
+def _large_sparse_physical(tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+    cells = tmp_path / "cells_big.json"
+    cells.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    top = tmp_path / "top_big.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [(0, 0), (2000, 2000)],
+        "instances": {"a": {"cell_name": "C1", "location_x": 1000,
+                            "location_y": 1000}},
+    }))
+    return build_physical([str(top)], str(cells), grid_size=40.0)
+
+
+def test_a_single_highlight_is_visible_at_fit_scale(app, tmp_path):
+    import time
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    data = _large_sparse_physical(tmp_path)
+    view = LayoutView(data)
+    view._view.resize(400, 400)
+    view._fit()
+    view._detail_timer.stop()
+    view._finish_navigation()
+    assert not view._detail_shown()             # overview stays on the raster
+    view.set_highlights([("TOP/a", QColor("#ff0000"))])
+
+    def visible_mark():
+        item = view._overlay_item
+        if not item.isVisible():
+            return False
+        img = item.pixmap().toImage()
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() and c.name() == "#ff0000":
+                    return True
+        return False
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not visible_mark():
+        app.processEvents()
+        time.sleep(0.005)
+    assert visible_mark()
+    # The mark is a flat red overlay; no rim/halo colour is present.
+    mark_img = view._overlay_item.pixmap().toImage()
+    colours = {mark_img.pixelColor(x, y).name()
+               for y in range(mark_img.height())
+               for x in range(mark_img.width())
+               if mark_img.pixelColor(x, y).alpha()}
+    assert colours == {"#ff0000"}
+    # The mark is an overlay; the cached base silhouette is untouched.
+    assert view._shadow_pixmap().toImage().pixelColor(250, 250).name() != "#ff0000"
+
+
+def test_reenabling_same_highlight_reuses_cached_overlay(app, tmp_path):
+    import time
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    data = _large_sparse_physical(tmp_path)
+    view = LayoutView(data)
+    view._view.resize(400, 400)
+    view._fit()
+    view._detail_timer.stop()
+    view._finish_navigation()
+    calls = []
+    original = view._overlay_worker.request
+
+    def request(*args, **kwargs):
+        calls.append(args[-1] if args else kwargs.get("token"))
+        return original(*args, **kwargs)
+
+    view._overlay_worker.request = request
+    red = [("TOP/a", QColor("#ff0000"))]
+    view.set_highlights(red)
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and not view._overlay_item.isVisible():
+        app.processEvents()
+        time.sleep(0.005)
+    assert view._overlay_item.isVisible()
+    view.set_highlights([])
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and view._overlay_item.isVisible():
+        app.processEvents()
+        time.sleep(0.005)
+    assert not view._overlay_item.isVisible()
+
+    calls.clear()
+    view.set_highlights(red)
+    assert calls == []                         # cache hit, no worker render
+    assert view._overlay_item.isVisible()
+    assert len(view._overlay_cache) >= 1

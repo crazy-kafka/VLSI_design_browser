@@ -14,6 +14,7 @@ from .model import view_for_single
 from .ui_compare import CompareWidget
 from .ui_groups import GroupPanel
 from .ui_highlight import HighlightPanel, canonical_path
+from .ui_instance import InstanceInspector
 from .ui_layout import LayoutView
 from .ui_metal import CellDetailPanel, MetalPanel
 from .ui_region import RegionPanel
@@ -79,6 +80,8 @@ class MainWindow(QMainWindow):
         self._region_include_macros = None
         self._region_worker = None
         self._region_token = 0
+        self._inspector = None
+        self._right_splitter = None
         self._escape = None
         self._hidden_metrics = set()
         self._metric_group = "common"
@@ -141,6 +144,19 @@ class MainWindow(QMainWindow):
             self._region_panel.node_clicked.connect(self._on_node_clicked)
             self._region_panel.sort_changed.connect(self._on_sort_changed)
             self._layout.region_selected.connect(self._on_region_selected)
+            self._inspector = InstanceInspector(physical, self)
+            self._inspector.locate_requested.connect(
+                self._layout.locate_instance_text)
+            self._inspector.clear_requested.connect(
+                self._layout.clear_instance_selection)
+            self._inspector.zoom_requested.connect(self._on_zoom_instances)
+            self._inspector.row_activated.connect(self._on_instance_row_activated)
+            self._layout.selection_mode_changed.connect(
+                self._on_selection_mode_changed)
+            self._layout.instance_selection_changed.connect(
+                self._on_instance_selection_changed)
+            self._layout.instance_candidates_changed.connect(
+                self._on_instance_candidates_changed)
 
             left = QSplitter(Qt.Vertical)
             left.addWidget(self._stack)
@@ -150,9 +166,18 @@ class MainWindow(QMainWindow):
             left.setSizes([480, 260])
             left.setChildrenCollapsible(False)
 
+            right = QSplitter(Qt.Vertical)
+            right.addWidget(self._layout)
+            right.addWidget(self._inspector)
+            right.setStretchFactor(0, 5)
+            right.setStretchFactor(1, 2)
+            right.setSizes([620, 0])
+            right.setChildrenCollapsible(False)
+            self._right_splitter = right
+
             splitter = QSplitter()
             splitter.addWidget(left)
-            splitter.addWidget(self._layout)
+            splitter.addWidget(right)
             splitter.setStretchFactor(0, 3)
             splitter.setStretchFactor(1, 4)
             self.setCentralWidget(splitter)
@@ -182,6 +207,8 @@ class MainWindow(QMainWindow):
             self._tree.set_highlight_enabled(True)
             self._tree.highlight_requested.connect(self._on_highlight_requested)
             self._tree.dehighlight_requested.connect(self._on_dehighlight_requested)
+            self._tree.set_locate_enabled(True)
+            self._tree.locate_requested.connect(self._on_locate_requested)
         else:
             self.setCentralWidget(self._stack)
 
@@ -790,9 +817,13 @@ class MainWindow(QMainWindow):
         v2 = (view_for_single(self._design2, include_macros, self._metric_group,
                               self._custom_config)
               if self._design2 is not None else None)
+        locate = self._physical is not None and self._design2 is None
         dlg = SearchDialog(v1, v2, self.search_edit.text().strip(),
-                           self.mode_combo.currentText().lower(), self)
+                           self.mode_combo.currentText().lower(), self,
+                           locate_enabled=locate)
         dlg.selected.connect(self._jump_to)
+        if locate:
+            dlg.locate_requested.connect(self._on_search_locate)
         dlg.exec_()
 
     def _jump_to(self, path: str, version: str):
@@ -802,6 +833,63 @@ class MainWindow(QMainWindow):
             tree = self._compare.v1 if version == "v1" else self._compare.v2
             self._compare.setCurrentWidget(tree)
             tree.expand_to(path)
+
+    # -- instance inspector and layout locate -----------------------------
+    def _on_selection_mode_changed(self, mode: str):
+        if self._inspector is None:
+            return
+        if mode == "instances":
+            was_hidden = not self._inspector.isVisible()
+            if len(self._layout._instance_selection):
+                self._inspector.show_selection(self._layout._instance_selection)
+            else:
+                self._inspector.show_idle()
+            if was_hidden and self._right_splitter is not None:
+                self._right_splitter.setSizes([520, 260])
+        else:
+            self._inspector.hide()
+
+    def _on_instance_selection_changed(self, selection):
+        if self._inspector is None or self._layout._mode != "instances":
+            return
+        if len(selection):
+            self._inspector.show_selection(selection)
+        else:
+            self._inspector.show_idle()
+
+    def _on_instance_candidates_changed(self, candidates):
+        if self._inspector is None or self._layout._mode != "instances":
+            return
+        if candidates is not None:
+            self._inspector.show_candidates(
+                candidates, self._layout._candidate_total)
+        elif len(self._layout._instance_selection):
+            self._inspector.show_selection(self._layout._instance_selection)
+        else:
+            self._inspector.show_idle()
+
+    def _on_zoom_instances(self, indices):
+        if self._physical is None or indices is None or len(indices) == 0:
+            return
+        g = self._physical._geom[indices]
+        bbox = (float(g[:, 0].min()), float(g[:, 1].min()),
+                float(g[:, 2].max()), float(g[:, 3].max()))
+        self._layout._set_focus_bbox(bbox)
+        self._layout.zoom_to_bbox(bbox)
+
+    def _on_instance_row_activated(self, idx: int):
+        self._layout.set_selection_mode("instances")
+        self._layout.select_instance_indices([idx], "replace")
+        self._on_zoom_instances([idx])
+
+    def _on_locate_requested(self, path: str):
+        if self._layout is not None:
+            self._layout.locate_path(path)
+
+    def _on_search_locate(self, path: str, _version: str = "v1"):
+        if self._layout is not None:
+            self._tree.expand_to(path)
+            self._layout.locate_path(path)
 
     def _show_status(self):
         if self._metal is not None:

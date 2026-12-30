@@ -71,19 +71,105 @@ def test_whitespace_is_inside_rows_not_one_stripe(gp):
     assert interior_holes > 300, f"only {interior_holes} whitespace holes inside rows"
 
 
-def test_the_committed_sample_shows_all_block_orientations():
+def test_the_committed_sample_shows_all_block_orientations(gp):
     """The quickstart demo must keep both axis flips (FN/FS) and all four rotations."""
     import json
 
     path = os.path.join(os.path.dirname(_GEN), "instance_info.json")
     with open(path, encoding="utf-8") as fh:
         top = json.load(fh)
-    cores = [v for v in top["instances"].values() if v["cell_name"] == "CORE"]
-    assert len(cores) == 6
-    assert sorted(v["orient"] for v in cores) == ["E", "FN", "FS", "N", "S", "W"]
-    assert sorted((v["location_x"], v["location_y"]) for v in cores) == [
-        (15.0, 15.0), (15.0, 270.0), (270.0, 15.0),
-        (270.0, 270.0), (525.0, 15.0), (525.0, 270.0)]
+    expected = {key: (orient, x, y) for key, orient, x, y in gp.core_placements()}
+    cores = {key: attrs for key, attrs in top["instances"].items()
+             if attrs["cell_name"] == "CORE"}
+    assert set(cores) == set(expected)
+    assert sorted(v["orient"] for v in cores.values()) == [
+        "E", "FN", "FS", "N", "S", "W"]
+    for key, (orient, x, y) in expected.items():
+        attrs = cores[key]
+        assert (attrs["orient"], attrs["location_x"], attrs["location_y"]) == (
+            orient, x, y)
+
+
+def _load_blocks():
+    import json
+    root = os.path.dirname(_GEN)
+    with open(os.path.join(root, "block_files.txt"), encoding="utf-8") as fh:
+        files = [line.strip() for line in fh if line.strip()]
+    blocks = {}
+    top = None
+    for name in files:
+        with open(os.path.join(root, name), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if name == "instance_info.json":
+            top = data
+        else:
+            blocks[data["top_name"]] = data["instances"]
+    return files, top, blocks
+
+
+def _hierarchy_paths(insts, blocks, prefix):
+    out = []
+    leaf_count = 0
+    for key, attrs in insts.items():
+        cell = attrs["cell_name"]
+        if cell in blocks:
+            path = f"{prefix}/{key}"
+            out.append((path, cell))
+            sub_paths, sub_leaves = _hierarchy_paths(blocks[cell], blocks, path)
+            out.extend(sub_paths)
+            leaf_count += sub_leaves
+        else:
+            leaf_count += 1
+    return out, leaf_count
+
+
+def test_committed_sample_is_a_ten_x_superscalar_cluster(gp):
+    files, top, blocks = _load_blocks()
+    assert files == gp.block_files()
+    paths, leaves = _hierarchy_paths(top["instances"], blocks, "CPU_CLUSTER")
+    assert 1_350_000 <= leaves <= 1_750_000
+    assert leaves > 9 * 153_650
+    node_paths = {path for path, _cell in paths}
+    required = [
+        "CPU_CLUSTER/core_0/ifu/bpu/btb",
+        "CPU_CLUSTER/core_0/ifu/bpu/tage",
+        "CPU_CLUSTER/core_0/ifu/ifetch/icache",
+        "CPU_CLUSTER/core_0/ifu/ifetch/itag",
+        "CPU_CLUSTER/core_0/ooo/decode",
+        "CPU_CLUSTER/core_0/ooo/rename",
+        "CPU_CLUSTER/core_0/ooo/dispatch",
+        "CPU_CLUSTER/core_0/iex/issue_queue",
+        "CPU_CLUSTER/core_0/iex/regfile",
+        "CPU_CLUSTER/core_0/iex/bypass",
+        "CPU_CLUSTER/core_0/iex/bru",
+        "CPU_CLUSTER/core_0/iex/alu",
+        "CPU_CLUSTER/core_0/lsu/l1d",
+        "CPU_CLUSTER/core_0/lsu/ldst",
+        "CPU_CLUSTER/l2_0",
+        "CPU_CLUSTER/l2_15",
+    ]
+    assert set(required) <= node_paths
+    l2_slices = [p for p, c in paths if c == "L2_SLICE"]
+    assert len(l2_slices) == 16
+    l2_banks = sum(1 for attrs in blocks["L2_SLICE"].values()
+                   if attrs["cell_name"] == "L2_MEM")
+    assert l2_banks == 8                      # 16 slices * 8 = 128 L2 memories
+
+
+def test_committed_cell_family_is_richer_and_flagged(gp):
+    import json
+
+    root = os.path.dirname(_GEN)
+    with open(os.path.join(root, "cell_info.json"), encoding="utf-8") as fh:
+        cells = json.load(fh)
+    std = [name for name, attrs in cells.items() if not attrs.get("is_macro")]
+    assert len(std) >= 35
+    assert cells["AOI21_X1"]["is_combinational_cell"] is True
+    assert cells["SDFF_X1"]["is_register_cell"] is True
+    assert cells["ICG_X1"]["is_integrated_clock_gating_cell"] is True
+    assert cells["TAP_X1"]["is_physical_only"] is True
+    assert cells["L2_MEM"]["is_macro"] and cells["L2_MEM"]["is_sram"]
+    assert cells["SRAM_S"]["size_x"] < cells["SRAM"]["size_x"] < cells["L2_MEM"]["size_x"]
 
 
 def test_bin_scale_fill_varies(gp):

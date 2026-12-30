@@ -20,8 +20,9 @@ density on the other.
 - **Instance groups & custom metrics** — build named cell groups from attribute
   conditions, compute any of 12 builtin methods on them, dump/load JSON configs, and
   highlight a group in the Layout map.
-- **Physical layout** — raster standard-cell map, heat maps, selected-region tree,
-  contour/Density%, hierarchy/instance-group highlight dock and a measurement ruler.
+- **Physical layout** — raster standard-cell map with zoom-dependent cell outlines,
+  instance hover/click/drag selection, inspector and locate, layer filters, heat maps,
+  selected-region tree, contour/Density%, scale-aware highlight overlay and a ruler.
 - **Metal density** — per-layer routing-utilisation map with signal/power split, hover
   arithmetic readout and a reusable parsed db.
 - **One pipeline, four inputs** — pre-processed JSON, DEF + LEF, Verilog + LEF, and
@@ -46,7 +47,7 @@ Preset shortcuts run the bundled samples with no long argument list:
 
 ```bash
 python quickstart.py json       # two-version compare over sample_data/*.json
-python quickstart.py physical   # ~150k-instance CPU cluster (Layout map + heat maps)
+python quickstart.py physical   # ~1.6M-instance OOO CPU cluster (Layout map + heat maps)
 python quickstart.py metal      # per-layer routing utilisation of a routed DEF
 ```
 
@@ -127,10 +128,12 @@ intermediate dbs.
 **Look at the silicon**
 
 - **Physical layout mode** — `--physical_mode`: a pre-rendered grey standard-cell
-  silhouette, aquamarine hard macros and outlined block boundaries, plus selectable heat
-  maps (cell density, ULVT density, pin density when pins are available, leakage,
-  dynamic and B/I dynamic power). Pan/zoom, selected-region tree, contour/Density%,
-  highlight dock and measurement ruler; see [Physical layout mode](#physical-layout-mode).
+  silhouette that reveals true cell outlines on zoom, aquamarine hard macros and outlined
+  block boundaries, plus selectable heat maps (cell density, ULVT density, pin density
+  when pins are available, leakage, dynamic and B/I dynamic power). Region/instance
+  selection, inspector, locate, layer filters, pan/zoom, selected-region tree,
+  contour/Density%, highlight dock and measurement ruler; see
+  [Physical layout mode](#physical-layout-mode).
 - **Metal density mode** — per-routing-layer utilisation with layer checkboxes,
   signal/power split, hover readout of the exact arithmetic, and an intermediate db for
   fast rebuilds; see [Metal density mode](#metal-density-mode).
@@ -163,11 +166,10 @@ python main.py json --cell_info c.json --block_info a.json b.json \
 python main.py json --cell_info cell.json --block_info v1_a.json \
     --compare_block_info v2_a.json
 
-# physical layout mode (~150k-instance CPU-cluster sample)
+# physical layout mode (~1.6M-instance out-of-order CPU-cluster sample;
+# --block_info needs every block JSON listed in sample_data/physical/block_files.txt)
 python main.py json --cell_info sample_data/physical/cell_info.json \
-    --block_info sample_data/physical/instance_info.json \
-        sample_data/physical/CORE.json sample_data/physical/IFU.json \
-        sample_data/physical/IEX.json sample_data/physical/LSU.json \
+    --block_info $(python -c "from quickstart import physical_block_files as f; print(' '.join(f()))") \
     --physical_mode
 
 # ignore the pickle cache and rebuild
@@ -554,10 +556,14 @@ dock, where a checkbox recolours its members in the Layout map.
 ![Physical mode on the bundled CPU-cluster sample: the hierarchy tree on the left, the raster layout map with the grey standard-cell silhouette, aquamarine hard macros and block boundaries on the right.](docs/physical.png)
 
 `--physical_mode` (on `json` and `def`) replaces the compare view with an interactive
-**layout view** beside the hierarchy tree. The default **Layout** map renders every
-standard cell as one pre-rendered grey silhouette (no per-cell objects, so it scales to
-tens of millions of instances), hard macros as aquamarine rectangles and block boundaries
-as outlines. The design is cut into an equal-size square grid (`--grid_size`, default
+**layout view** beside the hierarchy tree. The bundled sample is a ~1.6M-instance
+out-of-order CPU cluster: six cores in a 3×2 array (all six rotations/flips), each with
+IFU (BPU: BTB/TAGE; IFETCH: ICACHE/ITAG), OOO (DECODE/RENAME/DISPATCH), IEX (issue
+queue/regfile/bypass/BRU/ALU) and LSU (L1D/LDST), plus 16 cluster-level L2 slices with
+128 L2 memory macros and an enriched Nangate45-style standard-cell family. The default
+**Layout** map renders every standard cell as one pre-rendered grey silhouette (no
+per-cell objects, so it scales to tens of millions of instances), hard macros as
+aquamarine rectangles and block boundaries as outlines. The design is cut into an equal-size square grid (`--grid_size`, default
 **3.0 × 3.0** physical units); selecting one of the heat maps colors each grid square:
 
 | Map | Per-grid value | Default range |
@@ -575,7 +581,11 @@ adjustable from the layout controls and remembered per map type. A fully packed 
 renders the top gradient stop (near-white), and a fixed vertical thermal legend (navy →
 blue → cyan → green → yellow → red → near-white, matching the INNOVUS ramp) shows the
 current range with 0/25/50/75/100% ticks. The Layout map has no numeric range, so its
-Min/Max controls and legend are hidden and hover reports coordinates only.
+Min/Max controls and legend are hidden. Zooming into the Layout map switches from the
+pre-rendered silhouette to individually outlined cells (a single paint-only scene item,
+never one Qt object per cell) and hides the raster underneath, so detail views contain
+only vector cells, macros and boundaries. The switch point and per-frame cell budget are
+calibrated by `sample_data/bench_layout_render.py`.
 
 **Grid values and controls.** Cell density counts every placed box, including
 physical-only cells, because their area is real. The ULVT, leakage, dynamic and B/I
@@ -593,20 +603,68 @@ orientation and block placements. Power/ground pins are excluded by `USE` and by
 Pan/zoom with the wheel, move with the **arrow keys** (when the map has focus), right-drag
 a dashed box to zoom into it, press **`F`** to fit, and hover to read cursor coordinates
 (and grid value on heat maps) in the status bar. **Esc** clears the active ruler first;
-otherwise it clears the region selection.
+otherwise it clears the active selection.
+
+### Instance inspection (Layout map)
+
+The Layout map toolbar has a **Select** switch: **Region** (the default; unchanged
+tile-snapped selection and Selected region metrics) and **Instances**. In Instances mode:
+
+- Hovering a resolved cell outlines it and shows its name, full hierarchy path, master,
+  class, bounding box and orientation (leaf DEF orientation, composed through block
+  frames where available) in a tooltip and in the status bar. Hard macros are vector
+  objects, so they remain hoverable and clickable in the fitted/overview view even when
+  standard cells are not yet individually displayed.
+- Click selects one resolved cell; **Shift+click** adds, **Ctrl+click** removes, plain
+  click replaces. Dragging selects every cell intersecting the free rectangle (not only
+  fully contained ones); Shift/Ctrl drag adds/removes. A click at a scale where the target
+  is not drawn as a discrete cell is reported as ambiguous with a candidate list instead
+  of silently picking a cell. Instance selection is a separate cyan overlay and never
+  changes the magenta tile region or its metrics.
+- The **Instance Inspector** pane opens below the map with single-instance fields,
+  multi-selection count/class/master breakdown and a virtualized list, candidate
+  resolution, **Zoom to selection**, **Copy path**, **Clear**, and an exact/prefix lookup
+  over full leaf paths (no full-design wildcard/regex scan).
+- The hierarchy tree context menu and search results gain **Locate in Layout**, which
+  zooms to the hierarchy's visible bounding box and leaves a focus outline.
+- Highlighted hierarchy modules get short-name pills near their centre of gravity,
+  scaled with the module's visible size and shortened by a uniqueness/elision heuristic;
+  the header **Labels** button toggles them. Labels are hidden at detail zoom and group
+  highlights are not labelled.
+- The **Layers** menu in the map header lists Standard cells, Physical-only and Macros
+  with counts and checkable actions; hidden classes disappear from the silhouette, cell
+  detail, picking and highlights. Fillers are dropped at import and are explicitly noted
+  as not loaded. It lives in the header, not over the die.
+
+### Highlight rendering
+
+Highlights are a separate, borderless overlay above the cached silhouette rather than a
+recolouring of it. The worker builds one compact pyramid carrying the highest-priority
+layer ID and a coverage fraction per pixel (two bytes per raster pixel; no full-size
+ARGB copies) and keeps stale results out by token. Coverage is averaged, not OR-ed, and
+the overview displays at roughly one screen pixel per mip pixel with coverage-dependent
+opacity, so a sparse BUF population reads as scattered marks instead of painting the
+whole layout red; isolated cells remain visible via an opacity floor. Large levels are
+cropped to the viewport instead of being converted at full resolution. At detail zoom the
+raster and overview overlay are hidden and highlighted cells are filled at their true box
+geometry, keeping the normal neutral instance outlines. Rendered overlays are cached by
+highlight configuration and visible layers, so re-enabling a previously rendered group is
+immediate and repeating the same highlight command does not re-render. Existing highlight
+colours, JSON configs, layer order and controls are unchanged.
 
 ### Selected region tree
 
-Left-drag on the heat map selects a rectangle of grid tiles; release snaps to tile edges
-and outlines it. A second hierarchy tree appears below the main tree with the same
-registry columns as the active metric group (no `Density%` column), restricted to
-instances whose boxes overlap the selection. Area, ULVT / B/I / macro area, bit counts
-and power (including the split power metrics and ratios) are apportioned by the overlap
-fraction; counts count each intersecting instance once. **Filler, tap and decap
-(`is_physical_only`) instances are excluded.** The region tree ignores the Min threshold,
-follows the metric-group switch and `schema.METRICS` automatically, and supports
-expand/collapse/sort/click-to-contour. Middle-drag pans; a click selects one tile;
-clicking outside the die or pressing Esc clears the selection.
+Left-drag a rectangle covering two or more grid tiles on a heat map to select a region;
+release snaps to tile edges and outlines it. A second hierarchy tree appears below the
+main tree with the same registry columns as the active metric group (no `Density%`
+column), restricted to instances whose boxes overlap the selection. Area, ULVT / B/I /
+macro area, bit counts and power (including the split power metrics and ratios) are
+apportioned by the overlap fraction; counts count each intersecting instance once.
+**Filler, tap and decap (`is_physical_only`) instances are excluded.** A plain click, a
+single-tile drag, clicking outside the die or pressing Esc clears the selection (a 1×1-tile
+tree is not shown). The region tree ignores the Min threshold, follows the metric-group
+switch and `schema.METRICS` automatically, and supports expand/collapse/sort/
+click-to-contour. Middle-drag pans.
 
 ### Hierarchy contours & density
 
@@ -651,15 +709,15 @@ rows of exact hierarchy path + colour, plus an **Instance groups** section listi
 applied group with a checkbox and colour swatch, and **Add row**, **Load JSON…** and
 **Dump JSON…** for hierarchy rows. Type a path with or without the top-level name
 (`core_0/ifu` or `CPU_CLUSTER/core_0/ifu`) and pick a colour; that hierarchy's standard
-cells are recoloured in the Layout map and its hard macros get a highlight-coloured
+cells are highlighted in the Layout map overlay and its hard macros get a highlight-coloured
 overlay above the aquamarine macro layer. Checking an instance group highlights its
-members (standard cells and macros) with the same compositor. Edits apply on
+members (standard cells and macros) with the same ordered layers. Edits apply on
 Enter/focus-out or checkbox/colour change; a nested hierarchy highlight wins over its
 ancestor, group highlights paint after hierarchy highlights, and later checked groups win
 over earlier ones. The status bar and the dock show `Rendering highlight…` while the
-Layout map recomposes and the final summary when ready; **Dehighlight All** clears every
-hierarchy and group highlight in one click. Highlighting is a Layout-map feature: colours
-are hidden on numeric heat maps and return when Layout is selected.
+Layout map builds the overlay and the final summary when ready; **Dehighlight All** clears
+every hierarchy and group highlight in one click. Highlighting is a Layout-map feature:
+colours are hidden on numeric heat maps and return when Layout is selected.
 
 The same rows are reachable from the hierarchy tree: right-click a node and choose
 **Highlight…** (opens the colour chooser and adds/updates the row) or **Dehighlight**.
@@ -769,17 +827,18 @@ licences are in [`sample_data/real/PROVENANCE.md`](sample_data/real/PROVENANCE.m
 | `vlsi_viewer/instance_groups.py`, `builtin_metrics.json` | instance-group definitions/config I/O, attribute catalog, matcher, 12 computations, builtin Common/Power definitions |
 | `vlsi_viewer/loader.py` | JSON → typed DataFrames (defaults, coercion, boundary validation) |
 | `vlsi_viewer/metrics.py` | hierarchy build, compact instance table, metric evaluation, pickle cache, diff |
-| `vlsi_viewer/model.py` | column/view builders bridging data to widgets; background workers (density, contour, shadow, region) |
+| `vlsi_viewer/model.py` | column/view builders bridging data to widgets; background workers (density, contour, overlay, index, region) |
 | `vlsi_viewer/region.py` | selected-region overlap, weighted instance-group metric values |
-| `vlsi_viewer/physical.py` | physical grids, pin density, layout mask input, contour/density caches |
-| `vlsi_viewer/layout_map.py` | standard-cell silhouette rasterizer and highlight composite |
+| `vlsi_viewer/physical.py` | physical grids, pin density, class layout masks, instance orientation/geometry caches |
+| `vlsi_viewer/instances.py` | placed-instance metadata, compact bucket index, selection model (pure NumPy) |
+| `vlsi_viewer/layout_map.py` | standard-cell silhouette rasterizer, class masks, pooled highlight overlay |
 | `vlsi_viewer/raster_contour.py` | pixel density/contour raster helpers and boundary tracer |
 | `vlsi_viewer/contour.py` | exact rectilinear union geometry (shapely) + box pre-merge |
 | `vlsi_viewer/metal.py`, `metal_db.py`, `parallel.py`, `raster.py` | metal metric/hierarchy read, intermediate db, process-pool reader, bin rasterisation |
 | `vlsi_viewer/assembly.py`, `coordinateProcess.py` | hierarchy frame walking and DEF orientation/coordinate transforms |
 | `vlsi_viewer/heatmap.py`, `theme.py`, `config.py` | thermal colormap, visual theme, defaults |
 | `vlsi_viewer/ui_main.py`, `ui_compare.py`, `ui_tree.py`, `ui_search.py` | main window/toolbar, compare tabs, tree-table, search popup |
-| `vlsi_viewer/ui_layout.py`, `ui_region.py`, `ui_highlight.py`, `ui_groups.py`, `ui_metal.py`, `genericView.py`, `ruler.py` | layout/heat-map view (selection, highlights, ruler controls), region panel, highlight dock, instance-groups dock, metal panels, interactive view, measurement overlay |
+| `vlsi_viewer/ui_layout.py`, `ui_layout_cells.py`, `ui_instance.py`, `ui_region.py`, `ui_highlight.py`, `ui_groups.py`, `ui_metal.py`, `genericView.py`, `ruler.py` | layout/heat-map view, paint-only cell/highlight items, instance inspector, region panel, highlight dock, instance-groups dock, metal panels, interactive view, measurement overlay |
 | `vlsi_viewer/parsers/` | vendored LEF/DEF/Verilog parsers, `convert.py` (JSON converters/heuristics), `routing.py` (routing geometry reader) — see [PARSERS.md](PARSERS.md) |
 | `vlsi_viewer/cli.py`, `__init__.py`, `__main__.py`, `Point.py`, `utils.py` (repo root) | CLI entry point, package exports, small helpers |
 

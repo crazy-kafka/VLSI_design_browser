@@ -44,6 +44,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         self.zoomBoxLastPos = None
         self.zoomBoxItem = None
         self.scaleCenter = None
+        self.last_modifiers = QtCore.Qt.NoModifier
 
         self.setDragMode(QtWidgets.QGraphicsView.NoDrag)
         self.setMouseTracking(True)
@@ -238,6 +239,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
         # The scene is display-only: handle interaction here and do not forward
         # to the scene, whose hit-test would walk the huge layout pixmap and the
         # macro path on every press.
+        self.last_modifiers = ev.modifiers()
         if ev.buttons() == QtCore.Qt.RightButton:
             self._begin_zoom_box(ev)
         self.setFocus(QtCore.Qt.MouseFocusReason)
@@ -259,6 +261,7 @@ class GenericGraphicsView(QtWidgets.QGraphicsView):
 
     def mouseReleaseEvent(self, ev: QtGui.QMouseEvent):
 
+        self.last_modifiers = ev.modifiers()
         self.sigMouseReleased.emit(ev)
         self.lastButtonReleased = ev.button()
 

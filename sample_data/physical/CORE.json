@@ -2,46 +2,54 @@
   "top_name": "CORE",
   "boundary": [
     [
-      0.0,
-      0.0
+      0,
+      0
     ],
     [
-      210.0,
-      0.0
+      640.0,
+      0
     ],
     [
-      210.0,
-      210.0
+      640.0,
+      640.0
     ],
     [
-      0.0,
-      210.0
+      0,
+      640.0
     ]
   ],
   "instances": {
     "ifu": {
       "cell_name": "IFU",
       "orient": "N",
-      "leakage_power": 0.0343,
-      "dynamic_power": 0.0964,
+      "leakage_power": 0.0119,
+      "dynamic_power": 0.0326,
       "location_x": 0.0,
-      "location_y": 0.0
+      "location_y": 400.0
+    },
+    "ooo": {
+      "cell_name": "OOO",
+      "orient": "N",
+      "leakage_power": 0.0178,
+      "dynamic_power": 0.0316,
+      "location_x": 0.0,
+      "location_y": 250.0
     },
     "iex": {
       "cell_name": "IEX",
       "orient": "N",
-      "leakage_power": 0.0281,
-      "dynamic_power": 0.0745,
+      "leakage_power": 0.0149,
+      "dynamic_power": 0.0183,
       "location_x": 0.0,
-      "location_y": 67.2
+      "location_y": 0.0
     },
     "lsu": {
       "cell_name": "LSU",
       "orient": "N",
-      "leakage_power": 0.0276,
-      "dynamic_power": 0.0784,
-      "location_x": 105.0,
-      "location_y": 67.2
+      "leakage_power": 0.0161,
+      "dynamic_power": 0.0222,
+      "location_x": 450.0,
+      "location_y": 0.0
     }
   }
 }

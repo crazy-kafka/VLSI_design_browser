@@ -107,6 +107,7 @@ Map interaction tools.
 | [layout_map_plan.md](gui/layout_map_plan.md) | Approved plan: raster std-cell shadow, vector macros, non-numeric map UI, tests. | current |
 | [hierarchy_highlight.md](gui/hierarchy_highlight.md) | Requirements: color highlighted hierarchies in the layout map, panel + JSON config, tree actions. | current |
 | [hierarchy_highlight_plan.md](gui/hierarchy_highlight_plan.md) | Approved plan: dock panel, exact paths, raster recolor + macro overlays, tests. | current |
+| [layout_instance_gui_plan.md](gui/layout_instance_gui_plan.md) | Approved plan for issues #16/#17: instance-level Layout map, inspector, layer filters, benchmark-driven LOD, scale-aware highlights. | current |
 
 ## User interface (`ui/`)
 

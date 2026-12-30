@@ -294,6 +294,168 @@ def build_shadow(geom, is_macro, extent, grid_size):
     return mask, pixel
 
 
+def _layer_window(boxes, include, extent, pixel, width, height, layer):
+    """Rasterized coverage window for one highlight layer.
+
+    Returns ``(mask, row0, col0, argb)`` or ``None``. Keeping only the window
+    avoids allocating a full-raster mask for every layer.
+    """
+    if len(layer) == 2:
+        selection, argb = layer
+        if isinstance(selection, slice):
+            lo = selection.start or 0
+            hi = selection.stop if selection.stop is not None else len(boxes)
+            mask, row0, col0 = rasterize_box_range(
+                boxes, include, lo, hi, extent, pixel, width, height)
+        else:
+            sel = np.asarray(selection)
+            if sel.dtype == bool:
+                sel = np.flatnonzero(sel)
+            else:
+                sel = sel.astype(np.intp, copy=False).ravel()
+            if sel.size == 0:
+                return None
+            mask, row0, col0 = rasterize_box_indices(
+                boxes, include, sel, extent, pixel, width, height)
+    else:
+        lo, hi, argb = layer
+        mask, row0, col0 = rasterize_box_range(
+            boxes, include, lo, hi, extent, pixel, width, height)
+    if mask is None:
+        return None
+    return mask, row0, col0, np.uint32(argb)
+
+
+def _pool2_max(ids):
+    """Max-pool a layer-ID array by 2 (ceil-sized output)."""
+    h, w = ids.shape
+    ph, pw = h + (h & 1), w + (w & 1)
+    if ph != h or pw != w:
+        padded = np.zeros((ph, pw), dtype=ids.dtype)
+        padded[:h, :w] = ids
+        ids = padded
+    return np.maximum(
+        np.maximum(ids[0::2, 0::2], ids[1::2, 0::2]),
+        np.maximum(ids[0::2, 1::2], ids[1::2, 1::2]))
+
+
+def _pool2_coverage(cov, ids_next):
+    """Average coverage by 2; keep any covered block non-zero."""
+    h, w = cov.shape
+    ph, pw = h + (h & 1), w + (w & 1)
+    if ph != h or pw != w:
+        padded = np.zeros((ph, pw), dtype=cov.dtype)
+        padded[:h, :w] = cov
+        cov = padded
+    s = (cov[0::2, 0::2].astype(np.uint16)
+         + cov[1::2, 0::2].astype(np.uint16)
+         + cov[0::2, 1::2].astype(np.uint16)
+         + cov[1::2, 1::2].astype(np.uint16))
+    out = np.minimum(255, (s + 2) // 4).astype(np.uint8)
+    out[(ids_next > 0) & (out == 0)] = 1
+    return out
+
+
+OVERLAY_ALPHA_FLOOR = 0.60       # any covered pixel is at least this opaque
+OVERLAY_COVERAGE_GAMMA = 0.5     # opacity rises as sqrt(coverage)
+
+
+def pack_coverage(ids, coverage, bits=None):
+    """Pack a layer-ID map and its 0..255 coverage into one integer array."""
+    if bits is None:
+        bits = 8 if int(np.max(ids)) <= 255 else 16
+    dtype = np.uint16 if bits == 8 else np.uint32
+    return (np.asarray(ids).astype(dtype)
+            | (np.asarray(coverage).astype(dtype) << bits))
+
+
+def split_coverage(packed, bits=None):
+    """Return ``(ids, coverage_0_255)`` from a packed overlay array."""
+    packed = np.asarray(packed)
+    if bits is None:
+        bits = 16 if packed.dtype.itemsize >= 4 else 8
+    mask = (1 << bits) - 1
+    ids = (packed & mask).astype(np.uint16 if bits == 16 else np.uint8)
+    cov = (packed >> bits).astype(np.uint8)
+    return ids, cov
+
+
+def coverage_to_argb(packed, palette, bits=None,
+                     alpha_floor=OVERLAY_ALPHA_FLOOR,
+                     gamma=OVERLAY_COVERAGE_GAMMA):
+    """Colour a packed overlay with opacity derived from coverage."""
+    ids, cov = split_coverage(packed, bits)
+    lut = np.asarray(palette, dtype=np.uint32)
+    rgb = lut[ids] & np.uint32(0x00FFFFFF)
+    frac = cov.astype(np.float32) / 255.0
+    alpha = np.maximum(np.float32(alpha_floor), np.power(frac, gamma))
+    alpha = np.clip(alpha, 0.0, 1.0)
+    rgb |= (np.rint(alpha * 255.0).astype(np.uint32) << 24)
+    rgb[ids == 0] = 0
+    return rgb
+
+
+def build_highlight_coverage(boxes, include, extent, pixel, width, height,
+                             layers, chunk=1 << 20):
+    """Return ``(levels, palette)`` for ordered highlight layers.
+
+    ``levels`` is ``[(level_pixel, packed), ...]``. Each pixel packs the
+    highest-priority layer ID and the highlighted coverage fraction of its
+    block. Coarser levels average coverage instead of OR-ing presence, so a
+    sparse population does not fill whole fit-view blocks; an isolated mark
+    keeps non-zero coverage. Only one 2-byte (or 4-byte fallback for >255
+    layers) integer per pixel per level is retained.
+    """
+    id_bits = 8 if len(layers) <= 255 else 16
+    id_dtype = np.uint8 if id_bits == 8 else np.uint16
+    ids = np.zeros((int(height), int(width)), dtype=id_dtype)
+    cov = np.zeros((int(height), int(width)), dtype=np.uint8)
+    palette = [np.uint32(0)]
+    has_any = False
+    for layer in layers:
+        window = _layer_window(
+            boxes, include, extent, pixel, width, height, layer)
+        if window is None:
+            continue
+        mask, row0, col0, argb = window
+        if not mask.any():
+            continue
+        palette.append(argb)
+        lid = len(palette) - 1
+        h, w = mask.shape
+        ids[row0:row0 + h, col0:col0 + w][mask] = lid
+        cov[row0:row0 + h, col0:col0 + w][mask] = 255
+        has_any = True
+    if not has_any:
+        return [], []
+    levels = []
+    level_pixel = float(pixel)
+    while True:
+        levels.append((level_pixel, pack_coverage(ids, cov, id_bits)))
+        if max(ids.shape) <= 1:
+            break
+        ids = _pool2_max(ids)
+        cov = _pool2_coverage(cov, ids)
+        level_pixel *= 2.0
+    return levels, np.asarray(palette, dtype=np.uint32)
+
+
+def build_class_masks(geom, is_macro, is_phys_only, extent, grid_size):
+    """Return ``({"standard": mask, "physical": mask}, pixel)``.
+
+    Macros stay vector overlays. The two raster classes are disjoint, and their
+    union is the existing non-macro shadow.
+    """
+    pixel, width, height = shadow_grid(extent, grid_size)
+    macro = np.asarray(is_macro, dtype=bool)
+    phys = np.asarray(is_phys_only, dtype=bool) & ~macro
+    standard = rasterize_boxes(
+        geom, extent, pixel, width, height, include=~macro & ~phys)
+    physical = rasterize_boxes(
+        geom, extent, pixel, width, height, include=phys)
+    return {"standard": standard, "physical": physical}, pixel
+
+
 def shadow_argb(mask):
     """Pack the mask into ARGB32 pixels; outside the silhouette stays transparent."""
     out = np.zeros(mask.shape, dtype=np.uint32)
