@@ -9,13 +9,14 @@ from PyQt5.QtCore import QRectF, Qt
 from PyQt5.QtGui import QBrush, QColor, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QGraphicsItem, QGraphicsPixmapItem
 
-from .layout_map import SHADOW_RGB, coverage_to_argb
+from .instances import typical_cell_short_side
+from .layout_map import SHADOW_RGB, SPARSE_MARKER_PX, coverage_to_argb
 
 OVERLAY_TARGET_PX = 1.0          # one mip pixel ~ one screen pixel (no enlargement)
 OVERLAY_MAX_FULL_PIXELS = 4_000_000  # convert a viewport crop above this size
-DETAIL_MAX_CELLS = 4_000         # benchmark: ~4k cells p95 <= 16 ms
-DETAIL_MIN_PX = 18.0             # typical cell short side on screen; keeps a
-                                 # ~1400x800 view under the cell budget
+DETAIL_MAX_CELLS = 12_000        # mid-tier budget: 12k cells p95 ~14 ms
+DETAIL_MIN_PX = 8.0              # earlier cell-readable zoom (benchmark-selected)
+DETAIL_CLOSE_PX = 18.0           # close tier restores crisp instance outlines
 
 
 def _argb_to_qcolor(argb):
@@ -145,6 +146,113 @@ class MipOverlayItem(QGraphicsPixmapItem):
         self.show()
 
 
+class MarkerOverlayItem(QGraphicsItem):
+    """Paint sparse highlights as crisp device-space markers or true boxes."""
+
+    def __init__(self, extent, marker_px=SPARSE_MARKER_PX, z=4.0, parent=None):
+        super().__init__(parent)
+        self._extent = tuple(float(v) for v in extent)
+        self._marker_px = float(marker_px)
+        self._groups = []          # [(boxes (N,4) float32, argb int)]
+        self._scale = 1.0
+        self._view_rect = None
+        self.setAcceptedMouseButtons(Qt.NoButton)
+        self.setZValue(z)
+        self.hide()
+
+    @property
+    def groups(self):
+        return list(self._groups)
+
+    def boundingRect(self):
+        x0, y0, x1, y1 = self._extent
+        return QRectF(x0, y0, max(1e-9, x1 - x0), max(1e-9, y1 - y0))
+
+    def set_highlight_data(self, groups):
+        """Install ordered ``[(boxes, argb), ...]``; caller refreshes visibility."""
+        out = []
+        for boxes, argb in groups or ():
+            arr = np.asarray(boxes, dtype=np.float32)
+            if arr.ndim == 2 and arr.shape[1] == 4 and len(arr):
+                out.append((arr, int(argb)))
+        self._groups = out
+        if not self._groups:
+            self.clear_levels()
+        else:
+            self.update()
+
+    def clear_levels(self):
+        self._groups = []
+        self._scale = 1.0
+        self._view_rect = None
+        self.hide()
+
+    def update_level(self, scale, view_rect=None):
+        self._scale = float(scale)
+        self._view_rect = view_rect
+        self.update()
+
+    def _visible_physical_rect(self, painter):
+        if self._view_rect is not None:
+            return self._view_rect
+        try:
+            inv, ok = painter.worldTransform().inverted()
+            rect = (inv.mapRect(QRectF(painter.viewport())) if ok
+                    else QRectF())
+        except Exception:
+            rect = QRectF()
+        x0, y0, x1, y1 = self._extent
+        sx0 = max(x0, rect.left())
+        sx1 = min(x1, rect.right())
+        sy0 = max(y0, rect.top())
+        sy1 = min(y1, rect.bottom())
+        if sx1 <= sx0 or sy1 <= sy0:
+            return None
+        return sx0, y0 + y1 - sy1, sx1, y0 + y1 - sy0
+
+    def paint(self, painter, option, widget=None):
+        if not self._groups:
+            return
+        rect = self._visible_physical_rect(painter)
+        if rect is None:
+            return
+        rx0, ry0, rx1, ry1 = rect
+        scale = self._scale
+        if scale <= 0:
+            try:
+                scale = abs(painter.worldTransform().m11())
+            except Exception:
+                scale = 1.0
+        marker_scene = self._marker_px / max(float(scale), 1e-9)
+        x0e, y0e, _x1e, y1e = self._extent
+        topbase = y0e + y1e
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing, False)
+        painter.setPen(Qt.NoPen)
+        for boxes, argb in self._groups:
+            bx0 = np.minimum(boxes[:, 0], boxes[:, 2])
+            bx1 = np.maximum(boxes[:, 0], boxes[:, 2])
+            by0 = np.minimum(boxes[:, 1], boxes[:, 3])
+            by1 = np.maximum(boxes[:, 1], boxes[:, 3])
+            hit = ((bx1 > rx0) & (bx0 < rx1)
+                   & (by1 > ry0) & (by0 < ry1))
+            if not hit.any():
+                continue
+            x0s, x1s = bx0[hit], bx1[hit]
+            y0s, y1s = by0[hit], by1[hit]
+            w = np.maximum(x1s - x0s, marker_scene)
+            h = np.maximum(y1s - y0s, marker_scene)
+            cx = (x0s + x1s) * 0.5
+            cy = (y0s + y1s) * 0.5
+            sx = cx - w * 0.5
+            sy = topbase - cy - h * 0.5
+            rects = [QRectF(float(a), float(b), float(c), float(d))
+                     for a, b, c, d in zip(sx, sy, w, h)]
+            painter.setBrush(QBrush(_argb_to_qcolor(argb)))
+            painter.drawRects(rects)
+        painter.restore()
+
+
 class CellDetailItem(QGraphicsItem):
     """Paint visible cells as batched rectangles at detail zoom."""
 
@@ -236,7 +344,7 @@ class CellDetailItem(QGraphicsItem):
             colors[inside] = np.uint32(argb)
         return colors
 
-    def _rects(self, geom):
+    def _rects(self, geom, inset=0.0):
         """Convert an (n, 4) box array to scene QRectFs in one Python pass."""
         _dx0, dy0, _dx1, dy1 = self._extent
         topbase = dy0 + dy1
@@ -244,7 +352,12 @@ class CellDetailItem(QGraphicsItem):
         y0s = geom[:, 1].tolist()
         x1s = geom[:, 2].tolist()
         y1s = geom[:, 3].tolist()
-        return [QRectF(x0, topbase - y1, x1 - x0, y1 - y0)
+        if not inset:
+            return [QRectF(x0, topbase - y1, x1 - x0, y1 - y0)
+                    for x0, y0, x1, y1 in zip(x0s, y0s, x1s, y1s)]
+        return [QRectF(x0 + inset, topbase - y1 + inset,
+                       max(0.0, x1 - x0 - 2.0 * inset),
+                       max(0.0, y1 - y0 - 2.0 * inset))
                 for x0, y0, x1, y1 in zip(x0s, y0s, x1s, y1s)]
 
     def paint(self, painter, option, widget=None):
@@ -279,23 +392,28 @@ class CellDetailItem(QGraphicsItem):
         edge = QColor(0x34, 0x3D, 0x46, 220)
         edge_pen = QPen(edge, 0)
         edge_pen.setCosmetic(True)
+        scale = abs(painter.worldTransform().m11()) or 1.0
+        short = typical_cell_short_side(self._physical)
+        close = short <= 0 or short * scale >= DETAIL_CLOSE_PX
+        inset = 0.0 if close else 0.5 / max(scale, 1e-9)
+        fill_pen = edge_pen if close else Qt.NoPen
         if colors is None or not colors.any():
-            painter.setPen(edge_pen)
+            painter.setPen(fill_pen)
             painter.setBrush(QBrush(QColor(*SHADOW_RGB)))
-            painter.drawRects(self._rects(geom))
+            painter.drawRects(self._rects(geom, inset))
         else:
             plain = colors == 0
             if plain.any():
-                painter.setPen(edge_pen)
+                painter.setPen(fill_pen)
                 painter.setBrush(QBrush(QColor(*SHADOW_RGB)))
-                painter.drawRects(self._rects(geom[plain]))
+                painter.drawRects(self._rects(geom[plain], inset))
             for argb in np.unique(colors[~plain]):
                 color = _argb_to_qcolor(argb)
-                # Keep the normal instance outline so adjacent highlighted
-                # cells stay separated (the overview overlay stays rimless).
-                painter.setPen(edge_pen)
+                # Mid tier separates via a 1 px inset gap; close tier keeps
+                # the neutral instance outline (the overview stays rimless).
+                painter.setPen(fill_pen)
                 painter.setBrush(QBrush(color))
-                painter.drawRects(self._rects(geom[colors == argb]))
+                painter.drawRects(self._rects(geom[colors == argb], inset))
         if sel_mask is not None and sel_mask.any():
             pen = QPen(QColor(0x00, 0xE5, 0xFF), 2)
             pen.setCosmetic(True)

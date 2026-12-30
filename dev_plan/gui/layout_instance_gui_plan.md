@@ -255,3 +255,22 @@ per pixel is the cost of preserving density instead of saturating sparse highlig
   again reuses the overlay synchronously (no worker request, status jumps directly to
   `Highlight applied: …`).
 - Full suite: 1200 passed.
+
+
+## Sparse markers and earlier detail LOD (2026-12-31)
+
+Follow-up to the [#16/#17 solution assessment](../issues/issues_16_17_solution_assessment.md),
+recorded in detail in [issues_16_17_enhancement.md](../issues/issues_16_17_enhancement.md).
+
+- **Sparse highlights/selection:** `build_sparse_highlights()` returns compact final-colour
+  boxes for small selections; `MarkerOverlayItem` paints solid 3 px device-space markers
+  (or true cell rects when larger) without a raster pyramid. Dense pooling now averages
+  coverage only for the winning layer id, and dense highlight grids are capped by
+  `HIGHLIGHT_MAX_SIDE = 6,144` (~67 MB per 10M config, cacheable four times).
+- **Chosen constants:** `SPARSE_MAX_BOXES = 12,000` (12k markers p95 ~14 ms),
+  `SPARSE_MIN_GRID_PIXELS = 1,000,000`, `DETAIL_MIN_PX = 8.0`,
+  `DETAIL_CLOSE_PX = 18.0`, `DETAIL_MAX_CELLS = 12,000` (12k cells p95 ~14 ms).
+- **Detail/navigation:** mid-tier flat fills with a 1 px inset gap; close tier keeps
+  outlines; in-budget pan/zoom keeps vectors visible instead of hiding for 80 ms.
+- **Verification:** `sample_data/bench_layout_render.py --sparse-drive --grid-caps`
+  covers the sparse `drive_size >= 16` proxy and grid caps; full suite 1,238 passed.

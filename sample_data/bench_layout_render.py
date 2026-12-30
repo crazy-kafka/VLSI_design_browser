@@ -8,13 +8,16 @@ Run from the repository root:
         --overlay-marks 100000 1000000 --legacy-overlay
     python sample_data/bench_layout_render.py --overlay-boxes 10000000 \\
         --overlay-pixel 0.228
+    python sample_data/bench_layout_render.py --sparse-drive --grid-caps \\
+        --snapshot-dir /tmp/vlsi_snapshots
 
 The detail section measures the real ``CellDetailItem`` paint path on an
 offscreen QImage; navigation frames stay on the cached raster. The highlight
 section compares the coverage-aware layer-ID pyramid with the old
-full-resolution ARGB+coverage pyramid. Chosen LOD constants live in
+full-resolution ARGB+coverage pyramid; ``--sparse-drive --grid-caps`` adds the
+sparse marker and bounded-grid checks. Chosen LOD constants live in
 ``vlsi_viewer/ui_layout_cells.py`` (DETAIL_MAX_CELLS / DETAIL_MIN_PX /
-OVERLAY_TARGET_PX).
+DETAIL_CLOSE_PX / OVERLAY_TARGET_PX).
 """
 import argparse
 import os
@@ -35,9 +38,10 @@ from PyQt5.QtWidgets import QApplication, QGraphicsScene
 
 from vlsi_viewer.instances import BoxIndex
 from vlsi_viewer.layout_map import (
-    build_highlight_coverage, rasterize_box_indices, rasterize_box_range,
+    SPARSE_MARKER_PX, build_highlight_coverage, build_sparse_highlights,
+    highlight_grid, rasterize_box_indices, rasterize_box_range,
 )
-from vlsi_viewer.ui_layout_cells import CellDetailItem
+from vlsi_viewer.ui_layout_cells import CellDetailItem, MarkerOverlayItem
 
 
 class _FakePhysical:
@@ -47,6 +51,8 @@ class _FakePhysical:
         self._geom = geom
         self.extent = extent
         self.grid_size = 3.0
+        self._is_macro = np.zeros(len(geom), dtype=bool)
+        self._is_phys_only = np.zeros(len(geom), dtype=bool)
 
 
 def _grid_boxes(cols, rows, cell=2.0):
@@ -227,14 +233,111 @@ def bench_index(n_boxes):
     return n_boxes, build_ms, point_ms, rect_ms
 
 
-def _print_detail(rows):
-    print("\nDetail paint (CellDetailItem, 1000x700 offscreen)")
-    print(f"{'cells':>8} {'drawn':>8} {'median ms':>10} {'p95 ms':>8}")
+def _print_detail(rows, width=1400, height=800):
+    print(f"\nDetail paint (CellDetailItem, {width}x{height} offscreen)")
+    print(f"{'cells':>8} {'cell px':>8} {'drawn':>8} {'median ms':>10} {'p95 ms':>8}")
     for n, drawn, median, p95 in rows:
-        print(f"{n:8,d} {drawn:8,d} {median:10.1f} {p95:8.1f}")
+        cell_px = (width * height / max(1, n)) ** 0.5
+        print(f"{n:8,d} {cell_px:8.1f} {drawn:8,d} {median:10.1f} {p95:8.1f}")
     budget = [n for n, drawn, median, p95 in rows if p95 <= 16.0]
+    limit = [n for n, drawn, median, p95 in rows if p95 <= 33.0]
     print("Largest tested count within 16 ms p95:",
-          f"{max(budget):,}" if budget else "none (reduce LOD)")
+          f"{max(budget):,}" if budget else "none")
+    print("Largest tested count within 33 ms p95:",
+          f"{max(limit):,}" if limit else "none")
+
+
+def _render_item_image(item, extent, width, height, view_rect=None,
+                       scale=None, background=(0x18, 0x1F, 0x26)):
+    """Render one scene item to an ARGB image for timing/snapshots."""
+    from PyQt5.QtGui import QColor
+    from PyQt5.QtCore import QRectF
+    scene = QGraphicsScene()
+    scene.setSceneRect(QRectF(*extent))
+    scene.addItem(item)
+    item.show()
+    x0, y0, x1, y1 = extent
+    if view_rect is None:
+        source = QRectF(x0, y0, x1 - x0, y1 - y0)
+    else:
+        rx0, ry0, rx1, ry1 = view_rect
+        source = QRectF(rx0, y0 + y1 - ry1, rx1 - rx0, ry1 - ry0)
+    if scale is not None and hasattr(item, "update_level"):
+        item.update_level(scale, view_rect)
+    image = QImage(width, height, QImage.Format_ARGB32)
+    image.fill(QColor(*background))
+    painter = QPainter(image)
+    scene.render(painter, QRectF(0, 0, width, height), source)
+    painter.end()
+    scene.removeItem(item)
+    return image
+
+
+def bench_sparse_markers(n_boxes=10_000_000, marks_list=(5_000, 15_000,
+                         50_000, 100_000), raster=(2600.0, 1800.0),
+                         width=1400, height=800, snapshot_dir=None):
+    """Sparse drive>=16 population proxy: build/payload/paint at fit view."""
+    geom, extent = _packed_boxes(n_boxes, raster)
+    rng = np.random.default_rng(4)
+    rows = []
+    for marks in marks_list:
+        sel = np.sort(rng.choice(len(geom), size=min(marks, len(geom)),
+                                 replace=False)).astype(np.int32)
+        t0 = time.perf_counter()
+        groups = build_sparse_highlights(geom, None, [(sel, 0xFFFF0000)],
+                                         max_boxes=max(marks_list))
+        build_ms = (time.perf_counter() - t0) * 1000.0
+        if groups is None:
+            continue
+        nbytes = sum(boxes.nbytes for boxes, _argb in groups)
+        item = MarkerOverlayItem(extent, marker_px=SPARSE_MARKER_PX)
+        item.set_highlight_data(groups)
+        scale = width / (extent[2] - extent[0])
+        paint_once = lambda: _render_item_image(
+            item, extent, width, height, view_rect=extent, scale=scale)
+        paint_once()
+        times = [_stats(paint_once, repeats=1)[0] for _ in range(7)]
+        arr = np.asarray(times)
+        rows.append((int(len(sel)), build_ms, float(np.median(arr)),
+                     float(np.percentile(arr, 95)), nbytes))
+        if snapshot_dir:
+            out = Path(snapshot_dir)
+            out.mkdir(parents=True, exist_ok=True)
+            paint_once().save(str(out / f"sparse_markers_{marks}.png"))
+            if marks == max(marks_list):
+                for tag, view_rect in (
+                        ("mid", (800.0, 600.0, 1600.0, 1100.0)),
+                        ("close", (1100.0, 850.0, 1250.0, 950.0))):
+                    vscale = width / (view_rect[2] - view_rect[0])
+                    _render_item_image(
+                        item, extent, width, height, view_rect=view_rect,
+                        scale=vscale).save(
+                            str(out / f"sparse_markers_{marks}_{tag}.png"))
+    return rows
+
+
+def bench_grid_caps(n_boxes=10_000_000, marks_list=(100_000, 1_000_000),
+                    raster=(2600.0, 1800.0), base_pixel=0.3,
+                    caps=(2048, 4096, 6144, 8192)):
+    """Measure dense coverage-grid memory/time for candidate long-side caps."""
+    geom, extent = _packed_boxes(n_boxes, raster)
+    rng = np.random.default_rng(5)
+    rows = []
+    for cap in caps:
+        pixel, width, height = highlight_grid(extent, base_pixel, max_side=cap)
+        for marks in marks_list:
+            sel = np.sort(rng.choice(len(geom), size=min(marks, len(geom)),
+                                     replace=False)).astype(np.int32)
+            t0 = time.perf_counter()
+            levels, palette = build_highlight_coverage(
+                geom, None, extent, pixel, width, height,
+                [(sel, 0xFFFF0000)])
+            ms = (time.perf_counter() - t0) * 1000.0
+            nbytes = (sum(ids.nbytes for _p, ids in levels)
+                      + int(getattr(palette, "nbytes", 0)))
+            rows.append((cap, width, height, pixel, int(len(sel)), ms, nbytes))
+            del levels
+    return rows
 
 
 def main():
@@ -252,12 +355,18 @@ def main():
                              "grid-2.28 real-design case)")
     parser.add_argument("--legacy-overlay", action="store_true",
                         help="also run the old full-resolution ARGB pyramid")
+    parser.add_argument("--sparse-drive", action="store_true",
+                        help="run the sparse drive>=16 marker benchmark at 10M boxes")
+    parser.add_argument("--grid-caps", action="store_true",
+                        help="run the dense highlight-grid cap sweep at 10M boxes")
+    parser.add_argument("--snapshot-dir", default=None,
+                        help="write sparse marker snapshots to this directory")
     args = parser.parse_args()
 
     app = QApplication.instance() or QApplication([])
-    detail = bench_detail(app, [1_000, 3_000, 4_000, 5_000, 10_000,
-                                25_000, 50_000, 100_000])
-    _print_detail(detail)
+    detail = bench_detail(app, [3_000, 6_000, 8_000, 10_000, 12_000, 16_000],
+                          width=1400, height=800)
+    _print_detail(detail, width=1400, height=800)
 
     print("\nHighlight overlay build (153k boxes, 2000x1320 raster)")
     print(f"{'marks':>8} {'median ms':>10} {'p95 ms':>8} {'pyramid MB':>11}")
@@ -279,6 +388,23 @@ def main():
     n, build_ms, point_ms, rect_ms = bench_index(args.large_index)
     print(f"\nBoxIndex on {n:,} boxes: build {build_ms:.0f} ms, "
           f"point {point_ms:.3f} ms, small rect {rect_ms:.3f} ms")
+
+    if args.sparse_drive:
+        rows = bench_sparse_markers(snapshot_dir=args.snapshot_dir)
+        print("\nSparse marker path (10M boxes, 2600x1800 extent, 1400x800 fit)")
+        print(f"{'marks':>8} {'build ms':>9} {'payload KB':>11} "
+              f"{'paint med':>10} {'p95 ms':>8}")
+        for marks, build_ms, med, p95, nbytes in rows:
+            print(f"{marks:8,d} {build_ms:9.2f} {nbytes / 1024:11.1f} "
+                  f"{med:10.1f} {p95:8.1f}")
+
+    if args.grid_caps:
+        rows = bench_grid_caps()
+        print("\nDense highlight grid caps (10M boxes, base pixel 0.3)")
+        print(f"{'cap':>6} {'grid':>11} {'marks':>8} {'build ms':>9} {'MB':>7}")
+        for cap, width, height, _pixel, marks, ms, nbytes in rows:
+            print(f"{cap:6d} {width:5d}x{height:<5d} {marks:8,d} "
+                  f"{ms:9.0f} {nbytes / 2**20:7.1f}")
 
 
 if __name__ == "__main__":

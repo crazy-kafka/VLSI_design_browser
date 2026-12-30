@@ -36,6 +36,7 @@ linked from here.
 | [commit_02d9084_code_review.md](issues/commit_02d9084_code_review.md) | Code review of `02d9084` (instance-level layout map, labels, 10x CPU sample): 1 critical, 4 high, 4 medium, low/cleanup findings. | resolved by [commit_02d9084_code_review_fixes.md](issues/commit_02d9084_code_review_fixes.md) |
 | [commit_02d9084_code_review_fixes.md](issues/commit_02d9084_code_review_fixes.md) | Fix pass for the `02d9084` review: multi-chunk BoxIndex, overlay/layer state, anchoring, panel dedupe, index tokens, orientation, visible-class cleanup, label/UI polish. | current |
 | [issues_16_17_solution_assessment.md](issues/issues_16_17_solution_assessment.md) | Assessment of `02d9084` against GitHub issues #16/#17 and proposed 4-phase follow-up plan. | current |
+| [issues_16_17_enhancement.md](issues/issues_16_17_enhancement.md) | Enhancement pass for #16/#17: sparse highlight/selection markers, bounded dense grids, two-tier detail LOD, non-flashing navigation, target-population benchmarks. | current |
 
 Known dangling references: the flattened-power report links
 `real_design_case_fn_block_placement.md` and `../../issue_reproduce/…`, and the 09-21 log

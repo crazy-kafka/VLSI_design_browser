@@ -4,7 +4,7 @@
 - **Evaluated commit:** `02d9084` (`Add instance-level layout map, labels, and 10x CPU sample`)
 - **Date:** 2026-12-31
 - **Related docs:** [`commit_02d9084_code_review.md`](commit_02d9084_code_review.md), [`commit_02d9084_code_review_fixes.md`](commit_02d9084_code_review_fixes.md) (later uncommitted fix pass addressing the review findings), [`../gui/layout_instance_gui_plan.md`](../gui/layout_instance_gui_plan.md)
-- **Status:** open (assessment of commit `02d9084` and proposed follow-up plan; no code changes applied by this assessment)
+- **Status:** addressed by [`commit_02d9084_code_review_fixes.md`](commit_02d9084_code_review_fixes.md) and [`issues_16_17_enhancement.md`](issues_16_17_enhancement.md)
 
 ---
 
@@ -85,3 +85,16 @@ Keep the existing architecture (path-sorted arrays, `BoxIndex`, paint-only scene
 
 - GitHub issues #16 and #17 were fetched from `crazy-kafka/VLSI_design_browser` on 2026-12-31 (both open, 0 comments at the time of inspection).
 - `pytest` could not run in the sandbox (`OSError: [WinError 1114]` on `numpy` DLL initialization), so this assessment relies on the GitHub issue specs, static inspection of commit `02d9084`, and benchmark numbers recorded in [`layout_instance_gui_plan.md`](../gui/layout_instance_gui_plan.md).
+
+
+---
+
+## Resolution (2026-12-31)
+
+- The review-fix pass (`5df36db`) resolved the Phase 1 correctness/stability items and
+  most Phase 3/4 UX cleanups listed in this assessment.
+- [`issues_16_17_enhancement.md`](issues_16_17_enhancement.md) records the follow-up
+  implementation: sparse marker payloads for small highlight/selection sets, winner-id
+  coverage pooling, bounded dense highlight grids, two-tier detail LOD, non-flashing
+  in-budget navigation, the Layers physical-only note, and the target-population
+  benchmark/snapshot harness. Full suite: 1,238 passed.

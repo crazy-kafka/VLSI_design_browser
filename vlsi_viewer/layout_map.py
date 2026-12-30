@@ -12,11 +12,27 @@ SHADOW_RGB = (0xA0, 0xA8, 0xB0)   # cool grey standard cells
 SHADOW_ARGB = 0xFF000000 | (SHADOW_RGB[0] << 16) | (SHADOW_RGB[1] << 8) | SHADOW_RGB[2]
 
 
+SPARSE_MAX_BOXES = 12_000    # benchmark: 12k markers paint p95 ~14 ms
+SPARSE_MARKER_PX = 3.0       # minimum device-space footprint of a sparse mark
+SPARSE_MIN_GRID_PIXELS = 1_000_000  # tiny rasters are cheaper on the dense path
+HIGHLIGHT_MAX_SIDE = 6144    # benchmark: ~67 MB dense grid, 4 cache entries
+
+
 def shadow_grid(extent, grid_size, max_side=SHADOW_MAX_SIDE):
     """Return ``(pixel, width, height)``: 4x the heat grid, capped per side."""
     x0, y0, x1, y1 = extent
     ex, ey = x1 - x0, y1 - y0
     pixel = max(grid_size / SHADOW_OVERSAMPLE, max(ex, ey) / max_side)
+    width = max(1, int(np.ceil(ex / pixel - 1e-9)))
+    height = max(1, int(np.ceil(ey / pixel - 1e-9)))
+    return float(pixel), width, height
+
+
+def highlight_grid(extent, base_pixel, max_side=HIGHLIGHT_MAX_SIDE):
+    """Return ``(pixel, width, height)`` for the bounded dense highlight grid."""
+    x0, y0, x1, y1 = extent
+    ex, ey = x1 - x0, y1 - y0
+    pixel = max(float(base_pixel), max(ex, ey) / float(max_side))
     width = max(1, int(np.ceil(ex / pixel - 1e-9)))
     height = max(1, int(np.ceil(ey / pixel - 1e-9)))
     return float(pixel), width, height
@@ -339,19 +355,25 @@ def _pool2_max(ids):
         np.maximum(ids[0::2, 1::2], ids[1::2, 1::2]))
 
 
-def _pool2_coverage(cov, ids_next):
-    """Average coverage by 2; keep any covered block non-zero."""
-    h, w = cov.shape
+def _pool2_coverage(cov, ids, ids_next):
+    """Average only the winning layer's coverage; keep covered blocks non-zero."""
+    h, w = ids.shape
     ph, pw = h + (h & 1), w + (w & 1)
     if ph != h or pw != w:
-        padded = np.zeros((ph, pw), dtype=cov.dtype)
-        padded[:h, :w] = cov
-        cov = padded
-    s = (cov[0::2, 0::2].astype(np.uint16)
-         + cov[1::2, 0::2].astype(np.uint16)
-         + cov[0::2, 1::2].astype(np.uint16)
-         + cov[1::2, 1::2].astype(np.uint16))
-    out = np.minimum(255, (s + 2) // 4).astype(np.uint8)
+        ids_pad = np.zeros((ph, pw), dtype=ids.dtype)
+        ids_pad[:h, :w] = ids
+        cov_pad = np.zeros((ph, pw), dtype=cov.dtype)
+        cov_pad[:h, :w] = cov
+    else:
+        ids_pad, cov_pad = ids, cov
+    total = np.zeros(ids_next.shape, dtype=np.uint16)
+    for ir in (0, 1):
+        for ic in (0, 1):
+            child_ids = ids_pad[ir::2, ic::2]
+            child_cov = cov_pad[ir::2, ic::2]
+            total += np.where(child_ids == ids_next,
+                              child_cov, 0).astype(np.uint16)
+    out = np.minimum(255, (total + 2) // 4).astype(np.uint8)
     out[(ids_next > 0) & (out == 0)] = 1
     return out
 
@@ -395,15 +417,119 @@ def coverage_to_argb(packed, palette, bits=None,
     return rgb
 
 
+def _layer_selection_count(n, include, layer):
+    if len(layer) == 2:
+        selection = layer[0]
+        if isinstance(selection, slice):
+            lo = max(0, selection.start or 0)
+            hi = min(n, selection.stop if selection.stop is not None else n)
+            if hi <= lo:
+                return 0
+            if include is None:
+                return hi - lo
+            return int(np.count_nonzero(include[lo:hi]))
+        sel = np.asarray(selection)
+        if sel.dtype == bool:
+            if include is None:
+                return int(np.count_nonzero(sel))
+            return int(np.count_nonzero(sel & include))
+        sel = sel.astype(np.intp, copy=False).ravel()
+        if sel.size == 0:
+            return 0
+        sel = sel[(sel >= 0) & (sel < n)]
+        if include is None:
+            return int(np.unique(sel).size)
+        return int(np.count_nonzero(include[sel]))
+    lo = max(0, int(layer[0]))
+    hi = min(n, int(layer[1]))
+    if hi <= lo:
+        return 0
+    if include is None:
+        return hi - lo
+    return int(np.count_nonzero(include[lo:hi]))
+
+
+def _layer_indices(n, include, layer):
+    argb = np.uint32(layer[1] if len(layer) == 2 else layer[2])
+    if len(layer) == 2:
+        selection = layer[0]
+        if isinstance(selection, slice):
+            lo = max(0, selection.start or 0)
+            hi = min(n, selection.stop if selection.stop is not None else n)
+            idx = np.arange(lo, hi, dtype=np.int32)
+        else:
+            sel = np.asarray(selection)
+            if sel.dtype == bool:
+                idx = np.flatnonzero(sel).astype(np.int32)
+            else:
+                sel = sel.astype(np.intp, copy=False).ravel()
+                sel = sel[(sel >= 0) & (sel < n)]
+                idx = np.unique(sel).astype(np.int32)
+    else:
+        lo = max(0, int(layer[0]))
+        hi = min(n, int(layer[1]))
+        idx = np.arange(lo, hi, dtype=np.int32)
+    if include is not None and idx.size:
+        idx = idx[include[idx]]
+    return idx, argb
+
+
+def build_sparse_highlights(boxes, include, layers, max_boxes=SPARSE_MAX_BOXES):
+    """Compact ordered ``[(boxes, argb), ...]`` payload, or None if too dense.
+
+    Later layers win overlapping boxes, matching the raster path. ``None`` tells
+    the caller to use the coverage pyramid when the selection exceeds
+    ``max_boxes``; an empty configuration returns ``[]``.
+    """
+    n = len(boxes)
+    include_arr = None if include is None else np.asarray(include, dtype=bool)
+    total = 0
+    for layer in layers:
+        total += _layer_selection_count(n, include_arr, layer)
+        if total > int(max_boxes):
+            return None
+    if total == 0:
+        return []
+    parts = []
+    lid_parts = []
+    argbs = []
+    for layer in layers:
+        idx, argb = _layer_indices(n, include_arr, layer)
+        if idx.size == 0:
+            continue
+        lid = len(argbs)
+        argbs.append(argb)
+        parts.append(idx)
+        lid_parts.append(np.full(idx.size, lid, dtype=np.int32))
+    if not parts:
+        return []
+    all_idx = np.concatenate(parts)
+    all_lid = np.concatenate(lid_parts)
+    order = np.lexsort((all_lid, all_idx))
+    idx_sorted = all_idx[order]
+    lid_sorted = all_lid[order]
+    last = np.ones(idx_sorted.size, dtype=bool)
+    last[:-1] = idx_sorted[1:] != idx_sorted[:-1]
+    final_idx = idx_sorted[last]
+    final_lid = lid_sorted[last]
+    groups = []
+    for lid, argb in enumerate(argbs):
+        mask = final_lid == lid
+        if mask.any():
+            sub = np.ascontiguousarray(boxes[final_idx[mask]], dtype=np.float32)
+            groups.append((sub, int(argb)))
+    return groups
+
+
 def build_highlight_coverage(boxes, include, extent, pixel, width, height,
                              layers, chunk=1 << 20):
     """Return ``(levels, palette)`` for ordered highlight layers.
 
     ``levels`` is ``[(level_pixel, packed), ...]``. Each pixel packs the
-    highest-priority layer ID and the highlighted coverage fraction of its
-    block. Coarser levels average coverage instead of OR-ing presence, so a
-    sparse population does not fill whole fit-view blocks; an isolated mark
-    keeps non-zero coverage. Only one 2-byte (or 4-byte fallback for >255
+    highest-priority layer ID and that layer's highlighted coverage fraction
+    in its block. Coarser levels average only the winning layer's coverage,
+    so dense lower layers cannot saturate a sparse upper layer and an isolated
+    mark keeps non-zero coverage. Only one 2-byte (or 4-byte fallback for >255
     layers) integer per pixel per level is retained.
     """
     id_bits = 8 if len(layers) <= 255 else 16
@@ -434,8 +560,9 @@ def build_highlight_coverage(boxes, include, extent, pixel, width, height,
         levels.append((level_pixel, pack_coverage(ids, cov, id_bits)))
         if max(ids.shape) <= 1:
             break
-        ids = _pool2_max(ids)
-        cov = _pool2_coverage(cov, ids)
+        ids_next = _pool2_max(ids)
+        cov = _pool2_coverage(cov, ids, ids_next)
+        ids = ids_next
         level_pixel *= 2.0
     return levels, np.asarray(palette, dtype=np.uint32)
 

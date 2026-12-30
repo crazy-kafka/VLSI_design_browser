@@ -32,7 +32,7 @@ from .physical import PhysicalData
 from .region import selection_from_points
 from .ruler import MODES, RULER_PRESET_COLORS, SNAP_PIXELS, RulerTool
 from .ui_layout_cells import (
-    DETAIL_MIN_PX, CellDetailItem, MipOverlayItem,
+    DETAIL_MIN_PX, CellDetailItem, MarkerOverlayItem, MipOverlayItem,
 )
 
 # The Layout map is first and default in physical mode; the numeric heat maps follow.
@@ -183,6 +183,8 @@ class LayoutView(QWidget):
         self._visible_mask_cache = None
         self._visible_mask_key = None
         self._overlay_levels_present = False
+        self._overlay_mode = None
+        self._marker_overlay_present = False
         self._overlay_installed_key = None
         self._overlay_pending = False
         self._detail_suspended = False
@@ -202,17 +204,24 @@ class LayoutView(QWidget):
         self._index_worker.index_ready.connect(self._on_index_ready)
         self._overlay_item = MipOverlayItem(physical.extent, z=4.0)
         scene.addItem(self._overlay_item)
+        self._marker_overlay_item = MarkerOverlayItem(physical.extent, z=4.0)
+        scene.addItem(self._marker_overlay_item)
         self._mode = "region"
         self._instance_selection = InstanceSelection()
         self._candidates = np.empty(0, dtype=np.int32)
         self._candidate_total = 0
         self._selection_token = 0
         self._selection_levels_present = False
+        self._selection_overlay_mode = None
+        self._selection_marker_present = False
         self._selection_overlay_worker = OverlayWorker()
         self._selection_overlay_worker.overlay_ready.connect(
             self._on_selection_overlay_ready)
         self._selection_overlay_item = MipOverlayItem(physical.extent, z=28.0)
         scene.addItem(self._selection_overlay_item)
+        self._selection_marker_overlay_item = MarkerOverlayItem(
+            physical.extent, z=28.0)
+        scene.addItem(self._selection_marker_overlay_item)
         self._focus_item = None
         self._focus_path = None
         self._focus_indices = None
@@ -325,6 +334,10 @@ class LayoutView(QWidget):
             self.layers_menu.addSeparator()
             note = self.layers_menu.addAction(
                 "Fillers are dropped at import (not loaded).")
+            note.setEnabled(False)
+            note = self.layers_menu.addAction(
+                "Physical-only cells stay in Layout and Cell density; "
+                "excluded from Region metrics.")
             note.setEnabled(False)
         self.layers_btn.setMenu(self.layers_menu)
         self.labels_btn = QToolButton()
@@ -804,9 +817,21 @@ class LayoutView(QWidget):
                 frozenset(self._visible_classes))
 
     @staticmethod
-    def _overlay_payload_bytes(payload):
-        levels, palette = payload
-        return (sum(ids.nbytes for _pixel, ids in levels)
+    def _unpack_overlay_payload(payload):
+        if payload and isinstance(payload[0], str):
+            kind = payload[0]
+            if kind == "markers":
+                return "markers", list(payload[1] or []), None
+            return "mip", list(payload[1] or []), payload[2]
+        levels, palette = payload if payload else ([], [])
+        return "mip", levels, palette
+
+    @classmethod
+    def _overlay_payload_bytes(cls, payload):
+        kind, data, palette = cls._unpack_overlay_payload(payload)
+        if kind == "markers":
+            return sum(int(np.asarray(boxes).nbytes) for boxes, _argb in data)
+        return (sum(ids.nbytes for _pixel, ids in data)
                 + int(getattr(palette, "nbytes", 0)))
 
     def _remember_overlay(self, key, payload):
@@ -844,7 +869,10 @@ class LayoutView(QWidget):
 
     def _clear_highlight_overlay(self):
         self._overlay_item.clear_levels()
+        self._marker_overlay_item.clear_levels()
         self._overlay_levels_present = False
+        self._overlay_mode = None
+        self._marker_overlay_present = False
         self._overlay_installed_key = None
         self._overlay_pending = False
         self._pending_overlay_key = None
@@ -1010,15 +1038,35 @@ class LayoutView(QWidget):
         if token != self._shadow_token:
             return
         key = self._pending_overlay_key
-        levels, palette = payload if payload else ([], [])
-        if levels and self._overlay_pending and key is not None:
-            self._remember_overlay(key, (levels, palette))
-        if levels:
-            self._overlay_item.set_highlight_data(levels, palette)
-            self._overlay_levels_present = True
-        else:
+        kind, data, palette = self._unpack_overlay_payload(payload)
+        if kind == "markers":
+            groups = data
+            if groups and self._overlay_pending and key is not None:
+                self._remember_overlay(key, payload)
             self._overlay_item.clear_levels()
             self._overlay_levels_present = False
+            if groups:
+                self._marker_overlay_item.set_highlight_data(groups)
+                self._overlay_mode = "markers"
+                self._marker_overlay_present = True
+            else:
+                self._marker_overlay_item.clear_levels()
+                self._overlay_mode = None
+                self._marker_overlay_present = False
+        else:
+            levels = data
+            if levels and self._overlay_pending and key is not None:
+                self._remember_overlay(key, payload)
+            self._marker_overlay_item.clear_levels()
+            self._marker_overlay_present = False
+            if levels:
+                self._overlay_item.set_highlight_data(levels, palette)
+                self._overlay_mode = "mip"
+                self._overlay_levels_present = True
+            else:
+                self._overlay_item.clear_levels()
+                self._overlay_mode = None
+                self._overlay_levels_present = False
         self._overlay_installed_key = key
         self._overlay_pending = False
         self._pending_overlay_key = None
@@ -1040,21 +1088,40 @@ class LayoutView(QWidget):
     def _refresh_overlay_visibility(self):
         on_layout = self._kind == "layout"
         detail = self._detail_shown()
-        show = on_layout and self._overlay_levels_present and not detail
-        if show:
-            self._overlay_item.update_level(
-                self._current_scale(), self._viewport_physical_rect())
+        scale = self._current_scale()
+        view_rect = self._viewport_physical_rect()
+        show_mip = (on_layout and not detail
+                    and self._overlay_mode == "mip"
+                    and self._overlay_levels_present)
+        show_marks = (on_layout and not detail
+                      and self._overlay_mode == "markers"
+                      and self._marker_overlay_present)
+        if show_mip:
+            self._overlay_item.update_level(scale, view_rect)
             self._overlay_item.show()
         else:
             self._overlay_item.hide()
-        show_sel = (on_layout and self._mode == "instances"
-                    and self._selection_levels_present and not detail)
-        if show_sel:
-            self._selection_overlay_item.update_level(
-                self._current_scale(), self._viewport_physical_rect())
+        if show_marks:
+            self._marker_overlay_item.update_level(scale, view_rect)
+            self._marker_overlay_item.show()
+        else:
+            self._marker_overlay_item.hide()
+        show_sel_mip = (on_layout and self._mode == "instances" and not detail
+                        and self._selection_overlay_mode == "mip"
+                        and self._selection_levels_present)
+        show_sel_marks = (on_layout and self._mode == "instances" and not detail
+                          and self._selection_overlay_mode == "markers"
+                          and self._selection_marker_present)
+        if show_sel_mip:
+            self._selection_overlay_item.update_level(scale, view_rect)
             self._selection_overlay_item.show()
         else:
             self._selection_overlay_item.hide()
+        if show_sel_marks:
+            self._selection_marker_overlay_item.update_level(scale, view_rect)
+            self._selection_marker_overlay_item.show()
+        else:
+            self._selection_marker_overlay_item.hide()
 
     def _current_scale(self):
         try:
@@ -1227,13 +1294,15 @@ class LayoutView(QWidget):
     def _on_transform_changed(self, _view=None):
         if not hasattr(self, "_detail_timer"):
             return
-        if self._cells_item is not None and self._cells_item.isVisible():
-            self._cells_item.hide()
-            self._detail_suspended = True
         if self._kind == "layout":
+            if self._cells_item is not None and self._cells_item.isVisible():
+                # Keep vector detail up while the view stays within budget;
+                # fall back to the raster only when the frame would be too heavy.
+                if not self._detail_allowed():
+                    self._detail_suspended = True
+                    self._cells_item.hide()
             self._sync_base_visibility()
-            if self._overlay_levels_present or self._selection_levels_present:
-                self._refresh_overlay_visibility()
+            self._refresh_overlay_visibility()
             self._refresh_labels()
         self._detail_timer.start()
 
@@ -1488,15 +1557,17 @@ class LayoutView(QWidget):
             if self._cells_item.isVisible():
                 self._cells_item.update()
         self._selection_token += 1
+        self._selection_overlay_item.clear_levels()
+        self._selection_marker_overlay_item.clear_levels()
+        self._selection_levels_present = False
+        self._selection_overlay_mode = None
+        self._selection_marker_present = False
         if active and sel.size:
-            self._selection_overlay_item.clear_levels()
             self._selection_overlay_worker.request(
                 self._physical, self._visible_box_mask(),
                 [(sel, _INSTANCE_ARGB)], self._selection_token)
         else:
             self._selection_overlay_worker.invalidate()
-            self._selection_overlay_item.clear_levels()
-        self._selection_levels_present = False
         self._update_selection_macro_item(active, sel)
         self._refresh_overlay_visibility()
 
@@ -1525,13 +1596,26 @@ class LayoutView(QWidget):
     def _on_selection_overlay_ready(self, token, payload):
         if token != self._selection_token:
             return
-        levels, palette = payload if payload else ([], [])
-        if levels and self._mode == "instances" and self._kind == "layout":
-            self._selection_overlay_item.set_highlight_data(levels, palette)
+        kind, data, palette = self._unpack_overlay_payload(payload)
+        active = self._mode == "instances" and self._kind == "layout"
+        if active and kind == "markers" and data:
+            self._selection_overlay_item.clear_levels()
+            self._selection_levels_present = False
+            self._selection_marker_overlay_item.set_highlight_data(data)
+            self._selection_overlay_mode = "markers"
+            self._selection_marker_present = True
+        elif active and kind == "mip" and data:
+            self._selection_marker_overlay_item.clear_levels()
+            self._selection_marker_present = False
+            self._selection_overlay_item.set_highlight_data(data, palette)
+            self._selection_overlay_mode = "mip"
             self._selection_levels_present = True
         else:
             self._selection_overlay_item.clear_levels()
+            self._selection_marker_overlay_item.clear_levels()
+            self._selection_overlay_mode = None
             self._selection_levels_present = False
+            self._selection_marker_present = False
         self._refresh_overlay_visibility()
 
     def clear_instance_selection(self):

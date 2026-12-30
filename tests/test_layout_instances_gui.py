@@ -182,11 +182,11 @@ def test_selection_and_highlight_survive_zoom_and_navigation(app, tmp_path):
     assert view._cells_item._highlight_layers
     assert not view._overlay_item.isVisible()
 
-    # Navigating suspends vector detail; the raster returns as fallback and
-    # the selection state is unchanged.
+    # An in-budget pan keeps vector detail visible (no raster/vector flash);
+    # selection state is unchanged.
     view._view.translate(1.0, 1.0)
-    assert not view._detail_shown()
-    assert view._pix_item.isVisible()
+    assert view._detail_shown()
+    assert not view._pix_item.isVisible()
     assert view._instance_selection.indices.tolist() == [0]
     view._finish_navigation()
     assert view._detail_shown()
@@ -201,6 +201,38 @@ def test_selection_and_highlight_survive_zoom_and_navigation(app, tmp_path):
     assert view._pix_item.isVisible()
     assert view._instance_selection.indices.tolist() == [0]
     assert _wait_until(app, lambda: view._selection_overlay_item.isVisible())
+
+
+def test_detail_lod_starts_at_mid_zoom_pixels_and_is_clickable(app, tmp_path):
+    view = _view(tmp_path)
+    view.set_selection_mode("instances")
+    # 2 um cells at 5 px/um -> 10 px/cell: mid-zoom, below the old 18 px gate.
+    view._view.setRange(view._scene_rect_for((0, 0, 100, 100)), padding=0)
+    view._finish_navigation()
+    assert view._detail_shown()
+    view._view.last_modifiers = Qt.NoModifier
+    view._on_select_pos(view._view.mapFromScene(QPointF(1, 20 - 1)))
+    assert view._instance_selection.indices.tolist() == [0]
+
+
+def test_over_budget_transform_falls_back_to_raster_immediately(app, tmp_path):
+    view = _view(tmp_path)
+    view._detail_timer.stop()
+    view._cells_item._max_cells = 2
+    _zoom_to(view, (0, 0, 8, 8))            # a and b: at budget
+    assert view._detail_shown()
+    view._view.setRange(view._scene_rect_for((0, 0, 20, 20)), padding=0)
+    assert not view._detail_shown()        # 3 cells now exceeds budget
+    assert view._pix_item.isVisible()
+    view._finish_navigation()
+    assert not view._detail_shown()
+
+
+def test_layers_menu_explains_physical_only_cells(app, tmp_path):
+    view = _view(tmp_path)
+    texts = [a.text() for a in view.layers_menu.actions()]
+    assert any("Physical-only" in text and "Region" in text for text in texts)
+    assert any("Fillers are dropped" in text for text in texts)
 
 
 def test_hiding_macros_hides_highlighted_macro_overlays(app, tmp_path):
@@ -573,13 +605,13 @@ def _label_view(tmp_path):
     from vlsi_viewer.ui_layout import LayoutView
 
     cells = tmp_path / "label_cells.json"
-    cells.write_text(json.dumps({"C1": {"area": 25, "size_x": 5, "size_y": 5}}))
+    cells.write_text(json.dumps({"C1": {"area": 1, "size_x": 1, "size_y": 1}}))
     instances = {}
     for r in range(4):
         for c in range(4):
             instances[f"core_0/lsu/a_{r * 4 + c}"] = {
-                "cell_name": "C1", "location_x": 20 + c * 5,
-                "location_y": 20 + r * 5}
+                "cell_name": "C1", "location_x": 20 + c * 7,
+                "location_y": 20 + r * 7}
             instances[f"core_0/ifu/b_{r * 4 + c}"] = {
                 "cell_name": "C1", "location_x": 100 + c * 12,
                 "location_y": 100 + r * 12}
@@ -717,7 +749,7 @@ def test_hard_macros_can_be_hovered_and_selected_in_overview(app, tmp_path):
     view = _view(tmp_path)
     view.set_selection_mode("instances")
     # Zoom out to a rough view where no individual cells are drawn.
-    view._view.setRange(QRectF(-20, -20, 80, 80), padding=0)
+    view._view.setRange(QRectF(-50, -50, 200, 200), padding=0)
     view._finish_navigation()
     assert not view._detail_shown()
 

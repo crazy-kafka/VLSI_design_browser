@@ -316,22 +316,39 @@ class _OverlayJob(QRunnable):
     def run(self):
         if not self._owner.is_current(self._token):
             return
-        from .layout_map import build_highlight_coverage
+        from .layout_map import (
+            SPARSE_MAX_BOXES, SPARSE_MIN_GRID_PIXELS, build_highlight_coverage,
+            build_sparse_highlights, highlight_grid,
+        )
         try:
-            mask = self._physical._layout_mask
             if self._layers:
-                levels, palette = build_highlight_coverage(
-                    self._physical._geom, self._include,
-                    self._physical.extent, self._physical._layout_pixel,
-                    mask.shape[1], mask.shape[0], self._layers)
+                base_pixel = getattr(self._physical, "_layout_pixel", None)
+                if base_pixel is None:
+                    base_pixel = float(
+                        getattr(self._physical, "grid_size", 1.0)) / 10.0
+                pixel, width, height = highlight_grid(
+                    self._physical.extent, base_pixel)
+                sparse = None
+                if width * height > SPARSE_MIN_GRID_PIXELS:
+                    sparse = build_sparse_highlights(
+                        self._physical._geom, self._include, self._layers,
+                        max_boxes=SPARSE_MAX_BOXES)
+                if sparse is not None:
+                    payload = ("markers", sparse)
+                else:
+                    levels, palette = build_highlight_coverage(
+                        self._physical._geom, self._include,
+                        self._physical.extent, pixel, width, height,
+                        self._layers)
+                    payload = ("mip", levels, palette)
             else:
-                levels, palette = [], []
+                payload = ("mip", [], [])
         except Exception:
-            levels, palette = [], []
+            payload = ("mip", [], [])
         try:
             if not self._owner.is_current(self._token):
                 return
-            self._owner.overlay_ready.emit(self._token, (levels, palette))
+            self._owner.overlay_ready.emit(self._token, payload)
         except RuntimeError:
             pass
 
