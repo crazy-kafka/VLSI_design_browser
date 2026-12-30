@@ -211,8 +211,17 @@ def bench_index(n_boxes):
     index = BoxIndex(geom, extent, 3.0)
     build_ms = (time.perf_counter() - t0) * 1000.0
     cx, cy = float(geom[n_boxes // 2, 0] + 1.0), float(geom[n_boxes // 2, 1] + 0.5)
-    point_ms = _stats(lambda: index.point(cx, cy), repeats=25)[0]
     rx0, ry0 = float(geom[n_boxes // 2, 0]), float(geom[n_boxes // 2, 1])
+    for got, want in (
+            (index.point(cx, cy),
+             np.flatnonzero((geom[:, 0] <= cx) & (cx <= geom[:, 2])
+                            & (geom[:, 1] <= cy) & (cy <= geom[:, 3]))),
+            (index.rect(rx0, ry0, rx0 + 20.0, ry0 + 20.0),
+             np.flatnonzero((geom[:, 0] < rx0 + 20.0) & (geom[:, 2] > rx0)
+                            & (geom[:, 1] < ry0 + 20.0) & (geom[:, 3] > ry0)))):
+        if not np.array_equal(got, np.sort(want.astype(np.int32))):
+            raise AssertionError("BoxIndex query does not match brute force")
+    point_ms = _stats(lambda: index.point(cx, cy), repeats=25)[0]
     rect_ms = _stats(lambda: index.rect(rx0, ry0, rx0 + 20.0, ry0 + 20.0),
                      repeats=25)[0]
     return n_boxes, build_ms, point_ms, rect_ms

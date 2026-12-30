@@ -9,9 +9,7 @@ from PyQt5.QtWidgets import (
 )
 
 from . import theme
-from .instances import (
-    CLASS_MACRO, CLASS_PHYSICAL, CLASS_STANDARD, class_masks, placed_instance,
-)
+from .instances import placed_instance
 
 _LIST_CAP = 2000
 
@@ -146,27 +144,45 @@ class InstanceInspector(QWidget):
 
     def _set_buttons(self, enabled):
         self.zoom_btn.setEnabled(enabled)
-        self.copy_btn.setEnabled(enabled)
         self.clear_btn.setEnabled(enabled)
+        self._sync_copy_button()
+
+    def _sync_copy_button(self, *_args):
+        if self._mode == "idle":
+            self.copy_btn.setEnabled(False)
+            return
+        if self._indices.size == 1:
+            self.copy_btn.setEnabled(True)
+            return
+        model = self.table.model()
+        selection = self.table.selectionModel()
+        self.copy_btn.setEnabled(
+            bool(self._indices.size and isinstance(model, _InstanceModel)
+                 and selection is not None and selection.selectedRows()))
 
     def _breakdown(self, indices):
-        masks = class_masks(self._physical)
+        physical = self._physical
+        indices = np.asarray(indices, dtype=np.int32)
+        macro = np.asarray(physical._is_macro, dtype=bool)[indices]
+        phys_only = (np.asarray(physical._is_phys_only, dtype=bool)[indices]
+                     & ~macro)
+        standard = ~(macro | phys_only)
         parts = []
-        for key, label in ((CLASS_STANDARD, "standard"),
-                           (CLASS_PHYSICAL, "physical"),
-                           (CLASS_MACRO, "macro")):
-            n = int(np.count_nonzero(masks[key][indices]))
+        for label, mask in (("standard", standard),
+                            ("physical", phys_only),
+                            ("macro", macro)):
+            n = int(np.count_nonzero(mask))
             if n:
                 parts.append(f"{label} {n:,}")
         masters = Counter()
-        attrs = self._physical._cell_attrs
+        attrs = physical._cell_attrs
         if attrs is not None and "cell_name" in attrs and len(indices):
-            codes = self._physical._cell_codes[indices]
-            names = attrs["cell_name"][codes]
-            uniq, counts = np.unique(names, return_counts=True)
+            codes = physical._cell_codes[indices]
+            uniq, counts = np.unique(codes, return_counts=True)
             order = np.argsort(counts)[::-1][:5]
+            names = attrs["cell_name"]
             for k in order:
-                masters[str(uniq[k])] = int(counts[k])
+                masters[str(names[int(uniq[k])])] = int(counts[k])
         return parts, masters
 
     def show_selection(self, selection):
@@ -196,6 +212,9 @@ class InstanceInspector(QWidget):
             if masters:
                 lines.append("Masters: " + ", ".join(
                     f"{name} ×{n:,}" for name, n in masters.items()))
+            if indices.size > _LIST_CAP:
+                lines.append(
+                    f"Showing first {_LIST_CAP:,} of {indices.size:,} instances.")
             self.details.setText("\n".join(lines))
             self._set_table(indices)
         self._set_buttons(True)
@@ -213,8 +232,11 @@ class InstanceInspector(QWidget):
         self.summary.setText(
             f"{count:,} instance{'' if count == 1 else 's'} here — "
             "zoom in to select precisely")
-        self.details.setText(
-            "The target is ambiguous at this zoom. Pick a candidate or zoom in.")
+        details = ["The target is ambiguous at this zoom. Pick a candidate or zoom in."]
+        shown = min(int(indices.size), _LIST_CAP)
+        if count > shown:
+            details.append(f"Showing first {shown:,} of {count:,} candidates.")
+        self.details.setText("\n".join(details))
         self.details.show()
         self._set_table(indices)
         self.table.show()
@@ -235,7 +257,10 @@ class InstanceInspector(QWidget):
     def _set_table(self, indices):
         model = _InstanceModel(self._physical, indices, self.table)
         self.table.setModel(model)
+        self.table.selectionModel().selectionChanged.connect(
+            self._sync_copy_button)
         self.table.resizeColumnsToContents()
+        self._sync_copy_button()
 
     @staticmethod
     def _single_text(info):
@@ -267,13 +292,16 @@ class InstanceInspector(QWidget):
             QApplication.clipboard().setText(
                 str(self._physical._leaf_paths[int(self._indices[0])]))
         elif self._indices.size:
-            rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
+            selection = self.table.selectionModel()
+            rows = (sorted({i.row() for i in selection.selectedRows()})
+                    if selection is not None else [])
             model = self.table.model()
             paths = []
-            for row in rows:
-                idx = model.index_of_row(row)
-                if idx is not None:
-                    paths.append(str(self._physical._leaf_paths[idx]))
+            if isinstance(model, _InstanceModel):
+                for row in rows:
+                    idx = model.index_of_row(row)
+                    if idx is not None:
+                        paths.append(str(self._physical._leaf_paths[idx]))
             if paths:
                 QApplication.clipboard().setText("\n".join(paths))
 

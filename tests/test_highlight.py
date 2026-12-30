@@ -351,6 +351,69 @@ def test_panel_dehighlight_all_clears_rows_and_unchecks_groups(app):
     assert len(changed) == 1 and len(groups) == 1
 
 
+def test_panel_checked_group_predicate_edit_emits_with_same_name_and_colour(app):
+    from vlsi_viewer import instance_groups as ig
+
+    panel = HighlightPanel("TOP")
+    definitions = _groups()
+    panel.set_group_defs(definitions)
+    panel._group_rows[0].check.setChecked(True)
+    emitted = []
+    panel.groups_changed.connect(emitted.append)
+
+    changed = ig.InstanceGroupDef("B/I", ({"is_buffer": True},))
+    panel.set_group_defs([changed, definitions[1]])
+    assert len(emitted) == 1
+    assert list(emitted[-1]) == ["B/I"]
+
+
+def test_panel_silent_setters_keep_dedupe_baseline_for_later_edits(app):
+    panel = HighlightPanel("TOP")
+    emitted = []
+    panel.changed.connect(emitted.append)
+    panel.highlight_path("UNIT2", QColor("red"))
+    assert len(emitted) == 1
+    panel.set_highlights({})
+    assert len(emitted) == 1                # silent setter
+    panel.highlight_path("UNIT2", QColor("red"))
+    assert len(emitted) == 2
+
+    panel.set_group_defs(_groups())
+    panel._group_rows[0].check.setChecked(True)
+    groups = []
+    panel.groups_changed.connect(groups.append)
+    panel.set_group_highlights({})
+    assert panel._group_rows[0].check.isChecked() is False
+    panel._group_rows[0].check.setChecked(True)
+    assert len(groups) >= 1                 # emitted even though same as pre-setter
+
+
+def test_panel_load_from_still_emits_changed_mappings(app, tmp_path):
+    panel = HighlightPanel("TOP")
+    panel.set_group_defs(_groups())
+    path = tmp_path / "load_signals.json"
+    path.write_text(json.dumps({
+        "hierarchies": {"UNIT2": "#ff0000"},
+        "instance_groups": {"B/I": "#00ff00"},
+    }))
+    changed, groups = [], []
+    panel.changed.connect(changed.append)
+    panel.groups_changed.connect(groups.append)
+    panel.load_from(path)
+    assert changed and "TOP/UNIT2" in changed[-1]
+    assert groups and "B/I" in groups[-1]
+
+
+def test_panel_pick_row_color_same_colour_is_a_noop(app):
+    panel = HighlightPanel("TOP")
+    row = panel.add_row("UNIT2", QColor("red"))
+    emitted = []
+    panel.changed.connect(emitted.append)
+    panel._color_picker = lambda initial: QColor("red")
+    panel._pick_row_color(row)
+    assert emitted == []
+
+
 def test_panel_status_label_tracks_highlight_progress(app):
     panel = HighlightPanel("TOP")
     assert panel.status_label.text() == ""

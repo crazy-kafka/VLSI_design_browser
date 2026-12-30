@@ -758,7 +758,7 @@ def build_physical(block_paths, cell_path, grid_size: float = 3.0,
             _codes.append(code_of[cell])
             _orients.append(
                 ORIENT_CODE[compose_orientation(frame_orient, orient)]
-                if raw_orient else ORIENT_UNKNOWN)
+                if raw_orient or frame_orient != "N" else ORIENT_UNKNOWN)
         visiting.discard(name)
 
     # Every phase below announces itself before it runs: on a chip-level design the walk and the

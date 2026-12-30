@@ -203,6 +203,165 @@ def test_selection_and_highlight_survive_zoom_and_navigation(app, tmp_path):
     assert _wait_until(app, lambda: view._selection_overlay_item.isVisible())
 
 
+def test_hiding_macros_hides_highlighted_macro_overlays(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    view = _view(tmp_path)
+    view._detail_timer.stop()
+    view.set_highlights([("TOP/m", QColor("#ff0000"))])
+    assert view._highlight_macro_items
+    assert all(item.isVisible() for item in view._highlight_macro_items)
+
+    view.set_visible_classes({"standard"})
+    assert view._highlight_macro_items
+    assert not any(item.isVisible() for item in view._highlight_macro_items)
+
+    # Editing the highlight while macros are hidden must not reveal the overlay.
+    view.set_highlights([("TOP/m", QColor("#00ff00"))])
+    assert view._highlight_macro_items
+    assert not any(item.isVisible() for item in view._highlight_macro_items)
+
+    view.set_visible_classes({"standard", "physical", "macro"})
+    assert all(item.isVisible() for item in view._highlight_macro_items)
+
+
+def test_stale_index_callback_is_ignored(app, tmp_path):
+    from vlsi_viewer.instances import BoxIndex
+    view = _view(tmp_path)
+    view._detail_timer.stop()
+    data = view._physical
+    stale = object()
+    view._detail_index_token = 7
+    view._on_index_ready(6, stale)
+    assert view._cells_item._index is not stale
+    assert getattr(data, "_box_index", None) is not stale
+
+    real = BoxIndex(data._geom, data.extent, data.grid_size)
+    view._on_index_ready(7, real)
+    assert view._cells_item._index is real
+    assert data._box_index is real
+
+
+def test_index_job_does_not_cache_a_result_after_token_invalidation(monkeypatch):
+    import numpy as np
+    from vlsi_viewer import instances as instances_mod
+    from vlsi_viewer.model import _IndexJob
+
+    class Signal:
+        def __init__(self):
+            self.calls = []
+
+        def emit(self, *args):
+            self.calls.append(args)
+
+    class Owner:
+        def __init__(self):
+            self.current = True
+            self.index_ready = Signal()
+
+        def is_current(self, _token):
+            return self.current
+
+    class Physical:
+        _geom = np.zeros((1, 4), dtype=np.float32)
+        extent = (0.0, 0.0, 1.0, 1.0)
+        grid_size = 1.0
+        _box_index = None
+
+    owner = Owner()
+    physical = Physical()
+    sentinel = object()
+
+    def fake_box(*_args, **_kwargs):
+        owner.current = False
+        return sentinel
+
+    monkeypatch.setattr(instances_mod, "BoxIndex", fake_box)
+    _IndexJob(physical, 1, owner).run()
+    assert physical._box_index is None
+    assert owner.index_ready.calls == []
+
+
+def test_hiding_a_layer_prunes_and_clears_stale_candidates(app, tmp_path):
+    import numpy as np
+    view = _view(tmp_path)
+    view.set_selection_mode("instances")
+    seen = []
+    view.instance_candidates_changed.connect(seen.append)
+    view._candidates = np.array([0, 2], dtype=np.int32)
+    view._candidate_total = 2
+
+    view.set_visible_classes({"standard"})
+    assert view._candidates.tolist() == [0]
+    assert seen and seen[-1] is not None and seen[-1].tolist() == [0]
+
+    seen.clear()
+    view.set_visible_classes({"macro"})
+    assert view._candidates.size == 0
+    assert seen and seen[-1] is None
+
+
+def test_hiding_a_layer_clears_stale_focus_and_located_selection(app, tmp_path):
+    view = _view(tmp_path)
+    view._detail_timer.stop()
+    assert view.locate_instance_text("TOP/m") == 1
+    assert view._instance_selection.indices.tolist() == [2]
+    assert view._focus_item is not None
+    view.set_visible_classes({"standard"})
+    assert view._instance_selection.indices.size == 0
+    assert view._focus_item is None
+
+
+def test_hiding_a_layer_clears_focus_for_a_hidden_hierarchy(app, tmp_path):
+    view = _view(tmp_path)
+    view._detail_timer.stop()
+    assert view.locate_path("TOP/m")
+    assert view._focus_item is not None
+    view.set_visible_classes({"standard"})
+    assert view._focus_item is None
+
+    view.set_visible_classes({"standard", "physical", "macro"})
+    assert view.locate_path("TOP")
+    view.set_visible_classes({"standard"})     # TOP still has visible cells
+    assert view._focus_item is not None
+
+
+def test_visibility_change_only_emits_selection_when_indices_change(app, tmp_path):
+    view = _view(tmp_path)
+    view.set_selection_mode("instances")
+    view.select_instance_indices([0], "replace")
+    emitted = []
+    view.instance_selection_changed.connect(emitted.append)
+
+    view.set_visible_classes({"standard"})     # macro hidden; std selected remains
+    assert emitted == []
+    view.set_visible_classes({"macro"})        # selected std is hidden
+    assert len(emitted) == 1 and len(emitted[0]) == 0
+
+    # Region mode never emits instance-selection updates for layer toggles.
+    view.set_selection_mode("region")
+    view._instance_selection.replace([0])
+    emitted.clear()
+    view.set_visible_classes({"standard"})
+    assert emitted == []
+
+
+def test_toggling_a_non_macro_layer_does_not_rebuild_highlight_macro_items(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    view = _view(tmp_path)
+    view._detail_timer.stop()
+    view.set_highlights([("TOP/m", QColor("#ff0000"))])
+    items = list(view._highlight_macro_items)
+    assert items
+
+    view.set_visible_classes({"standard", "physical"})
+    assert view._highlight_macro_items == items
+    assert not any(item.isVisible() for item in items)
+
+    view.set_visible_classes({"standard", "physical", "macro"})
+    assert view._highlight_macro_items == items
+    assert all(item.isVisible() for item in items)
+
+
 def test_hiding_a_layer_drops_hidden_instances_from_selection(app, tmp_path):
     view = _view(tmp_path)
     view.set_selection_mode("instances")
@@ -300,6 +459,86 @@ def test_mainwindow_inspector_follows_selection_and_lookup(app, tmp_path):
         w.close()
 
 
+def test_inspector_breakdown_uses_codes_and_selected_class_arrays(app, tmp_path,
+                                                                  monkeypatch):
+    import numpy as np
+    import vlsi_viewer.ui_instance as ui_instance
+    from vlsi_viewer.instances import InstanceSelection
+    from vlsi_viewer.ui_instance import InstanceInspector
+
+    panel = InstanceInspector(_physical(tmp_path))
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("full class mask allocation was used")
+
+    monkeypatch.setattr(ui_instance, "class_masks", fail, raising=False)
+    parts, masters = panel._breakdown(
+        InstanceSelection([0, 1, 2]).indices)
+    assert parts == ["standard 2", "macro 1"]
+    assert dict(masters) == {"C1": 2, "M1": 1}
+
+
+def test_inspector_reports_truncated_rows_and_copy_button_state(app, tmp_path,
+                                                               monkeypatch):
+    import vlsi_viewer.ui_instance as ui_instance
+    from vlsi_viewer.instances import InstanceSelection
+    from vlsi_viewer.ui_instance import InstanceInspector
+
+    monkeypatch.setattr(ui_instance, "_LIST_CAP", 1)
+    panel = InstanceInspector(_physical(tmp_path))
+    panel.show_selection(InstanceSelection([0, 1]))
+    assert panel.table.model().rowCount() == 1
+    assert "Showing first 1 of 2" in panel.details.text()
+    assert not panel.copy_btn.isEnabled()
+    panel.table.selectRow(0)
+    assert panel.copy_btn.isEnabled()
+
+    # A single selection needs no table row selected and can copy immediately.
+    panel.show_selection(InstanceSelection([0]))
+    assert panel.copy_btn.isEnabled()
+
+
+def _prefix_physical(tmp_path):
+    from vlsi_viewer.physical import build_physical
+    cells = tmp_path / "prefix_cells.json"
+    cells.write_text(json.dumps({
+        "C1": {"area": 4, "size_x": 2, "size_y": 2},
+        "M1": {"area": 16, "size_x": 4, "size_y": 4, "is_macro": True},
+    }))
+    top = tmp_path / "prefix_top.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [(0, 0), (20, 20)],
+        "instances": {
+            "grp/0": {"cell_name": "M1", "location_x": 0, "location_y": 0},
+            "grp/1": {"cell_name": "M1", "location_x": 4, "location_y": 0},
+            "grp/2": {"cell_name": "M1", "location_x": 8, "location_y": 0},
+            "grp/9": {"cell_name": "C1", "location_x": 12, "location_y": 0},
+        },
+    }))
+    return build_physical([str(top)], str(cells), grid_size=4.0)
+
+
+def test_locate_instance_filters_hidden_matches_before_limit(app, tmp_path):
+    from vlsi_viewer.ui_layout import LayoutView
+    view = LayoutView(_prefix_physical(tmp_path))
+    view.resize(500, 500)
+    view.show()
+    QApplication.processEvents()
+    view._detail_timer.stop()
+    view.set_visible_classes({"standard"})
+    msgs = []
+    view.status_message.connect(msgs.append)
+
+    assert view.locate_instance_text("TOP/grp", limit=2) == 4
+    assert view._instance_selection.indices.tolist() == [3]
+    assert not any("hidden" in msg for msg in msgs)
+
+    view.set_visible_classes(set())
+    msgs.clear()
+    assert view.locate_instance_text("TOP/grp", limit=2) == 0
+    assert any("hidden" in msg for msg in msgs)
+
+
 def test_tree_menu_and_search_can_locate_a_hierarchy(app, design):
     from vlsi_viewer.model import view_for_single
     from vlsi_viewer.ui_search import SearchDialog
@@ -322,8 +561,10 @@ def test_tree_menu_and_search_can_locate_a_hierarchy(app, design):
     table.selectRow(0)
     emitted = []
     dlg.locate_requested.connect(lambda p, v: emitted.append((p, v)))
+    from PyQt5.QtWidgets import QDialog
     dlg._locate_selected()
     assert emitted == [(table.item(0, 0).data(Qt.UserRole), "v1")]
+    assert dlg.result() == QDialog.Accepted
 
 
 def _label_view(tmp_path):
@@ -408,6 +649,57 @@ def test_module_labels_follow_size_toggle_and_detail_zoom(app, tmp_path):
     view._fit()
     view._finish_navigation()
     assert set(overlay.label_paths) == {"TOP/core_0/lsu", "TOP/core_0/ifu"}
+
+
+def test_module_label_widgets_are_reused_across_refreshes(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    view = _label_view(tmp_path)
+    view._fit()
+    view._finish_navigation()
+    view.set_highlights([
+        ("TOP/core_0/lsu", QColor("#e6194b")),
+        ("TOP/core_0/ifu", QColor("#4363d8")),
+    ])
+    overlay = view._label_overlay
+    before = {path: label for path, label in zip(overlay.label_paths,
+                                                  overlay.labels)}
+    assert len(before) == 2
+
+    # Pan/zoom refreshes the labels but must reuse the existing widgets.
+    view._view.scale(1.05, 1.05)
+    QApplication.processEvents()
+    view._finish_navigation()
+    after = {path: label for path, label in zip(overlay.label_paths,
+                                                overlay.labels)}
+    assert set(after) == set(before)
+    assert all(after[path] is before[path] for path in before)
+    assert all(not label.isHidden() for label in overlay.labels)
+
+    # Dropping a highlight removes its widget; the survivor is still reused.
+    view.set_highlights([("TOP/core_0/ifu", QColor("#4363d8"))])
+    assert set(overlay.label_paths) == {"TOP/core_0/ifu"}
+    survivor = overlay.labels[overlay.label_paths.index("TOP/core_0/ifu")]
+    assert survivor is before["TOP/core_0/ifu"]
+
+
+def test_label_geometry_cache_reuses_visible_class_scan(app, tmp_path,
+                                                        monkeypatch):
+    from PyQt5.QtGui import QColor
+    view = _label_view(tmp_path)
+    view._fit()
+    view._finish_navigation()
+    view.set_highlights([
+        ("TOP/core_0/lsu", QColor("#e6194b")),
+        ("TOP/core_0/ifu", QColor("#4363d8")),
+    ])
+    assert view._label_geom_cache
+
+    def fail():
+        raise AssertionError("label geometry rescanned cached visible layers")
+
+    monkeypatch.setattr(view, "_visible_box_mask", fail)
+    view._refresh_label_bboxes()
+    assert set(view._label_bboxes) == {"TOP/core_0/lsu", "TOP/core_0/ifu"}
 
 
 def test_group_highlights_do_not_get_module_labels(app, tmp_path):

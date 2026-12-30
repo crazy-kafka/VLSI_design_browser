@@ -33,6 +33,9 @@ linked from here.
 | [issue.tech_layer_detect.md](issues/issue.tech_layer_detect.md) | Region layers misclassified as routing; wrong W/S/P for several layers. | superseded by [tech_lef_layer_extraction.md](eda/tech_lef_layer_extraction.md) |
 | [thread_error.md](issues/thread_error.md) | `--jobs 8` aborts on `_thread.lock` pickling. | superseded by [pooled_cancel.md](performance/pooled_cancel.md) |
 | [real_design_case_power_json_flattened_block.md](issues/real_design_case_power_json_flattened_block.md) | Flattened component names leave both `gpu_sp_top` placements without power. | superseded by [power_fill_flattened_components.md](eda/power_fill_flattened_components.md) |
+| [commit_02d9084_code_review.md](issues/commit_02d9084_code_review.md) | Code review of `02d9084` (instance-level layout map, labels, 10x CPU sample): 1 critical, 4 high, 4 medium, low/cleanup findings. | resolved by [commit_02d9084_code_review_fixes.md](issues/commit_02d9084_code_review_fixes.md) |
+| [commit_02d9084_code_review_fixes.md](issues/commit_02d9084_code_review_fixes.md) | Fix pass for the `02d9084` review: multi-chunk BoxIndex, overlay/layer state, anchoring, panel dedupe, index tokens, orientation, visible-class cleanup, label/UI polish. | current |
+| [issues_16_17_solution_assessment.md](issues/issues_16_17_solution_assessment.md) | Assessment of `02d9084` against GitHub issues #16/#17 and proposed 4-phase follow-up plan. | current |
 
 Known dangling references: the flattened-power report links
 `real_design_case_fn_block_placement.md` and `../../issue_reproduce/…`, and the 09-21 log

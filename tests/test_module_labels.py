@@ -56,3 +56,13 @@ def test_colliding_labels_are_retried_then_suppressed_not_ambiguous():
     # A budget that fits the unique suffix keeps both distinct.
     labels = module_labels(paths, max_chars=8)
     assert labels[paths[0]] != labels[paths[1]]
+
+
+def test_mixed_depth_collision_does_not_leave_the_survivor_ambiguous():
+    paths = ["TOP/a/foo", "TOP/b/c/foo"]
+    # At three characters both only fit the leaf; suppressing the shallower
+    # path must not let the deeper one keep that same colliding label.
+    assert module_labels(paths, max_chars=3) == {}
+    # With room for the parent segment both grow to distinct labels.
+    labels = module_labels(paths, max_chars=6)
+    assert labels == {paths[0]: "a/foo", paths[1]: "c/foo"}

@@ -323,7 +323,10 @@ class HighlightPanel(QWidget):
         color = self.pick_color(row.color)
         if color is None or not color.isValid():
             return
+        color = QColor(color)
         color.setAlpha(255)
+        if color.rgba() == row.color.rgba():
+            return                    # same colour: no highlight change
         row.color = QColor(color)
         row.swatch.setIcon(_swatch_icon(color))
         row.swatch.setToolTip(color.name())
@@ -358,6 +361,7 @@ class HighlightPanel(QWidget):
                     self._new_row(canonical, color)
         finally:
             self._syncing = False
+        self._last_emitted_key = self._highlight_key(self.highlights())
 
     def highlight_path(self, path, color):
         """Set one path's colour, updating existing rows instead of duplicating."""
@@ -488,6 +492,7 @@ class HighlightPanel(QWidget):
                     row.check.setChecked(False)
         finally:
             self._group_syncing = False
+        self._last_groups_key = self._groups_key(self.group_highlights())
 
     def _pick_group_color(self, row):
         color = self.pick_color(row.color)
@@ -503,7 +508,12 @@ class HighlightPanel(QWidget):
         self._commit_groups()
 
     def _groups_key(self, mapping):
-        return tuple((name, QColor(color).rgba())
+        matches = {
+            row.group.name: json.dumps(
+                list(row.group.match), sort_keys=True, separators=(",", ":"))
+            for row in self._group_rows
+        }
+        return tuple((name, matches.get(name, ""), QColor(color).rgba())
                      for name, color in mapping.items())
 
     def _commit_groups(self):
@@ -519,8 +529,14 @@ class HighlightPanel(QWidget):
     # -- config files ------------------------------------------------------
     def load_from(self, path):
         mapping, groups = read_highlight_document(path, self._top_name)
+        previous_highlights = self._last_emitted_key
+        previous_groups = self._last_groups_key
         self.set_highlights(mapping)
         self.set_group_highlights(groups)
+        # The silent setters updated the dedupe baseline; restore the previous one
+        # so loading still announces mappings that actually changed.
+        self._last_emitted_key = previous_highlights
+        self._last_groups_key = previous_groups
         self._commit()
         self._commit_groups()
         return mapping

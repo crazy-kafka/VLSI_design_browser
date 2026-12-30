@@ -379,7 +379,6 @@ class _IndexJob(QRunnable):
         try:
             index = BoxIndex(self._physical._geom, self._physical.extent,
                              self._physical.grid_size)
-            self._physical._box_index = index
         except Exception:
             return
         try:

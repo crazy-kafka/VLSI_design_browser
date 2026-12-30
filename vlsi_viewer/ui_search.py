@@ -78,6 +78,7 @@ class SearchDialog(QDialog):
                 item = table.item(rows[0], 0)
                 if item is not None:
                     self.locate_requested.emit(item.data(Qt.UserRole), version)
+                    self.accept()
                 return
 
     def _panel(self, title, view, pattern, mode, version):

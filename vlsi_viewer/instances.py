@@ -113,16 +113,18 @@ def placed_instance(physical, index):
                           (x0, y0, x1, y1), orient)
 
 
-def find_instances(physical, text, limit=256):
+def find_instances(physical, text, limit=256, mask=None):
     """Exact or prefix lookup over the path-sorted leaf paths.
 
     Returns ``(indices, total)``. An exact path wins; otherwise paths under
     ``text/`` are returned (up to ``limit``) together with their total count.
-    A path may omit the top-level name.
+    A path may omit the top-level name. When ``mask`` is given, hidden entries
+    are filtered before applying ``limit``; ``total`` still counts all matches.
     """
     raw = (text or "").strip().strip("/")
     if not raw:
         return np.empty(0, dtype=np.int32), 0
+    mask_arr = None if mask is None else np.asarray(mask, dtype=bool)
     top = getattr(physical, "top_name", "") or ""
     candidates = [raw]
     if top and raw != top and not raw.startswith(top + "/"):
@@ -131,14 +133,35 @@ def find_instances(physical, text, limit=256):
     for text in candidates:
         lo = int(np.searchsorted(paths, text, side="left"))
         if lo < len(paths) and str(paths[lo]) == text:
+            if mask_arr is not None and not bool(mask_arr[lo]):
+                return np.empty(0, dtype=np.int32), 1
             return np.asarray([lo], dtype=np.int32), 1
         prefix = text + "/"
         lo = int(np.searchsorted(paths, prefix, side="left"))
-        hi = int(np.searchsorted(paths, prefix + "￿", side="left"))
+        hi = int(np.searchsorted(paths, prefix + "\uffff", side="left"))
         total = max(0, hi - lo)
         if total:
-            count = min(total, max(0, int(limit)))
-            return np.arange(lo, lo + count, dtype=np.int32), total
+            cap = max(0, int(limit))
+            if mask_arr is None:
+                count = min(total, cap)
+                return np.arange(lo, lo + count, dtype=np.int32), total
+            if cap == 0:
+                return np.empty(0, dtype=np.int32), total
+            out = []
+            found = 0
+            pos = lo
+            while pos < hi and found < cap:
+                stop = min(pos + 65536, hi)
+                block = np.arange(pos, stop, dtype=np.int32)
+                visible = block[mask_arr[block]]
+                if visible.size:
+                    take = visible[:cap - found]
+                    out.append(take)
+                    found += int(take.size)
+                pos = stop
+            idx = (np.concatenate(out) if out
+                   else np.empty(0, dtype=np.int32))
+            return idx, total
     return np.empty(0, dtype=np.int32), 0
 
 
@@ -184,6 +207,7 @@ class BoxIndex:
         starts[0] = 0
         np.cumsum(counts, out=starts[1:])
         items = np.empty(int(starts[-1]), dtype=np.int32)
+        cursor = starts[:-1].copy()
         for start in range(0, n, chunk):
             stop = min(start + chunk, n)
             c0, c1, r0, r1, live = self._spans(start, stop)
@@ -208,9 +232,10 @@ class BoxIndex:
                 first[1:] = ids_sorted[1:] != ids_sorted[:-1]
                 group_first = np.maximum.accumulate(
                     np.where(first, np.arange(size, dtype=np.int64), 0))
-                positions = (starts[ids_sorted]
+                positions = (cursor[ids_sorted]
                              + np.arange(size, dtype=np.int64) - group_first)
                 items[positions] = owners_sorted
+                cursor += np.bincount(ids, minlength=nb)
 
         self._starts = starts
         self._items = items

@@ -36,7 +36,7 @@ def _image_from_argb(argb):
     height, width = argb.shape
     buf = np.ascontiguousarray(argb, dtype=np.uint32)
     img = QImage(buf.data, width, height, width * 4,
-                 QImage.Format_ARGB32).copy().mirrored(False, True)
+                 QImage.Format_ARGB32).mirrored(False, True)
     return QPixmap.fromImage(img)
 
 
@@ -117,7 +117,10 @@ class MipOverlayItem(QGraphicsPixmapItem):
         pixel = self._levels[idx][0]
         x0e, y0e, _x1e, y1e = self._extent
         height, width = ids.shape
-        if view_rect is not None and ids.size > OVERLAY_MAX_FULL_PIXELS:
+        if ids.size > OVERLAY_MAX_FULL_PIXELS:
+            if view_rect is None:
+                self.hide()
+                return
             rx0, ry0, rx1, ry1 = view_rect
             c0 = max(0, min(width, int(np.floor((rx0 - x0e) / pixel))))
             c1 = max(0, min(width, int(np.ceil((rx1 - x0e) / pixel))))
@@ -132,9 +135,11 @@ class MipOverlayItem(QGraphicsPixmapItem):
                 self._level_index = idx
                 self.show()
                 return
+            self.hide()
+            return
         key = (idx, None)
         self.setPixmap(self._pixmap_for(key, ids))
-        self.setPos(x0e, y0e)
+        self.setPos(x0e, y1e - height * pixel)
         self.setScale(pixel)
         self._level_index = idx
         self.show()
@@ -223,7 +228,8 @@ class CellDetailItem(QGraphicsItem):
                     if sel.dtype == bool:
                         inside = sel[cand]
                     else:
-                        inside = np.isin(cand, sel)
+                        sel = np.unique(sel)
+                        inside = _in_sorted(sel, cand)
             else:
                 lo, hi, argb = layer
                 inside = (cand >= int(lo)) & (cand < int(hi))

@@ -175,6 +175,90 @@ def test_mip_overlay_crops_a_large_level_to_the_visible_rect(app, monkeypatch):
     assert item.scale() == 1.0
 
 
+def test_mip_overlay_uncropped_level_is_anchored_to_the_top_edge(app):
+    from vlsi_viewer.ui_layout_cells import MipOverlayItem
+
+    # Extent height 7 is padded to 8 at the 2x pooled level (4 rows * 2).
+    ids = np.zeros((8, 7), dtype=np.uint8)
+    cov = np.zeros((8, 7), dtype=np.uint8)
+    packed0 = pack_coverage(ids, cov)
+    packed1 = pack_coverage(ids[::2, ::2], cov[::2, ::2])
+    item = MipOverlayItem((0, 0, 7, 7), target_px=1.0)
+    item.set_highlight_data([(1.0, packed0), (2.0, packed1)],
+                            [0, 0xFFFF0000])
+    item.update_level(0.5)
+    assert item.level_pixel == 2.0
+    assert item.pixmap().height() * 2.0 > 7.0
+    assert item.pos().x() == 0.0
+    assert item.pos().y() == pytest.approx(7.0 - 4 * 2.0)
+
+
+def test_mip_overlay_offscreen_large_level_hides_instead_of_converting(app, monkeypatch):
+    from vlsi_viewer import ui_layout_cells
+    from vlsi_viewer.ui_layout_cells import MipOverlayItem
+
+    monkeypatch.setattr(ui_layout_cells, "OVERLAY_MAX_FULL_PIXELS", 100)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("full-resolution conversion was attempted")
+
+    monkeypatch.setattr(ui_layout_cells, "_image_from_argb", fail)
+    ids = np.zeros((100, 100), dtype=np.uint8)
+    ids[20:40, 10:30] = 1
+    cov = np.where(ids > 0, 255, 0).astype(np.uint8)
+    item = MipOverlayItem((0, 0, 100, 100))
+    item.set_highlight_data([(1.0, pack_coverage(ids, cov))],
+                            [0, 0xFFFF0000])
+    item.update_level(1.0, view_rect=None)
+    assert not item.isVisible()
+    item.update_level(1.0, view_rect=(200, 200, 300, 300))
+    assert not item.isVisible()
+    assert item._pixmaps == {}
+
+
+def test_base_layout_pixmap_uses_top_edge_anchor_for_padded_raster(app, tmp_path):
+    import json
+    from vlsi_viewer.physical import build_physical
+    from vlsi_viewer.ui_layout import LayoutView
+
+    cells = tmp_path / "cells_pad.json"
+    cells.write_text(json.dumps({"C1": {"area": 4, "size_x": 2, "size_y": 2}}))
+    top = tmp_path / "top_pad.json"
+    top.write_text(json.dumps({
+        "top_name": "TOP", "boundary": [(0, 0), (20.3, 20.3)],
+        "instances": {"a": {"cell_name": "C1", "location_x": 0,
+                            "location_y": 0}},
+    }))
+    data = build_physical([str(top)], str(cells), grid_size=4.0)
+    view = LayoutView(data)
+    view._detail_timer.stop()
+    view.refresh()
+    pixmap = view._pix_item.pixmap()
+    pixel = data._layout_pixel
+    assert pixmap.height() * pixel > 20.3
+    assert view._pix_item.pos().x() == 0.0
+    assert view._pix_item.pos().y() == pytest.approx(20.3 - pixmap.height() * pixel)
+
+
+def test_cell_detail_integer_layer_selection_uses_sorted_lookup(app, tmp_path,
+                                                                 monkeypatch):
+    from vlsi_viewer import ui_layout_cells
+    from vlsi_viewer.instances import BoxIndex
+    from vlsi_viewer.ui_layout_cells import CellDetailItem
+
+    data = _tiny_physical(tmp_path)
+    index = BoxIndex(data._geom, data.extent, data.grid_size)
+    item = CellDetailItem(data, index)
+
+    def fail(*_args, **_kwargs):
+        raise AssertionError("np.isin was used for an integer layer selection")
+
+    monkeypatch.setattr(ui_layout_cells.np, "isin", fail)
+    item.set_highlights([(np.array([1], dtype=np.int32), 0xFFFF0000)])
+    colors = item._layer_colors(np.array([0, 1], dtype=np.int32))
+    assert colors.tolist() == [0, 0xFFFF0000]
+
+
 def test_cell_detail_paints_only_cells_in_the_rendered_rect(app, tmp_path):
     from PyQt5.QtCore import QRectF
     from PyQt5.QtGui import QImage, QPainter
@@ -301,6 +385,100 @@ def test_a_single_highlight_is_visible_at_fit_scale(app, tmp_path):
     assert colours == {"#ff0000"}
     # The mark is an overlay; the cached base silhouette is untouched.
     assert view._shadow_pixmap().toImage().pixelColor(250, 250).name() != "#ff0000"
+
+
+def _wait_until(app, predicate, timeout=3.0):
+    import time
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        app.processEvents()
+        if predicate():
+            return True
+        time.sleep(0.005)
+    app.processEvents()
+    return bool(predicate())
+
+
+def test_cached_highlight_after_heat_map_change_installs_without_worker(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    data = _large_sparse_physical(tmp_path)
+    view = LayoutView(data)
+    view._view.resize(400, 400)
+    view._fit()
+    view._detail_timer.stop()
+    view._finish_navigation()
+    red = [("TOP/a", QColor("#ff0000"))]
+    view.set_highlights(red)
+    assert _wait_until(app, lambda: view._overlay_item.isVisible())
+    view.set_highlights([])
+    assert _wait_until(app, lambda: not view._overlay_item.isVisible())
+    assert len(view._overlay_cache) >= 1
+
+    calls = []
+    original = view._overlay_worker.request
+
+    def request(*args, **kwargs):
+        calls.append(args[-1] if args else kwargs.get("token"))
+        return original(*args, **kwargs)
+
+    view._overlay_worker.request = request
+    view.set_kind("density")
+    view.set_highlights(red)
+    calls.clear()
+    view.set_kind("layout")
+    view._finish_navigation()
+    assert view._overlay_item.isVisible()
+    assert calls == []
+
+
+def test_clearing_a_highlight_on_a_heat_map_does_not_show_a_stale_overlay(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    data = _large_sparse_physical(tmp_path)
+    view = LayoutView(data)
+    view._view.resize(400, 400)
+    view._fit()
+    view._detail_timer.stop()
+    view._finish_navigation()
+    assert not view._detail_shown()
+    view.set_highlights([("TOP/a", QColor("#ff0000"))])
+    assert _wait_until(app, lambda: view._overlay_item.isVisible())
+
+    view.set_kind("density")
+    view.set_highlights([])
+    view.set_kind("layout")
+    view._finish_navigation()
+    assert not view._overlay_item.isVisible()
+    assert not view._overlay_levels_present
+
+
+def test_replacing_a_highlight_on_a_heat_map_renders_the_new_colour(app, tmp_path):
+    from PyQt5.QtGui import QColor
+    from vlsi_viewer.ui_layout import LayoutView
+
+    data = _large_sparse_physical(tmp_path)
+    view = LayoutView(data)
+    view._view.resize(400, 400)
+    view._fit()
+    view._detail_timer.stop()
+    view._finish_navigation()
+    assert not view._detail_shown()
+    view.set_highlights([("TOP/a", QColor("#ff0000"))])
+    assert _wait_until(app, lambda: view._overlay_item.isVisible())
+
+    view.set_kind("density")
+    view.set_highlights([("TOP/a", QColor("#0000ff"))])
+    view.set_kind("layout")
+    view._finish_navigation()
+    assert _wait_until(
+        app, lambda: view._overlay_item.isVisible()
+        and any(int(c) & 0x00FFFFFF == 0x0000FF
+                for c in view._overlay_item._palette))
+    assert not any(int(c) & 0x00FFFFFF == 0xFF0000
+                   for c in view._overlay_item._palette)
 
 
 def test_reenabling_same_highlight_reuses_cached_overlay(app, tmp_path):

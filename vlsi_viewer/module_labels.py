@@ -48,7 +48,7 @@ def _fit_suffix(segments, limit):
     return _middle_elide(leaf, limit)
 
 
-def module_labels(paths, top_name="", max_chars=DEFAULT_MAX_CHARS):
+def module_labels(paths, max_chars=DEFAULT_MAX_CHARS):
     """Map full hierarchy paths to short, unambiguous display labels.
 
     ``paths`` may be unsorted/duplicated; entries without any segment are ignored.
@@ -92,6 +92,7 @@ def module_labels(paths, top_name="", max_chars=DEFAULT_MAX_CHARS):
 
     segs_by_path = dict(unique)
     suppressed = set()
+    exhausted_labels = set()
     labels = {}
     for _ in range(max(len(segs) for _k, segs in unique) + 1):
         labels = {}
@@ -100,6 +101,12 @@ def module_labels(paths, top_name="", max_chars=DEFAULT_MAX_CHARS):
                 continue
             k = suffix_len[key]
             labels[key] = _fit_suffix(segs[-k:], budget(key))
+        # A label that forced another path to be suppressed stays ambiguous;
+        # a surviving path must grow away from it or be suppressed as well.
+        for key, label in list(labels.items()):
+            if label in exhausted_labels:
+                suppressed.add(key)
+                del labels[key]
         groups = defaultdict(list)
         for key, label in labels.items():
             groups[label].append(key)
@@ -114,6 +121,7 @@ def module_labels(paths, top_name="", max_chars=DEFAULT_MAX_CHARS):
                     grew = True
                 elif len(keys) > 1:
                     suppressed.add(key)
+                    exhausted_labels.add(labels[key])
         if not grew:
             # Full paths still truncate to the same text under a tiny budget.
             for keys in collisions:

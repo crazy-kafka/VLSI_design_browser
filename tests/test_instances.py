@@ -106,6 +106,19 @@ def test_effective_orientation_composes_through_ancestor_frames(tmp_path):
     assert info.orient == "E"                   # W @ S = E
 
 
+def test_ancestor_orientation_is_kept_when_a_leaf_omits_orient(tmp_path):
+    cells = tmp_path / "cells.json"
+    _write_cells(cells, {"C1": {"size_x": 2, "size_y": 2}})
+    top = _write_block(tmp_path, "TOP", {
+        "sub": {"cell_name": "SUB", "location_x": 4, "location_y": 0, "orient": "W"},
+    }, boundary=[(0, 0), (20, 20)], fname="top_inherit.json")
+    sub = _write_block(tmp_path, "SUB", {
+        "leaf": {"cell_name": "C1", "location_x": 0, "location_y": 0},
+    }, boundary=[(0, 0), (10, 10)], fname="sub_inherit.json")
+    data = build_physical([top, sub], str(cells), grid_size=4.0)
+    assert placed_instance(data, 0).orient == "W"
+
+
 def test_find_instances_exact_and_prefix_over_sorted_paths(tmp_path):
     data = _sample(tmp_path)
     idx, total = find_instances(data, "TOP/b")
@@ -133,6 +146,24 @@ def test_box_index_point_and_rect_queries_use_true_intersection(tmp_path):
     mask = class_masks(data)["macro"]
     assert index.point(1.0, 0.5, mask=mask).size == 0
     assert index.rect(0, 0, 20, 20, mask=mask).tolist() == [3]
+
+
+def test_box_index_multi_chunk_preserves_every_bucket_entry():
+    # Eight boxes overlap bucket 0 across four chunks (chunk=2). A scatter
+    # without per-bucket write cursors leaves only the last chunk and garbage.
+    boxes = np.array([[0, 0, 1, 1], [0, 1, 1, 2], [0.2, 0.2, 1.2, 1.2],
+                      [0.5, 0, 1.5, 1], [0.1, 0.4, 0.9, 1.4], [0, 0.5, 1, 1.5],
+                      [0.3, 0.1, 1.3, 1.1], [0.4, 0.3, 1.4, 1.3]],
+                     dtype=np.float32)
+    index = BoxIndex(boxes, (0, 0, 20, 20), 4.0, chunk=2)
+    expected = list(range(len(boxes)))
+    for bucket in range(25):
+        lo, hi = int(index._starts[bucket]), int(index._starts[bucket + 1])
+        got = sorted(int(v) for v in index._items[lo:hi])
+        want = expected if bucket == 0 else []
+        assert got == want, f"bucket {bucket}: {got} != {want}"
+    assert index.point(0.5, 1.0).tolist() == expected
+    assert index.rect(0.0, 0.0, 2.0, 2.0).tolist() == expected
 
 
 def test_box_index_handles_boxes_larger_than_the_bucket_limit(tmp_path):

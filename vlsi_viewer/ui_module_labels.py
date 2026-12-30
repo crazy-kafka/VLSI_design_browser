@@ -24,6 +24,7 @@ class ModuleLabelOverlay(QWidget):
         self._labels = []
         self._paths = []
         self._font_sizes = []
+        self._label_by_path = {}
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.hide()
@@ -41,65 +42,94 @@ class ModuleLabelOverlay(QWidget):
         return dict(zip(self._paths, self._font_sizes))
 
     def clear_labels(self):
-        for label in self._labels:
+        for label in self._label_by_path.values():
             label.hide()
             label.deleteLater()
+        self._label_by_path = {}
         self._labels = []
         self._paths = []
         self._font_sizes = []
         self.hide()
 
     def set_entries(self, entries):
-        self.clear_labels()
         if not entries:
+            self.clear_labels()
             return
         self.setGeometry(self._viewport.rect())
         viewport_rect = QRectF(self.rect())
+        active = {entry[0] for entry in entries}
+        for path in list(self._label_by_path):
+            if path not in active:
+                label = self._label_by_path.pop(path)
+                label.hide()
+                label.deleteLater()
+
         placed = []
+        labels = []
+        paths = []
+        fonts = []
         ordered = sorted(entries, key=lambda item: (
             item[3].width() * item[3].height(), -item[0].count("/")))
         for path, text, color, bbox, anchor, font_px in ordered:
-            if not text or bbox is None:
+            label = self._label_by_path.get(path)
+            if label is None and text and bbox is not None:
+                label = self._create_label()
+                self._label_by_path[path] = label
+            if not text or bbox is None or label is None:
+                if label is not None:
+                    label.hide()
                 continue
             clipped = bbox.intersected(viewport_rect)
             if clipped.width() <= 0 or clipped.height() <= 0:
+                label.hide()
                 continue
             chosen = None
             for size in range(max(self.MIN_FONT, int(font_px)),
                               self.MIN_FONT - 1, -1):
-                label = self._make_label(text, color, size)
+                self._apply_label_style(label, text, color, size)
                 hint = label.sizeHint()
                 if (clipped.width() >= hint.width() + 2 * self.PAD
                         and clipped.height() >= hint.height() + 2 * self.PAD):
-                    chosen = (label, size, hint)
+                    chosen = (size, hint)
                     break
-                label.deleteLater()
             if chosen is None:
+                label.hide()
                 continue
-            label, size, hint = chosen
+            size, hint = chosen
             rect = self._place(clipped, hint, anchor, placed)
             if rect is None:
-                label.deleteLater()
+                label.hide()
                 continue
             label.setGeometry(rect)
             label.show()
             placed.append(rect)
-            self._labels.append(label)
-            self._paths.append(path)
-            self._font_sizes.append(size)
+            labels.append(label)
+            paths.append(path)
+            fonts.append(size)
+        self._labels = labels
+        self._paths = paths
+        self._font_sizes = fonts
         if self._labels:
             self.show()
             self.raise_()
         else:
             self.hide()
 
-    def _make_label(self, text, color, font_px):
-        label = QLabel(text, self)
+    def _create_label(self):
+        label = QLabel("", self)
+        label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        label.hide()
+        return label
+
+    def _apply_label_style(self, label, text, color, font_px):
+        accent = color.name() if hasattr(color, "name") else str(color)
+        style_key = (text, accent, int(font_px))
+        if getattr(label, "_vlsi_style", None) == style_key:
+            return
+        label.setText(text)
         font = QFont(label.font())
         font.setPixelSize(int(font_px))
         label.setFont(font)
-        label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        accent = color.name() if hasattr(color, "name") else str(color)
         pad_y = max(1, round(font_px * 0.18))
         pad_x = max(3, round(font_px * 0.40))
         accent_w = max(2, round(font_px * 0.20))
@@ -112,8 +142,7 @@ class ModuleLabelOverlay(QWidget):
             f" border-radius: {radius}px;"
             f" padding: {pad_y}px {pad_x}px {pad_y}px {max(2, pad_x - 1)}px;"
             "}")
-        label.adjustSize()
-        return label
+        label._vlsi_style = style_key
 
     @staticmethod
     def _clamp(value, lo, hi):
